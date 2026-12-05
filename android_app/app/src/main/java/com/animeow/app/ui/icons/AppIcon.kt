@@ -26,6 +26,7 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import com.animeow.app.ui.theme.LocalMotionLevel
@@ -133,6 +134,7 @@ fun AppIcon(
 /** Observe the Android animation switch once at the theme boundary, not once per icon. */
 @Composable
 internal fun rememberIconSystemAnimationsEnabled(): Boolean {
+    if (LocalInspectionMode.current) return true
     val context = LocalContext.current
     var enabled by remember { mutableStateOf(ValueAnimator.areAnimatorsEnabled()) }
     DisposableEffect(context) {

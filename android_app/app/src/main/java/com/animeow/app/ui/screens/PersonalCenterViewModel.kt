@@ -21,6 +21,7 @@ import com.animeow.app.data.community.mergePersonalActivity
 import com.animeow.app.data.community.scanPersonalActivity
 import com.animeow.app.ui.community.statisticsPayload
 import com.animeow.app.ui.statistics.StatisticsUiState
+import com.animeow.app.ui.theme.DEFAULT_SHOW_COMMUNITY_ACTIVITY_IN_PROFILE
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -66,7 +67,7 @@ class PersonalCenterViewModel(
     private var groupId: Long? = null
     private var limits = CommunityLimits()
     private var refreshJob: Job? = null
-    private var showCommunityActivity = true
+    private var showCommunityActivity = DEFAULT_SHOW_COMMUNITY_ACTIVITY_IN_PROFILE
     private val pageJobs = mutableMapOf<PersonalActivityTab, Job>()
     private val postOverrides = mutableMapOf<Long, com.animeow.app.data.community.CommunityPost?>()
 

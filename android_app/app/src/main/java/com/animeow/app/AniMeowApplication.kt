@@ -48,6 +48,26 @@ class AniMeowApplication : Application(), ImageLoaderFactory {
         com.animeow.app.data.bangumi.BangumiSyncQueue(database, this)
     }
 
+    internal val bangumiUploadSessionManager: com.animeow.app.data.bangumi.BangumiUploadSessionManager by lazy {
+        com.animeow.app.data.bangumi.BangumiUploadSessionManager(
+            context = this,
+            service = com.animeow.app.data.bangumi.BangumiUploadService(this, database),
+            scope = applicationScope,
+            enableNotifications = true,
+        )
+    }
+
+    internal val bangumiImportSessionManager: com.animeow.app.data.bangumi.BangumiImportSessionManager by lazy {
+        com.animeow.app.data.bangumi.BangumiImportSessionManager(
+            context = this,
+            importer = com.animeow.app.data.importer.BangumiCollectionImporter(database, this),
+            accountService = com.animeow.app.data.cloud.BangumiAccountService(context = this),
+            relayService = com.animeow.app.data.bangumi.BangumiRelayService(this),
+            scope = applicationScope,
+            enableNotifications = true,
+        )
+    }
+
     val libraryRepository: LibraryRepository by lazy {
         LibraryRepository(database, operationLog, bangumiSyncQueue) { remote ->
             com.animeow.app.data.remote.CatalogContributionWorker.enqueue(this, remote)
@@ -75,15 +95,54 @@ class AniMeowApplication : Application(), ImageLoaderFactory {
     }
 
     val nativeBackupService: NativeBackupService by lazy {
-        NativeBackupService(this, database)
+        NativeBackupService(this, database) {
+            agentDatabase.agentDao().expireAllPendingProposals(java.time.Instant.now().toString())
+        }
     }
 
     val operationLog: OperationLogService by lazy {
-        OperationLogService(this, database)
+        OperationLogService(this)
+    }
+
+    val agentDatabase: com.animeow.app.data.agent.db.AgentDatabase by lazy {
+        com.animeow.app.data.agent.db.AgentDatabase.getInstance(this)
+    }
+
+    internal val agentSettingsPreferences: com.animeow.app.data.agent.llm.AgentSettingsPreferences by lazy {
+        com.animeow.app.data.agent.llm.AgentSettingsPreferences(this)
+    }
+
+    val appearancePreferences: AppearancePreferences by lazy {
+        AppearancePreferences(this)
+    }
+
+    val trackerPreferences: com.animeow.app.data.preferences.TrackerPreferences by lazy {
+        com.animeow.app.data.preferences.TrackerPreferences(this)
+    }
+
+    internal val agentUiActionCoordinator: com.animeow.app.data.agent.runtime.AgentUiActionCoordinator by lazy {
+        com.animeow.app.data.agent.runtime.AgentUiActionCoordinator()
+    }
+
+    internal val agentRunManager: com.animeow.app.data.agent.runtime.AgentRunManager by lazy {
+        com.animeow.app.data.agent.runtime.AgentRunManager(
+            scope = applicationScope,
+            agentDatabase = agentDatabase,
+            mainDatabase = database,
+            libraryRepository = libraryRepository,
+            characterRepository = characterRepository,
+            discoveryRepository = discoveryRepository,
+            settingsPreferences = agentSettingsPreferences,
+            appearancePreferences = appearancePreferences,
+            trackerPreferences = trackerPreferences,
+            uiActionCoordinator = agentUiActionCoordinator,
+        )
     }
 
     override fun newImageLoader(): ImageLoader = ImageLoader.Builder(this)
         .crossfade(true)
+        .allowRgb565(true)
+        .respectCacheHeaders(false)
         .components {
             add(com.animeow.app.data.media.AnimeowCoverMapper(this@AniMeowApplication))
             add(com.animeow.app.data.community.CachedOwnAvatarInterceptor(this@AniMeowApplication))
@@ -102,6 +161,7 @@ class AniMeowApplication : Application(), ImageLoaderFactory {
         }
         .build()
 
+    @OptIn(FlowPreview::class)
     override fun onCreate() {
         super.onCreate()
         registerActivityLifecycleCallbacks(
@@ -114,6 +174,7 @@ class AniMeowApplication : Application(), ImageLoaderFactory {
                 override fun onActivityStopped(activity: Activity) {
                     startedActivityCount = (startedActivityCount - 1).coerceAtLeast(0)
                     isInForeground = startedActivityCount > 0
+                    if (!isInForeground) applicationScope.launch { operationLog.flush() }
                 }
 
                 override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
@@ -123,14 +184,14 @@ class AniMeowApplication : Application(), ImageLoaderFactory {
                 override fun onActivityDestroyed(activity: Activity) = Unit
             },
         )
-        val crashRecovery = CrashRecoveryHandler.install(this)
+        CrashRecoveryHandler.install(this)
         com.animeow.app.data.announcements.AnnouncementNotifications.schedule(this, announcementRepository.state.value.notificationsEnabled)
         applicationScope.launch {
             val community = com.animeow.app.data.community.CommunityService(this@AniMeowApplication)
             community.loadSession()?.let { community.prefetchCachedAvatar(it) }
         }
         applicationScope.launch {
-            libraryRepository.observeAnimes().collectLatest {
+            libraryRepository.observeAnimes().debounce(1_000L).collectLatest {
                 try { com.animeow.app.data.widget.TrackerWidget.updateAll(this@AniMeowApplication) }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { /* A launcher refresh must not interrupt library work. */ }
@@ -138,13 +199,7 @@ class AniMeowApplication : Application(), ImageLoaderFactory {
         }
         startCommunityStatisticsAutoSync()
         applicationScope.launch {
-            try {
-                crashRecovery.recoverInto(operationLog)
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                operationLog.recordError(error, "应用启动 · 崩溃恢复")
-            }
+            operationLog.recoverCrashes()
             try {
                 reminderScheduler.syncAll(database)
             } catch (error: CancellationException) {

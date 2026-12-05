@@ -7,14 +7,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -25,11 +24,8 @@ import com.animeow.app.ui.character.CharacterCommunityScreen
 import com.animeow.app.ui.cloud.CloudAccountScreen
 import com.animeow.app.ui.components.motionExpandIn
 import com.animeow.app.ui.components.motionShrinkOut
-import com.animeow.app.ui.components.pageForwardEnterTransition
-import com.animeow.app.ui.components.pageForwardExitTransition
-import com.animeow.app.ui.components.pagePopEnterTransition
-import com.animeow.app.ui.components.pagePopExitTransition
-import com.animeow.app.ui.components.scaledMotionDurationMillis
+import com.animeow.app.ui.components.PageTransitions
+import com.animeow.app.ui.icons.LocalIconSystemAnimationsEnabled
 import com.animeow.app.ui.navigation.*
 import com.animeow.app.ui.preferences.AppearanceViewModel
 import com.animeow.app.ui.theme.AniMeowTheme
@@ -47,29 +43,20 @@ class WatchCommunityActivity : ComponentActivity() {
             val appearance: AppearanceViewModel = viewModel()
             val settings by appearance.settings.collectAsStateWithLifecycle()
             val nav = rememberNavController()
-            val motionEnabled = settings.motionLevel != MotionLevel.NONE
-            val reducedMotion = settings.motionLevel == MotionLevel.REDUCED
-            val pageDuration = scaledMotionDurationMillis(300, settings.motionLevel)
             AniMeowTheme(settings) {
+                val pageTransitions = PageTransitions(
+                    settings.pageTransitionStyle,
+                    if (LocalIconSystemAnimationsEnabled.current) settings.motionLevel else MotionLevel.NONE,
+                    transparentPages = true,
+                )
                 NavHost(
                     navController = nav,
                     startDestination = if (post > 0) "watch-post" else AppDestination.COMMUNITY.route,
-                    enterTransition = {
-                        if (!motionEnabled) EnterTransition.None
-                        else pageForwardEnterTransition(settings.pageTransitionStyle, pageDuration, reduced = reducedMotion)
-                    },
-                    exitTransition = {
-                        if (!motionEnabled) ExitTransition.None
-                        else pageForwardExitTransition(settings.pageTransitionStyle, pageDuration, reduced = reducedMotion)
-                    },
-                    popEnterTransition = {
-                        if (!motionEnabled) EnterTransition.None
-                        else pagePopEnterTransition(settings.pageTransitionStyle, pageDuration, reduced = reducedMotion)
-                    },
-                    popExitTransition = {
-                        if (!motionEnabled) ExitTransition.None
-                        else pagePopExitTransition(settings.pageTransitionStyle, pageDuration, reduced = reducedMotion)
-                    },
+                    modifier = Modifier.clipToBounds(),
+                    enterTransition = { pageTransitions.enter(1, switchingTabs = false) },
+                    exitTransition = { pageTransitions.exit(1, switchingTabs = false) },
+                    popEnterTransition = { pageTransitions.enter(-1, foreground = false, switchingTabs = false) },
+                    popExitTransition = { pageTransitions.exit(-1, foreground = true, switchingTabs = false) },
                 ) {
                     composable("watch-post") { CommunityPostDetailScreen(postId = post, onBack = ::finish, onUserClick = { nav.navigate("community/user/$it") }) }
                     composable(AppDestination.COMMUNITY.route) { entry ->

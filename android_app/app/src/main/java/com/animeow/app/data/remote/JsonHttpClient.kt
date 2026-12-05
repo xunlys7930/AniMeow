@@ -2,6 +2,9 @@ package com.animeow.app.data.remote
 
 import java.net.HttpURLConnection
 import java.net.URL
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -13,8 +16,8 @@ internal class JsonHttpClient(
     private val readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS,
     private val maxResponseBytes: Int? = null,
 ) {
-    suspend fun get(url: String, headers: Map<String, String> = emptyMap()): String =
-        request(url = url, method = "GET", headers = headers)
+    suspend fun get(url: String, headers: Map<String, String> = emptyMap(), respectRateLimit: Boolean = false): String =
+        request(url = url, method = "GET", headers = headers, respectRateLimit = respectRateLimit)
 
     suspend fun getBytes(url: String, headers: Map<String, String> = emptyMap()): ByteArray =
         requestBytes(url = url, method = "GET", headers = headers)
@@ -23,7 +26,8 @@ internal class JsonHttpClient(
         url: String,
         body: String,
         headers: Map<String, String> = emptyMap(),
-    ): String = request(url = url, method = "POST", body = body, headers = headers)
+        respectRateLimit: Boolean = false,
+    ): String = request(url = url, method = "POST", body = body, headers = headers, respectRateLimit = respectRateLimit)
 
     suspend fun put(
         url: String,
@@ -39,16 +43,22 @@ internal class JsonHttpClient(
         method: String,
         body: String? = null,
         headers: Map<String, String>,
-    ): String = requestBytes(url, method, body, headers).toString(Charsets.UTF_8)
+        respectRateLimit: Boolean = false,
+    ): String = requestBytes(url, method, body, headers, respectRateLimit).toString(Charsets.UTF_8)
 
     private suspend fun requestBytes(
         url: String,
         method: String,
         body: String? = null,
         headers: Map<String, String>,
+        respectRateLimit: Boolean = false,
     ): ByteArray = withContext(Dispatchers.IO) {
+        val target = URL(url)
+        val rateLimitKey = if (respectRateLimit) "${target.protocol}://${target.host}:${target.port}${target.path}" else null
+        val cooldown = rateLimitKey?.let(searchCooldowns::get)
+        cooldown?.check()
         suspendCancellableCoroutine { continuation ->
-            val connection = URL(url).openConnection() as HttpURLConnection
+            val connection = target.openConnection() as HttpURLConnection
             // A cancelled picker/feed/backup request must unblock a pending socket read as well.
             continuation.invokeOnCancellation { connection.disconnect() }
             try {
@@ -66,6 +76,12 @@ internal class JsonHttpClient(
                     connection.outputStream.use { output -> output.write(body.toByteArray(Charsets.UTF_8)) }
                 }
                 val status = connection.responseCode
+                if (rateLimitKey != null) {
+                    if (status == 429) {
+                        searchCooldowns.computeIfAbsent(rateLimitKey) { RemoteSearchCooldown() }
+                            .limit(connection.getHeaderField("Retry-After"))
+                    } else if (status in 200..299) cooldown?.success()
+                }
                 val stream = if (status in 200..299) connection.inputStream else connection.errorStream
                 val response = stream?.use { input ->
                     if (maxResponseBytes == null) input.readBytes() else {
@@ -93,12 +109,49 @@ internal class JsonHttpClient(
     }
 
     private companion object {
+        val searchCooldowns = ConcurrentHashMap<String, RemoteSearchCooldown>()
         const val DEFAULT_CONNECT_TIMEOUT_MS = 12_000
         const val DEFAULT_READ_TIMEOUT_MS = 20_000
 
         // Bangumi 官方 UA 政策（2022-06 起）：开发者个人 ID + 应用名 + 版本号 + 项目主页；
         // 版本号随发版自动更新，不允许写死
         val USER_AGENT = "xunlys7930/AniMeow/${com.animeow.app.BuildConfig.VERSION_NAME} (+https://github.com/xunlys7930/AniMeow)"
+    }
+}
+
+internal class RemoteSearchCooldown(
+    private val elapsedMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val wallMillis: () -> Long = System::currentTimeMillis,
+) {
+    private var until: Long? = null
+    private var failures = 0
+
+    @Synchronized
+    fun check() {
+        if (until?.let { elapsedMillis() < it } == true) throw RemoteHttpException(429, "")
+    }
+
+    @Synchronized
+    fun limit(retryAfter: String?) {
+        val now = elapsedMillis()
+        val active = until?.takeIf { now < it }
+        if (active == null) failures = (failures + 1).coerceAtMost(5)
+        val advertisedMillis = retryAfter?.trim()?.let { value ->
+            value.toLongOrNull()?.coerceIn(0, 3_600)?.times(1_000)
+                ?: runCatching {
+                    ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli() - wallMillis()
+                }.getOrNull()
+        }
+        val delay = advertisedMillis?.coerceIn(1_000, 3_600_000)
+            ?: (5_000L shl (failures - 1)).coerceAtMost(60_000)
+        until = maxOf(active ?: now, now + delay)
+    }
+
+    @Synchronized
+    fun success() {
+        if (until?.let { elapsedMillis() < it } == true) return
+        until = null
+        failures = 0
     }
 }
 

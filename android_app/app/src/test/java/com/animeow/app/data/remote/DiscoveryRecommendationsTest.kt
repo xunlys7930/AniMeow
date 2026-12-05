@@ -6,6 +6,11 @@ import org.junit.Test
 import java.time.LocalDate
 
 class DiscoveryRecommendationsTest {
+    @Test fun normalizesFullWidthTitlesAndRemovesUnicodePunctuation() {
+        assertEquals("clannadafterstory", normalizedDiscoveryTitle("ＣＬＡＮＮＡＤ　〜ＡＦＴＥＲ・ＳＴＯＲＹ〜"))
+        assertEquals("追番喵", normalizedDiscoveryTitle("《追番喵》"))
+    }
+
     private fun item(id: String, score: Double, count: Int?, tags: List<String>) = RemoteAnime(
         RemoteCatalogSource.BANGUMI, id, id, score = score, ratingCount = count, tags = tags, airDate = "2025-01-01")
 

@@ -2,8 +2,11 @@
 
 pub mod agent;
 pub mod backup;
+pub mod bangumi_search;
+pub mod playback_history;
 pub mod cloud;
 pub mod companion_ext;
+pub mod cover_cache;
 pub mod dpapi;
 pub mod legacy;
 pub mod media_server;
@@ -11,6 +14,10 @@ pub mod merger;
 pub mod repository;
 pub mod schema;
 pub mod studio_features;
+pub mod taxonomy;
+pub mod title_align;
+pub mod watch_records;
+mod trash;
 
 use thiserror::Error;
 

@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react'
 import { formatCarrierLabel, studioApi } from '../api'
 import { useDraggablePanel, useFloatingLayer } from '../utils/floatingLayer'
-import { startNativeWindowDragFromEvent } from '../utils/popout'
 import { StudioSelect } from './StudioSelect'
 import type { ActiveCompanionInfo, CuratorItem } from '../types'
 
@@ -150,14 +149,10 @@ export function QuickCaptureHud({
             }
       }
     >
+      {!standalone && (
       <div
-        {...(standalone ? {} : panelDragHandlers)}
-        onMouseDown={standalone ? startNativeWindowDragFromEvent : undefined}
-        title={
-          standalone
-            ? '按住标题栏可拖到桌面任意位置或副屏，双击最大化'
-            : '按住标题栏可自由拖动速记窗口，双击归位'
-        }
+        {...panelDragHandlers}
+        title="按住标题栏可自由拖动速记窗口，双击归位"
         style={{
           display: 'flex',
           justifyContent: 'space-between',
@@ -173,7 +168,7 @@ export function QuickCaptureHud({
           <strong className="heading-font">灵感速记与分镜截图微窗</strong>
         </div>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-          {!standalone && onPopOut && (
+          {onPopOut && (
             <button
               type="button"
               className="btn btn-ghost"
@@ -184,16 +179,17 @@ export function QuickCaptureHud({
               独立窗口
             </button>
           )}
-          {!standalone && panelMoved && (
+          {panelMoved && (
             <button type="button" className="btn btn-ghost" style={{ height: 24 }} onClick={resetPanelOffset}>
               归位
             </button>
           )}
           <button type="button" className="btn btn-ghost" style={{ height: 24 }} onClick={onClose}>
-            {standalone ? '关闭' : '收起'}
+            收起
           </button>
         </div>
       </div>
+      )}
 
       {items.length === 0 ? (
         <div style={{ fontSize: '0.9231rem', color: 'var(--text-muted)' }}>

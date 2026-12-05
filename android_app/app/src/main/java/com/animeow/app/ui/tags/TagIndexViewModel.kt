@@ -44,6 +44,7 @@ data class TagIndexUiState(
     val totalLinks: Int = 0,
     val query: String = "",
     val sort: TagIndexSort = TagIndexSort.INITIAL,
+    val allItems: List<TagIndexItem> = emptyList(),
 )
 
 data class TagUndoEvent(val count: Int)
@@ -111,6 +112,7 @@ class TagIndexViewModel(application: Application) : AndroidViewModel(application
             totalLinks = raw.totalLinks,
             query = currentQuery,
             sort = currentSort,
+            allItems = if (normalizedQuery.isEmpty()) sorted else raw.items,
         )
     }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,

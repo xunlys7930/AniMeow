@@ -1,5 +1,6 @@
 pub mod external_binding;
 
+use crate::merger::normalize_subject_type;
 use crate::{Result, StudioError};
 use chrono::Utc;
 use regex::Regex;
@@ -52,6 +53,79 @@ pub struct CuratorItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary_bangumi_id: Option<String>,
     pub mobile_pass_through: MobilePassThroughInfo,
+}
+
+/// 统一解析作品的「有效主进度值与单位」，作为桌面端与 AI 工具的单一事实来源。
+/// 书籍存在通用主进度 `watchedEpisodes` 与专属列 `bookReadVolumes` / `bookReadChapters` 双轨，
+/// 此函数按「卷/话存在性 + 形态（小说/漫画）+ 标签」给出一致的展示与防剧透数值。
+pub fn resolve_effective_progress_parts(
+    kind: &str,
+    media_format: Option<&str>,
+    tags: &[String],
+    progress_primary: i64,
+    book_volumes: Option<i64>,
+    book_chapters: Option<i64>,
+) -> (i64, &'static str) {
+    match kind {
+        "game" => (progress_primary, "分钟"),
+        "audio" => (progress_primary, "秒"),
+        "book" => {
+            let mf = media_format.unwrap_or("").trim().to_ascii_lowercase();
+            let is_novel_fmt = mf.contains("小说") || mf.contains("novel");
+            let is_manga_fmt =
+                mf.contains("漫画") || mf.contains("manga") || mf.contains("comic");
+            let has_manga_tag = tags.iter().any(|t| {
+                matches!(
+                    t.trim().to_ascii_lowercase().as_str(),
+                    "漫画" | "manga" | "条漫"
+                )
+            });
+            let has_novel_tag = tags.iter().any(|t| {
+                matches!(
+                    t.trim().to_ascii_lowercase().as_str(),
+                    "轻小说" | "小说" | "novel" | "web小说" | "小说系列"
+                )
+            });
+            match (book_volumes, book_chapters) {
+                (Some(v), None) => (v, "卷"),
+                (None, Some(c)) => (c, "话"),
+                (Some(v), Some(c)) => {
+                    if v > 0 && c == 0 {
+                        (v, "卷")
+                    } else if c > 0 && v == 0 {
+                        (c, "话")
+                    } else if is_novel_fmt
+                        || (has_novel_tag && !is_manga_fmt && !has_manga_tag)
+                    {
+                        (v, "卷")
+                    } else {
+                        (c, "话")
+                    }
+                }
+                (None, None) => {
+                    if is_manga_fmt
+                        || (has_manga_tag && !is_novel_fmt && !has_novel_tag)
+                    {
+                        (progress_primary, "话")
+                    } else {
+                        (progress_primary, "卷")
+                    }
+                }
+            }
+        }
+        _ => (progress_primary, "集"),
+    }
+}
+
+pub fn resolve_effective_progress(item: &CuratorItem) -> (i64, &'static str) {
+    resolve_effective_progress_parts(
+        &item.kind,
+        item.media_format.as_deref(),
+        &item.tags,
+        item.progress_primary,
+        item.book_volumes,
+        item.book_chapters,
+    )
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -163,7 +237,7 @@ pub fn query_curator_items(sync_conn: &Connection, local_conn: &Connection) -> R
     let mut anime_tags_map: HashMap<i64, Vec<String>> = HashMap::new();
     {
         let mut stmt = sync_conn.prepare(
-            "SELECT at.animeId, t.name FROM anime_tags at JOIN tags t ON t.id = at.tagId ORDER BY t.name",
+            "SELECT at.animeId, t.name FROM anime_tags at JOIN tags t ON t.id = at.tagId ORDER BY CASE WHEN t.sortOrder IS NULL THEN 1 ELSE 0 END ASC, t.sortOrder ASC, t.name COLLATE NOCASE ASC",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         for r in rows {
@@ -288,11 +362,7 @@ pub fn query_curator_items(sync_conn: &Connection, local_conn: &Connection) -> R
         let rows = stmt.query_map([], |r| {
             let id: i64 = r.get(0)?;
             let raw_subj: String = r.get(14)?;
-            let kind = if matches!(raw_subj.to_ascii_lowercase().as_str(), "book" | "manga" | "novel") {
-                "book".to_string()
-            } else {
-                "anime".to_string()
-            };
+            let kind = normalize_subject_type(Some(&raw_subj));
             let raw_rating: Option<i64> = r.get(7)?;
             let personal_score = raw_rating.map(|v| (v as f64) / 10.0);
             let source_rating_json: Option<String> = r.get(17)?;
@@ -652,6 +722,33 @@ pub(crate) fn automatic_progress_status(kind: &str, current: &str, reached_end: 
         ("audio", "想听" | "未听", false) => Some("在听"),
         _ => None,
     }
+}
+
+pub fn update_anime_progress_guarded(
+    sync_conn: &mut Connection,
+    patch: &CellPatch,
+    expected_progress: i64,
+    expected_status: &str,
+    expected_title: &str,
+) -> Result<bool> {
+    if patch.kind != "anime" || patch.progress_primary.is_none() {
+        return Err(StudioError::InvalidInput("只能核对动画进度".into()));
+    }
+    let tx = sync_conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let current = tx.query_row(
+        "SELECT COALESCE(watchedEpisodes, 0), COALESCE(status, '') FROM animes
+         WHERE id = ?1 AND title = ?2 AND deletedAt IS NULL AND COALESCE(subjectType, 'anime') = 'anime'",
+        params![patch.id, expected_title],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    ).optional()?;
+    if current.as_ref().map(|(progress, status)| (*progress, status.as_str()))
+        != Some((expected_progress, expected_status))
+    {
+        return Ok(false);
+    }
+    update_curator_cell(&tx, patch)?;
+    tx.commit()?;
+    Ok(true)
 }
 
 pub fn update_curator_cell(sync_conn: &Connection, patch: &CellPatch) -> Result<()> {
@@ -1121,7 +1218,7 @@ pub fn mount_and_scan_vault(
             .and_then(|c| c.get(1))
             .map(|m| m.as_str().to_ascii_uppercase());
 
-        let subtitle_path = find_companion_file(file, &["vtt", "srt", "ass"]);
+        let subtitle_path = find_companion_file(file, &["vtt", "srt", "ass", "ssa"]);
         let script_path = find_companion_file(file, &["lrc", "txt"]);
 
         // 自动匹配本地藏品
@@ -1438,5 +1535,13 @@ mod tests {
         assert!(items2[0].tags.is_empty());
         assert_eq!(items2[0].series_name, None);
         assert_eq!(items2[0].media_format, None);
+    }
+
+    #[test]
+    fn custom_status_is_preserved_when_progress_reaches_total() {
+        assert_eq!(automatic_progress_status("anime", "二刷", true), None);
+        assert_eq!(automatic_progress_status("anime", "二刷", false), None);
+        assert_eq!(automatic_progress_status("anime", "在看", true), Some("看完"));
+        assert_eq!(automatic_progress_status("anime", "想看", false), Some("在看"));
     }
 }

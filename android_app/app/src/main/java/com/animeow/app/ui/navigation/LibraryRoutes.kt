@@ -104,6 +104,31 @@ internal fun NavGraphBuilder.libraryRoutes(
     composable(ANIME_ANALYSIS_ROUTE) {
         AnimeAnalysisScreen(onBack = navController::navigateUp)
     }
+    composable(AppDestination.ASSISTANT.route) {
+        com.animeow.app.ui.agent.AgentChatScreen(
+            showBack = false,
+            isMainTab = true,
+            onBack = {},
+            onOpenConfig = { navController.navigate(AGENT_CONFIG_ROUTE) },
+        )
+    }
+    composable(
+        route = AGENT_CHAT_ROUTE_PATTERN,
+        arguments = listOf(
+            navArgument("workKind") { type = NavType.StringType; nullable = true; defaultValue = null },
+            navArgument("workId") { type = NavType.LongType; defaultValue = -1L },
+        ),
+    ) { entry ->
+        com.animeow.app.ui.agent.AgentChatScreen(
+            initialWorkKind = entry.arguments?.getString("workKind"),
+            initialWorkId = entry.arguments?.getLong("workId") ?: -1L,
+            onBack = navController::navigateUp,
+            onOpenConfig = { navController.navigate(AGENT_CONFIG_ROUTE) },
+        )
+    }
+    composable(AGENT_CONFIG_ROUTE) {
+        com.animeow.app.ui.agent.AgentConfigScreen(onBack = navController::navigateUp)
+    }
     composable(TIER_LIST_ROUTE) {
         TierListScreen(onBack = navController::navigateUp)
     }

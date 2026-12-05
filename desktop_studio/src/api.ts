@@ -11,7 +11,10 @@ import type {
   AgentMcpTestResult,
   AgentMemory,
   AgentMemoryDraft,
+  AgentConversationPersona,
+  AgentConversationProvider,
   AgentMessage,
+  AgentPersona,
   AgentPolicyConfig,
   AgentProbeResult,
   AgentProfile,
@@ -38,6 +41,8 @@ import type {
   CloudEndpointConfig,
   CommunityPublishResult,
   CoverBaselineStats,
+  CoverCacheClearResult,
+  CoverCacheStats,
   CsvImportReport,
   CuratorItem,
   DesktopUpdaterCheckResult,
@@ -74,12 +79,31 @@ import type {
   UpsertCharacterRelationInput,
   VaultFileRow,
   VaultRootRow,
+  WatchStatusItem,
   WorkCharacterBrief,
+  PlaybackDiscussionRequest,
+  PlaybackDiscussionPage,
+  PlaybackDiscussionEntry,
+  PortablePlaybackRow,
+  PortablePlaybackCheckpoint,
   WorkReferenceBundle,
   WorkRehydrateResult,
   SaveAgentMcpServerInput,
+  SaveAgentPersonaInput,
   SaveAgentProfileInput,
-  SendAgentMessageInput
+  GeneratePersonaCardInput,
+  GeneratedPersonaCardDraft,
+  SendAgentMessageInput,
+  ImportFileHealthCard,
+  ImportJobSummary,
+  ImportJobItemsPage,
+  CommitImportJobResult,
+  RevertImportJobResult,
+  WatchRecordRow,
+  ChangeWatchRecordDateInput,
+  BackfillWatchRecordsInput,
+  BackfillWatchRecordsResult,
+  UndoBackfillWatchRecordsInput
 } from './types'
 
 export const studioApi = {
@@ -88,6 +112,8 @@ export const studioApi = {
   createItem: (input: NewCuratorItemInput): Promise<number> =>
     invoke('curator_create_item', { input }),
   updateCell: (patch: CellPatch): Promise<void> => invoke('curator_update_cell', { patch }),
+  updateAnimeProgressGuarded: (patch: CellPatch, expectedProgress: number, expectedStatus: string, expectedTitle: string): Promise<boolean> =>
+    invoke('curator_update_anime_progress_guarded', { patch, expectedProgress, expectedStatus, expectedTitle }),
   batchStatus: (targets: [MediaCarrier, number][], status: string): Promise<number> =>
     invoke('curator_batch_status', { targets, status }),
   batchSeries: (
@@ -118,8 +144,14 @@ export const studioApi = {
     invoke('backup_preview_diff', { zipPath }),
   restoreBackup: (
     zipPath: string,
-    strategy: 'REPLACE' | 'MERGE_KEEP_LOCAL'
-  ): Promise<RestoreResult> => invoke('backup_restore', { zipPath, strategy }),
+    strategy: 'REPLACE' | 'MERGE_KEEP_LOCAL',
+    itemDecisions?: Record<string, import('./types').MergeItemDecision>
+  ): Promise<RestoreResult> =>
+    invoke('backup_restore', {
+      zipPath,
+      strategy,
+      itemDecisions: itemDecisions ?? null
+    }),
   exportBackup: (outputPath: string, includeCovers: boolean): Promise<BackupSummary> =>
     invoke('backup_export', { outputPath, includeCovers }),
   mountScanVault: (dirPath: string, mediaKind: string): Promise<VaultRootRow> =>
@@ -204,6 +236,16 @@ export const studioApi = {
     tier: TierListEntry['tier'] | null,
     sortOrder = 0
   ): Promise<void> => invoke('tier_list_save', { workKind, workId, tier, sortOrder }),
+  listWatchRecords: (animeId?: number | null): Promise<WatchRecordRow[]> =>
+    invoke('watch_records_list', { animeId: animeId ?? null }),
+  changeWatchRecordDate: (input: ChangeWatchRecordDateInput): Promise<WatchRecordRow> =>
+    invoke('watch_records_change_date', { input }),
+  backfillWatchRecords: (input: BackfillWatchRecordsInput): Promise<BackfillWatchRecordsResult> =>
+    invoke('watch_records_backfill', { input }),
+  undoBackfillWatchRecords: (input: UndoBackfillWatchRecordsInput): Promise<boolean> =>
+    invoke('watch_records_undo_backfill', { input }),
+  deleteWatchRecord: (recordId: number): Promise<boolean> =>
+    invoke('watch_records_delete', { recordId }),
   getCloudConfig: (): Promise<CloudEndpointConfig> => invoke('cloud_get_config'),
   setCloudConfig: (apiBase: string): Promise<CloudEndpointConfig> =>
     invoke('cloud_set_config', { apiBase }),
@@ -327,6 +369,14 @@ export const studioApi = {
       filters: [{ name: 'Markdown 文档', extensions: ['md'] }]
     })
   },
+  playbackDiscussion: <T extends PlaybackDiscussionEntry | PlaybackDiscussionPage>(request: PlaybackDiscussionRequest): Promise<T> =>
+    invoke('cloud_playback_discussion', { request }),
+  playbackPortableHistory: (): Promise<PortablePlaybackRow[]> => invoke('playback_portable_history'),
+  savePortablePlayback: (input: { animeId: number; title: string; episode: string; checkpoint: PortablePlaybackCheckpoint }): Promise<void> =>
+    invoke('playback_save_portable_history', { input }),
+  localCastDevices: (): Promise<{ id: string; name: string }[]> => invoke('local_cast_devices'),
+  localCastStart: (mediaToken: string, deviceId: string): Promise<void> => invoke('local_cast_start', { mediaToken, deviceId }),
+  localCastStop: (): Promise<void> => invoke('local_cast_stop'),
   playbackSources: () => invoke<PlaybackSource[]>('playback_sources'),
   playbackSearch: (source: string, query: string) =>
     invoke<PlaybackWork[]>('playback_search', { source, query }),
@@ -366,6 +416,24 @@ export const studioApi = {
   purgeUnusedTags: () => invoke<number>('tag_purge_unused'),
   toggleTagBlocked: (tagId: number, blocked: boolean) =>
     invoke<void>('tag_toggle_blocked', { tagId, blocked }),
+  updateTagColor: (tagId: number, color: number | null) =>
+    invoke<void>('tag_update_color', { tagId, color }),
+  reorderTags: (orderedIds: number[]) =>
+    invoke<void>('tags_reorder', { orderedIds }),
+  listWatchStatuses: () => invoke<WatchStatusItem[]>('watch_statuses_list'),
+  saveWatchStatus: (input: { id?: number | null; name: string; color: number }) =>
+    invoke<WatchStatusItem>('watch_status_save', {
+      id: input.id ?? null,
+      name: input.name,
+      color: input.color
+    }),
+  deleteWatchStatus: (id: number, replacementStatusId?: number | null) =>
+    invoke<number>('watch_status_delete', {
+      id,
+      replacementStatusId: replacementStatusId ?? null
+    }),
+  reorderWatchStatuses: (orderedIds: number[]) =>
+    invoke<void>('watch_statuses_reorder', { orderedIds }),
   listCharactersManage: () => invoke<CharacterManageItem[]>('characters_manage_list'),
   upsertCharacter: (input: UpsertCharacterInput) =>
     invoke<number>('character_upsert', { input }),
@@ -497,8 +565,12 @@ export const studioApi = {
     invoke('agent_delete_session', { sessionId }),
   agentLoadSessionData: (
     sessionId: string
-  ): Promise<{ messages: AgentMessage[]; proposals: AgentProposal[] }> =>
-    invoke('agent_load_session_data', { sessionId }),
+  ): Promise<{
+    messages: AgentMessage[]
+    proposals: AgentProposal[]
+    lastModelProvider: AgentConversationProvider | null
+    lastUsedPersona: AgentConversationPersona | null
+  }> => invoke('agent_load_session_data', { sessionId }),
   agentExportSessionMarkdown: async (
     sessionId: string,
     defaultFileName: string
@@ -571,7 +643,17 @@ export const studioApi = {
     invoke('get_cover_baseline_stats'),
   cleanupOrphanCovers: (dryRun = true): Promise<OrphanCoverCleanupResult> =>
     invoke('cleanup_orphan_covers', { dryRun }),
+  getCoverCacheStats: (): Promise<CoverCacheStats> =>
+    invoke('get_cover_cache_stats'),
+  clearCoverCache: (): Promise<CoverCacheClearResult> =>
+    invoke('clear_cover_cache'),
   agentListMemories: (): Promise<AgentMemory[]> => invoke('agent_list_memories'),
+  agentListPersonas: (): Promise<AgentPersona[]> => invoke('agent_list_personas'),
+  agentSavePersona: (input: SaveAgentPersonaInput): Promise<AgentPersona> =>
+    invoke('agent_save_persona', { input }),
+  agentDeletePersona: (id: string): Promise<void> => invoke('agent_delete_persona', { id }),
+  agentGeneratePersonaCard: (input: GeneratePersonaCardInput): Promise<GeneratedPersonaCardDraft> =>
+    invoke('agent_generate_persona_card', { input }),
   agentUpsertMemory: (
     category: string,
     content: string,
@@ -717,9 +799,99 @@ export const studioApi = {
   ): Promise<{
     proposal?: AgentProposal | null
     validCount: number
-    conflicts: unknown[]
-    skipped: unknown[]
+    conflicts: Array<{
+      code?: string
+      work_id?: number
+      title?: string
+      external_id?: string
+      reason?: string
+    }>
+    skipped: Array<{
+      code?: string
+      work_id?: number
+      title?: string
+      external_id?: string
+      reason?: string
+    }>
+    remainingBindableCount?: number
   }> => invoke('agent_create_proposal_from_verify_job', { sessionId, jobId }),
+  pickImportFile: async (): Promise<string | null> => {
+    const selected = await open({
+      multiple: false,
+      title: '选择要整理导入的清单文件',
+      filters: [
+        {
+          name: '清单与表格文件',
+          extensions: ['md', 'csv', 'tsv', 'json', 'txt', 'xlsx', 'xls', 'docx']
+        }
+      ]
+    })
+    return typeof selected === 'string' && selected.trim() ? selected.trim() : null
+  },
+  agentInspectImportFile: (
+    sessionId: string,
+    filePath: string,
+    sheetName?: string | null
+  ): Promise<ImportFileHealthCard> =>
+    invoke('agent_inspect_import_file', {
+      sessionId,
+      filePath,
+      sheetName: sheetName ?? null
+    }),
+  agentListImportJobs: (sessionId: string): Promise<ImportJobSummary[]> =>
+    invoke('agent_list_import_jobs', { sessionId }),
+  agentQueryImportJobItems: (params: {
+    jobId: string
+    category?: string | null
+    search?: string | null
+    offset?: number
+    limit?: number
+  }): Promise<ImportJobItemsPage> =>
+    invoke('agent_query_import_job_items', {
+      jobId: params.jobId,
+      category: params.category ?? null,
+      search: params.search ?? null,
+      offset: params.offset ?? 0,
+      limit: params.limit ?? 50
+    }),
+  agentCommitImportJob: (params: {
+    sessionId: string
+    jobId: string
+    selectedRowIndices: number[]
+    conflictStrategy?: string | null
+  }): Promise<CommitImportJobResult> =>
+    invoke('agent_commit_import_job', {
+      sessionId: params.sessionId,
+      jobId: params.jobId,
+      selectedRowIndices: params.selectedRowIndices,
+      conflictStrategy: params.conflictStrategy ?? null
+    }),
+  agentRevertImportJob: (sessionId: string, jobId: string): Promise<RevertImportJobResult> =>
+    invoke('agent_revert_import_job', { sessionId, jobId }),
+  agentStartVerifyFromImportJob: (
+    sessionId: string,
+    jobId: string,
+    kindFilter?: string | null
+  ): Promise<AgentVerifyJobSummary> =>
+    invoke('agent_start_verify_from_import_job', {
+      sessionId,
+      jobId,
+      kindFilter: kindFilter ?? null
+    }),
+  agentRehydrateFromImportJob: (
+    sessionId: string,
+    jobId: string
+  ): Promise<{
+    proposal: AgentProposal | null
+    filledCount: number
+    remoteCoverCount: number
+    localFallbackCoverCount: number
+    skippedCount: number
+  }> =>
+    invoke('agent_rehydrate_from_import_job', {
+      sessionId,
+      jobId
+    }),
   onAgentStream: (handler: (env: AgentStreamEnvelope) => void): Promise<UnlistenFn> =>
     listen<AgentStreamEnvelope>('agent://stream', (ev) => handler(ev.payload)),
   openPopoutWindow: (params: {
@@ -738,23 +910,86 @@ export const studioApi = {
     }),
   focusPopoutIfOpen: (label: string): Promise<boolean> =>
     invoke('studio_focus_popout_if_open', { label }),
-  showMainWindow: (): Promise<void> => invoke('studio_show_main_window')
+  showMainWindow: (): Promise<void> => invoke('studio_show_main_window'),
+  enterAgentFloatingPill: (
+    snapshot?: import('./utils/popout').AgentPillSnapshot
+  ): Promise<void> =>
+    invoke('studio_enter_agent_floating_pill', { snapshot: snapshot ?? null }),
+  exitAgentFloatingPill: (focusAgent = true): Promise<void> =>
+    invoke('studio_exit_agent_floating_pill', { focusAgent }),
+  syncAgentPillState: (
+    snapshot: import('./utils/popout').AgentPillSnapshot
+  ): Promise<void> =>
+    invoke('studio_sync_agent_pill_state', { snapshot }),
+  getAgentPillState: (): Promise<import('./utils/popout').AgentPillSnapshot> =>
+    invoke('studio_get_agent_pill_state'),
+  getAgentWindowState: (): Promise<import('./utils/popout').AgentWindowState> =>
+    invoke('studio_get_agent_window_state'),
+  resizeAgentPill: (width: number, height: number): Promise<void> =>
+    invoke('studio_resize_agent_pill', { width, height }),
+  closeAgentAndPill: (): Promise<void> => invoke('studio_close_agent_and_pill'),
+  titleAlignListCandidates: (
+    kindFilter: string
+  ): Promise<import('./types').TitleAlignCandidateList> =>
+    invoke('title_align_list_candidates', { kindFilter }),
+  titleAlignFetchBatch: (
+    targets: import('./types').TitleAlignCandidate[]
+  ): Promise<import('./types').TitleAlignPreviewRow[]> =>
+    invoke('title_align_fetch_batch', { targets }),
+  titleAlignApply: (request: {
+    kindFilter: string
+    items: import('./types').ApplyTitleAlignItem[]
+  }): Promise<import('./types').TitleAlignBatchSummary> =>
+    invoke('title_align_apply', { request }),
+  titleAlignListBatches: (): Promise<import('./types').TitleAlignBatchSummary[]> =>
+    invoke('title_align_list_batches'),
+  titleAlignRevert: (batchId: string): Promise<import('./types').RevertTitleAlignResult> =>
+    invoke('title_align_revert', { batchId })
 }
 
 export const STUDIO_DESKTOP_VERSION = version
 
+let defaultMediaBaseUrl = ''
+const mediaBaseListeners = new Set<(url: string) => void>()
+
+export function setDefaultMediaBaseUrl(url: string): void {
+  const next = (url || '').trim().replace(/\/+$/, '')
+  if (next === defaultMediaBaseUrl) return
+  defaultMediaBaseUrl = next
+  for (const cb of mediaBaseListeners) {
+    cb(next)
+  }
+}
+
+export function getDefaultMediaBaseUrl(): string {
+  return defaultMediaBaseUrl
+}
+
+export function subscribeDefaultMediaBaseUrl(cb: (url: string) => void): () => void {
+  mediaBaseListeners.add(cb)
+  return () => {
+    mediaBaseListeners.delete(cb)
+  }
+}
+
 /**
- * 生成封面加载候选地址链：
- * 1. 将 `http(s)://lain.bgm.tv/...` 优先切到镜像 `https://img-bgm.xunlys.top/...`，失败再回退官方 HTTPS；
- * 2. 其余 `http://` 封面优先尝试 HTTPS，再回退原地址；
- * 3. `animeow-cover://` 映射到本机媒体服务 `/cover/*`。
+ * 生成封面与角色头像加载候选地址链：
+ * 1. `animeow-cover://` 与历史 `file://.../covers/...` 映射到本机媒体服务 `/cover/*`；
+ * 2. 远程 `http(s)://`（含 `lain.bgm.tv` / `img-bgm.xunlys.top` / `//...`）优先走本机 `/cover-cache?u=...` 落盘缓存，
+ *    同时保留原远程回退链（镜像优先 + 官方回退）作为极端故障兜底。
  */
-export function resolveCoverCandidates(coverUrl: string, mediaBaseUrl: string): string[] {
+export function resolveCoverCandidates(
+  coverUrl: string,
+  mediaBaseUrl = '',
+  options?: { thumbWidth?: number }
+): string[] {
   const raw = (coverUrl || '').trim()
   if (!raw) return []
 
+  const effectiveBase = (mediaBaseUrl || defaultMediaBaseUrl || '').trim().replace(/\/+$/, '')
+
   if (raw.startsWith('animeow-cover://')) {
-    if (!mediaBaseUrl) return []
+    if (!effectiveBase) return []
     const rel = raw.slice('animeow-cover://'.length).replace(/^\/+/, '')
     if (!rel) return []
     const encoded = rel
@@ -762,14 +997,14 @@ export function resolveCoverCandidates(coverUrl: string, mediaBaseUrl: string): 
       .filter((seg) => seg.length > 0)
       .map((seg) => encodeURIComponent(seg))
       .join('/')
-    return [`${mediaBaseUrl}/cover/${encoded}`]
+    return [`${effectiveBase}/cover/${encoded}`]
   }
 
   // 兼容历史上从手机端/旧版桌面残留的 file://.../covers/... 本地路径
   if (/^file:\/\//i.test(raw) || /^[a-zA-Z]:[\\/]/.test(raw) || raw.startsWith('/')) {
     const normalized = raw.replace(/^file:\/\/\/?/i, '').replace(/\\/g, '/')
     const markerIdx = normalized.toLowerCase().lastIndexOf('/covers/')
-    if (markerIdx >= 0 && mediaBaseUrl) {
+    if (markerIdx >= 0 && effectiveBase) {
       const rel = normalized.slice(markerIdx + '/covers/'.length).replace(/^\/+/, '')
       if (rel) {
         const encoded = rel
@@ -777,39 +1012,49 @@ export function resolveCoverCandidates(coverUrl: string, mediaBaseUrl: string): 
           .filter((seg) => seg.length > 0)
           .map((seg) => encodeURIComponent(seg))
           .join('/')
-        return [`${mediaBaseUrl}/cover/${encoded}`]
+        return [`${effectiveBase}/cover/${encoded}`]
       }
     }
     return []
   }
 
-  const bgmMatch = raw.match(/^https?:\/\/lain\.bgm\.tv(\/.*)$/i)
+  const normalizedRemote = raw.startsWith('//') ? `https:${raw}` : raw
+  let directCandidates: string[] = []
+
+  const bgmMatch = normalizedRemote.match(/^https?:\/\/lain\.bgm\.tv(\/.*)$/i)
   if (bgmMatch) {
     const path = bgmMatch[1]
-    return [
+    directCandidates = [
       `https://img-bgm.xunlys.top${path}`,
       `https://lain.bgm.tv${path}`,
     ]
+  } else {
+    const mirrorMatch = normalizedRemote.match(/^https?:\/\/img-bgm\.xunlys\.top(\/.*)$/i)
+    if (mirrorMatch) {
+      const path = mirrorMatch[1]
+      directCandidates = [
+        `https://img-bgm.xunlys.top${path}`,
+        `https://lain.bgm.tv${path}`,
+      ]
+    } else if (normalizedRemote.startsWith('https://')) {
+      directCandidates = [normalizedRemote]
+    } else if (normalizedRemote.startsWith('http://')) {
+      directCandidates = [`https://${normalizedRemote.slice('http://'.length)}`, normalizedRemote]
+    }
   }
 
-  const mirrorMatch = raw.match(/^https?:\/\/img-bgm\.xunlys\.top(\/.*)$/i)
-  if (mirrorMatch) {
-    const path = mirrorMatch[1]
+  if (directCandidates.length === 0) return []
+  if (effectiveBase) {
+    const thumbParam =
+      options?.thumbWidth && Number.isFinite(options.thumbWidth) && options.thumbWidth > 0
+        ? `&w=${Math.round(options.thumbWidth)}`
+        : ''
     return [
-      `https://img-bgm.xunlys.top${path}`,
-      `https://lain.bgm.tv${path}`,
+      `${effectiveBase}/cover-cache?u=${encodeURIComponent(directCandidates[0])}${thumbParam}`,
+      ...directCandidates,
     ]
   }
-
-  if (raw.startsWith('https://')) {
-    return [raw]
-  }
-
-  if (raw.startsWith('http://')) {
-    return [`https://${raw.slice('http://'.length)}`, raw]
-  }
-
-  return []
+  return directCandidates
 }
 
 export function resolveCoverSrc(coverUrl: string, mediaBaseUrl: string): string | null {
@@ -909,74 +1154,8 @@ export function spinePaletteColor(item: CuratorItem): string {
   return palette[(item.id + item.title.length) % palette.length]
 }
 
-export type StatusLane = 'active' | 'done' | 'planned' | 'hold'
-
-const ACTIVE_STATUS_SET = new Set([
-  '在看',
-  '在读',
-  '在玩',
-  '在听',
-  '追番',
-  '追更',
-  '观看中',
-  '游玩中',
-  '收听中',
-  '进行中'
-])
-const DONE_STATUS_SET = new Set([
-  '看完',
-  '已看',
-  '读完',
-  '已读',
-  '已玩',
-  '已听',
-  '通关',
-  '已完成',
-  '完结'
-])
-const PLANNED_STATUS_SET = new Set([
-  '想看',
-  '想读',
-  '未看',
-  '未读',
-  '待看',
-  '想玩',
-  '想听',
-  '计划',
-  '计划看',
-  '愿单'
-])
-const HOLD_STATUS_SET = new Set(['搁置', '暂搁', '暂停', '弃坑', '抛弃', '已弃'])
-
-export function classifyStatusLane(rawStatus: string | null | undefined): StatusLane {
-  const s = (rawStatus ?? '').trim()
-  if (ACTIVE_STATUS_SET.has(s)) return 'active'
-  if (DONE_STATUS_SET.has(s)) return 'done'
-  if (PLANNED_STATUS_SET.has(s)) return 'planned'
-  if (HOLD_STATUS_SET.has(s)) return 'hold'
-  if (s.includes('想') || s.includes('未') || s.includes('待') || s.includes('计划')) return 'planned'
-  if (s.includes('在') || s.includes('追') || s.includes('中')) return 'active'
-  if (s.includes('完') || s.includes('已') || s.includes('通关')) return 'done'
-  return 'hold'
-}
-
-export function statusOptionsFor(kind: MediaCarrier, currentStatus?: string): string[] {
-  let base: string[]
-  switch (kind) {
-    case 'anime':
-    case 'book':
-      base = ['在看', '看完', '想看', '未看', '搁置', '弃坑']
-      break
-    case 'game':
-      base = ['想玩', '在玩', '已玩', '搁置', '弃坑']
-      break
-    case 'audio':
-      base = ['想听', '在听', '已听', '搁置', '弃坑']
-      break
-  }
-  const cur = currentStatus?.trim()
-  if (cur && !base.includes(cur)) {
-    return [cur, ...base]
-  }
-  return base
-}
+export {
+  classifyStatusLane,
+  statusOptionsFor,
+  type StatusLane
+} from './utils/taxonomy'

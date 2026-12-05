@@ -1,5 +1,6 @@
 package com.animeow.app.data.audio
 
+import com.animeow.app.data.local.dropWatchDateEditColumnsForLegacyFixture
 import android.app.Application
 import androidx.room.Room
 import androidx.room.RoomDatabase
@@ -98,6 +99,7 @@ class AudioWorkTest {
         var db = open()
         try {
             db.libraryDao().insertAnime(AnimeEntity(title = "保留动画", watchedEpisodes = 7))
+            db.openHelper.writableDatabase.dropWatchDateEditColumnsForLegacyFixture()
             db.openHelper.writableDatabase.execSQL("ALTER TABLE animes DROP COLUMN updatedAt")
             db.openHelper.writableDatabase.apply { execSQL("DROP TABLE audio_works"); execSQL("DROP INDEX index_games_vndbId"); execSQL("ALTER TABLE games DROP COLUMN vndbId"); execSQL("ALTER TABLE games DROP COLUMN tags"); execSQL("ALTER TABLE series DROP COLUMN linkedMediaJson"); execSQL("ALTER TABLE animes DROP COLUMN memo"); execSQL("ALTER TABLE animes DROP COLUMN seriesRole"); execSQL("ALTER TABLE animes DROP COLUMN bookReadVolumes"); execSQL("ALTER TABLE animes DROP COLUMN bookReadChapters"); execSQL("ALTER TABLE animes DROP COLUMN sourceRatingJson"); version = 16 }
             db.close(); db = open()

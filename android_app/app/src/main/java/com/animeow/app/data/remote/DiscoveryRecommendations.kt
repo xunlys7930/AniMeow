@@ -19,7 +19,8 @@ data class DiscoveryPreferenceProfile(
     val ownedTitles: Set<String> = emptySet(),
 )
 
-private val DISCOVERY_TITLE_PUNCTUATION = Regex("[\\p{Punct}\\p{IsPunctuation}\\p{Space}　·・～~]+")
+// Android 8–9 的正则不支持带 Is 前缀的 Unicode 类别。
+private val DISCOVERY_TITLE_PUNCTUATION = Regex("[\\p{Punct}\\p{P}\\p{Space}　·・～~]+")
 
 /** 标题归一化：统一全角/半角与大小写并忽略标点与空白，用于推荐去重和已藏品排除。 */
 internal fun normalizedDiscoveryTitle(value: String?): String {
@@ -62,14 +63,26 @@ internal fun discoveryPreferenceProfile(works: List<AnimeEntity>, tags: List<Tag
 
 internal fun recommendationTag(value: String): String = (discoveryAniListGenres[value] ?: value).lowercase().replace(" ", "")
 
+internal data class RecommendedDiscoveryOutcome(
+    val items: List<RemoteAnime>,
+    val skippedOwnedCount: Int,
+)
+
 /** Rank only the fetched candidate batch; a public rating is never rewritten as a recommendation score. */
-internal fun recommendedDiscoveryItems(items: List<RemoteAnime>, profile: DiscoveryPreferenceProfile, today: LocalDate = LocalDate.now()): List<RemoteAnime> {
+internal fun recommendedDiscoveryItems(items: List<RemoteAnime>, profile: DiscoveryPreferenceProfile, today: LocalDate = LocalDate.now()): List<RemoteAnime> =
+    recommendedDiscoveryOutcome(items, profile, today).items
+
+internal fun recommendedDiscoveryOutcome(items: List<RemoteAnime>, profile: DiscoveryPreferenceProfile, today: LocalDate = LocalDate.now()): RecommendedDiscoveryOutcome {
     val seenIdentities = mutableSetOf<String>()
     val seenTitles = mutableSetOf<String>()
+    val skippedOwnedKeys = mutableSetOf<String>()
     val candidates = items.filter { item ->
         val sourceKeys = item.discoverySourceKeys()
         val titleKeys = item.discoveryTitleKeys()
-        if (sourceKeys.any { it in profile.owned } || titleKeys.any { it in profile.ownedTitles }) return@filter false
+        if (sourceKeys.any { it in profile.owned } || titleKeys.any { it in profile.ownedTitles }) {
+            skippedOwnedKeys += (sourceKeys.firstOrNull() ?: titleKeys.firstOrNull() ?: item.uniqueKey)
+            return@filter false
+        }
         if ((item.ratingCount ?: 0) < 100 || item.score == null || item.score !in 0.0..10.0) return@filter false
         if (runCatching { LocalDate.parse(item.airDate).isAfter(today) }.getOrDefault(false)) return@filter false
         if (sourceKeys.any { it in seenIdentities } || titleKeys.any { it in seenTitles }) return@filter false
@@ -98,5 +111,5 @@ internal fun recommendedDiscoveryItems(items: List<RemoteAnime>, profile: Discov
         selected += next; remaining.remove(next)
         tags(next).forEach { seenTags[it] = (seenTags[it] ?: 0) + 1 }
     }
-    return selected
+    return RecommendedDiscoveryOutcome(items = selected, skippedOwnedCount = skippedOwnedKeys.size)
 }

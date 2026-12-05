@@ -166,12 +166,12 @@ fun BangumiImportScreen(
                         )
                         is BangumiImportUiState.Loading -> BusyCard(
                             when {
-                                current.username.isBlank() -> "正在读取你的 Bangumi 收藏"
-                                boundAccount != null && current.username == boundAccount -> "正在读取你的 Bangumi 收藏（含私密）"
-                                else -> "正在读取 ${current.username} 的公开收藏"
+                                current.username.isBlank() -> "正在读取你的 Bangumi 收藏（离开此页也会在后台继续）"
+                                boundAccount != null && current.username == boundAccount -> "正在读取你的 Bangumi 收藏（含私密，离开此页也会在后台继续）"
+                                else -> "正在读取 ${current.username} 的公开收藏（离开此页也会在后台继续）"
                             },
                         )
-                        is BangumiImportUiState.Importing -> BusyCard("正在导入 ${current.preview.candidates.size} 部作品，请稍候…")
+                        is BangumiImportUiState.Importing -> BusyCard("正在导入 ${current.preview.candidates.size} 部作品，离开此页也会在后台继续…")
                         is BangumiImportUiState.Error -> ResultCard(
                             title = "暂时无法继续",
                             body = current.message,

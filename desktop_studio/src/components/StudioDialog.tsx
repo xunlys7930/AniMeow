@@ -43,12 +43,23 @@ export const StudioDialogProvider: React.FC<{ children: React.ReactNode }> = ({ 
   const activeRef = useRef<ActiveDialogState | null>(null)
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null)
   const confirmBtnRef = useRef<HTMLButtonElement | null>(null)
+  const previousFocusRef = useRef<HTMLElement | null>(null)
 
   const pumpNext = useCallback(() => {
     if (activeRef.current) return
     const next = queueRef.current.shift() ?? null
+    if (next && !previousFocusRef.current && document.activeElement instanceof HTMLElement) {
+      previousFocusRef.current = document.activeElement
+    }
     activeRef.current = next
     setActive(next)
+    if (!next && previousFocusRef.current) {
+      const target = previousFocusRef.current
+      previousFocusRef.current = null
+      if (target.isConnected) {
+        window.requestAnimationFrame(() => target.focus({ preventScroll: true }))
+      }
+    }
   }, [])
 
   const finishCurrent = useCallback(

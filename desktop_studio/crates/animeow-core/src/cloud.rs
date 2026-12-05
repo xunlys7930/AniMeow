@@ -1,3 +1,10 @@
+mod playback;
+pub use playback::{
+    fetch_playback_episodes, fetch_playback_sources, is_valid_playback_url,
+    is_valid_proxy_segment_url, resolve_playback_stream, search_playback_works, PlaybackEpisode,
+    PlaybackLine, PlaybackSource, PlaybackStream, PlaybackWork,
+};
+
 use crate::dpapi::{
     clear_cloud_session, load_cloud_session, save_cloud_session, PublicBangumiProfile,
     PublicCloudSessionInfo, StoredCloudSession,
@@ -15,7 +22,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub const DEFAULT_CLOUD_API_BASE: &str = "https://www.xunlys.top";
@@ -249,14 +257,22 @@ pub fn save_cloud_endpoint_config(
     Ok(cfg)
 }
 
-fn build_secure_http_client(timeout_secs: u64) -> Result<Client> {
-    // 禁用自动重定向以杜绝 HTTPS -> HTTP 静默降级或跨域转发 Authorization 头
-    Client::builder()
-        .user_agent(STUDIO_UA)
-        .redirect(Policy::none())
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|e| StudioError::InvalidInput(format!("初始化安全网络客户端失败：{e}")))
+static SHARED_SECURE_HTTP_CLIENT: LazyLock<std::result::Result<Client, String>> =
+    LazyLock::new(|| {
+        // 禁用自动重定向以杜绝 HTTPS -> HTTP 静默降级或跨域转发 Authorization 头
+        Client::builder()
+            .user_agent(STUDIO_UA)
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| format!("初始化安全网络客户端失败：{e}"))
+    });
+
+fn build_secure_http_client(_timeout_secs: u64) -> Result<Client> {
+    SHARED_SECURE_HTTP_CLIENT
+        .as_ref()
+        .cloned()
+        .map_err(|e| StudioError::InvalidInput(e.clone()))
 }
 
 async fn cloud_json_request_raw(
@@ -279,7 +295,10 @@ async fn cloud_json_request_raw(
         load_cloud_session(studio_data_dir).ok().flatten()
     };
 
-    let mut req = client.request(method, url).header("Accept", "application/json");
+    let mut req = client
+        .request(method, url)
+        .timeout(Duration::from_secs(timeout_secs))
+        .header("Accept", "application/json");
     if let Some(ref sess) = pinned_session {
         if require_auth {
             req = req.header("Authorization", format!("Bearer {}", sess.token));
@@ -318,7 +337,14 @@ async fn cloud_json_request_raw(
                 }
             }
         }
-        return Err(StudioError::InvalidInput(server_msg));
+        let formatted_err = if matches!(status.as_u16(), 429 | 503)
+            && !server_msg.contains(&format!("HTTP {}", status.as_u16()))
+        {
+            format!("HTTP {}：{server_msg}", status.as_u16())
+        } else {
+            server_msg
+        };
+        return Err(StudioError::InvalidInput(formatted_err));
     }
 
     if let Some("error") = parsed.get("status").and_then(|v| v.as_str()) {
@@ -350,6 +376,68 @@ async fn cloud_json_request(
     )
     .await?;
     Ok(parsed.get("data").cloned().unwrap_or(parsed))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackDiscussionRequest {
+    pub subject_id: i64,
+    pub episode_id: i64,
+    pub kind: PlaybackDiscussionKind,
+    pub from_ms: Option<u32>,
+    pub before_id: Option<i64>,
+    pub post: Option<PlaybackDiscussionPost>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PlaybackDiscussionKind {
+    Comment,
+    Danmaku,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackDiscussionPost {
+    pub content: String,
+    pub client_id: String,
+    pub time_ms: Option<u32>,
+    pub spoiler: bool,
+}
+
+pub async fn cloud_playback_discussion(
+    studio_data_dir: &Path,
+    request: PlaybackDiscussionRequest,
+) -> Result<Value> {
+    if request.subject_id <= 0 || request.episode_id <= 0 {
+        return Err(StudioError::InvalidInput("这集还未匹配讨论区".into()));
+    }
+    let kind = match request.kind {
+        PlaybackDiscussionKind::Comment => "comment",
+        PlaybackDiscussionKind::Danmaku => "danmaku",
+    };
+    let base = "/api/community/watch/items";
+    if let Some(post) = request.post {
+        let body = json!({
+            "subject_id": request.subject_id,
+            "episode_id": request.episode_id,
+            "kind": kind,
+            "content": post.content,
+            "client_id": post.client_id,
+            "time_ms": post.time_ms,
+            "spoiler": post.spoiler,
+        });
+        return cloud_json_request(studio_data_dir, Method::POST, base, Some(body), true, 12).await;
+    }
+    let mut path = format!(
+        "{base}?subject_id={}&episode_id={}&kind={kind}&from_ms={}",
+        request.subject_id, request.episode_id, request.from_ms.unwrap_or(0).min(86_400_000)
+    );
+    if let Some(before) = request.before_id.filter(|id| *id > 0) {
+        path.push_str(&format!("&before_id={before}"));
+    }
+    let has_session = load_cloud_session(studio_data_dir)?.is_some();
+    cloud_json_request(studio_data_dir, Method::GET, &path, None, has_session, 12).await
 }
 
 fn extract_public_bangumi(val: Option<&Value>) -> Option<PublicBangumiProfile> {
@@ -632,6 +720,23 @@ pub async fn cloud_download_backup_to_staging(
     if backup_id <= 0 {
         return Err(StudioError::InvalidInput("云备份编号无效".into()));
     }
+    let normalized_expected = expected_hash
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase);
+
+    let staging_dir = studio_data_dir.join("cloud_staging");
+    let out_path = staging_dir.join(format!("cloud-backup-{backup_id}.animeow.zip"));
+    if let Some(ref exp) = normalized_expected {
+        if out_path.is_file() {
+            if let Ok(local_hash) = compute_file_sha256_hex(&out_path) {
+                if &local_hash == exp {
+                    return Ok(out_path.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+
     let sess = load_cloud_session(studio_data_dir)?
         .ok_or_else(|| StudioError::InvalidInput("请先登录追番喵云端账号".into()))?;
     let cfg = load_cloud_endpoint_config(studio_data_dir);
@@ -1543,270 +1648,6 @@ pub async fn lookup_dlsite_audio_catalog(
 }
 
 // ============================================================================
-// 在线追番播放源网关（复用 Android 端 /api/playback/* 同源服务契约）
-// ============================================================================
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PlaybackSource {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    pub rules_version: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PlaybackWork {
-    pub id: String,
-    pub title: String,
-    pub cover_url: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PlaybackEpisode {
-    pub id: String,
-    pub label: String,
-    pub number: Option<i64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PlaybackLine {
-    pub id: String,
-    pub name: String,
-    pub episodes: Vec<PlaybackEpisode>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PlaybackStream {
-    pub url: String,
-    pub mime_type: String,
-    pub headers: HashMap<String, String>,
-}
-
-fn is_public_playback_host(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-    if lower.is_empty()
-        || !lower.contains('.')
-        || lower.starts_with('[')
-        || lower == "localhost"
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
-        || lower.ends_with(".localhost")
-    {
-        return false;
-    }
-    if lower.parse::<std::net::IpAddr>().is_ok() {
-        return false;
-    }
-    true
-}
-
-pub fn is_valid_playback_url(raw: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
-        return false;
-    };
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
-        return false;
-    }
-    if let Some(port) = parsed.port() {
-        if port != 443 {
-            return false;
-        }
-    }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    is_public_playback_host(host)
-}
-
-/// 本地 HLS 代理重写分片校验：允许公网域名 http/https，依然严格拒绝回环、内网与裸 IP
-pub fn is_valid_proxy_segment_url(raw: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
-        return false;
-    };
-    if !matches!(parsed.scheme(), "https" | "http")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return false;
-    }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    is_public_playback_host(host)
-}
-
-pub async fn fetch_playback_sources(studio_data_dir: &Path) -> Result<Vec<PlaybackSource>> {
-    let val = cloud_json_request(
-        studio_data_dir,
-        Method::GET,
-        "api/playback/sources",
-        None,
-        false,
-        15,
-    )
-    .await?;
-    let mut out = Vec::new();
-    let rows_opt = val
-        .as_array()
-        .or_else(|| val.get("data").and_then(|d| d.as_array()));
-    if let Some(rows) = rows_opt {
-        for r in rows {
-            let id = r.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-            let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-            if id.is_empty() || name.is_empty() {
-                continue;
-            }
-            out.push(PlaybackSource {
-                id,
-                name,
-                version: r.get("version").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                rules_version: r
-                    .get("rulesVersion")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            });
-        }
-    }
-    Ok(out)
-}
-
-pub async fn search_playback_works(
-    studio_data_dir: &Path,
-    source: &str,
-    query: &str,
-) -> Result<Vec<PlaybackWork>> {
-    let q = query.trim();
-    if q.is_empty() {
-        return Ok(Vec::new());
-    }
-    let path = format!(
-        "api/playback/search?source={}&q={}",
-        urlencoding_component(source.trim()),
-        urlencoding_component(q)
-    );
-    let val = cloud_json_request(studio_data_dir, Method::GET, &path, None, false, 18).await?;
-    let mut out = Vec::new();
-    let rows_opt = val
-        .as_array()
-        .or_else(|| val.get("data").and_then(|d| d.as_array()));
-    if let Some(rows) = rows_opt {
-        for r in rows {
-            let id = r.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-            let title = r.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-            if id.is_empty() || title.is_empty() {
-                continue;
-            }
-            out.push(PlaybackWork {
-                id,
-                title,
-                cover_url: r.get("coverUrl").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            });
-        }
-    }
-    Ok(out)
-}
-
-pub async fn fetch_playback_episodes(
-    studio_data_dir: &Path,
-    source: &str,
-    work_id: &str,
-) -> Result<Vec<PlaybackLine>> {
-    let path = format!(
-        "api/playback/episodes?source={}&workId={}",
-        urlencoding_component(source.trim()),
-        urlencoding_component(work_id.trim())
-    );
-    let val = cloud_json_request(studio_data_dir, Method::GET, &path, None, false, 18).await?;
-    let mut lines = Vec::new();
-    let arr_opt = val
-        .get("lines")
-        .or_else(|| val.get("data").and_then(|d| d.get("lines")))
-        .and_then(|l| l.as_array());
-    if let Some(arr) = arr_opt {
-        for line in arr {
-            let id = line.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let name = line.get("name").and_then(|v| v.as_str()).unwrap_or("默认线路").to_string();
-            let mut eps = Vec::new();
-            if let Some(ep_arr) = line.get("episodes").and_then(|e| e.as_array()) {
-                for ep in ep_arr {
-                    let eid = ep.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let label = ep.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    if eid.is_empty() {
-                        continue;
-                    }
-                    let number = ep.get("number").and_then(|v| v.as_i64()).filter(|&n| n > 0);
-                    eps.push(PlaybackEpisode {
-                        id: eid,
-                        label,
-                        number,
-                    });
-                }
-            }
-            lines.push(PlaybackLine {
-                id,
-                name,
-                episodes: eps,
-            });
-        }
-    }
-    Ok(lines)
-}
-
-pub async fn resolve_playback_stream(
-    studio_data_dir: &Path,
-    source: &str,
-    work_id: &str,
-    episode_id: &str,
-) -> Result<PlaybackStream> {
-    let path = format!(
-        "api/playback/resolve?source={}&workId={}&episodeId={}",
-        urlencoding_component(source.trim()),
-        urlencoding_component(work_id.trim()),
-        urlencoding_component(episode_id.trim())
-    );
-    let val = cloud_json_request(studio_data_dir, Method::GET, &path, None, false, 22).await?;
-    let data = val.get("data").unwrap_or(&val);
-    let url = data
-        .get("url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if !is_valid_playback_url(&url) {
-        return Err(StudioError::InvalidInput(
-            "来源返回的播放地址不可用，请切换其他线路".into(),
-        ));
-    }
-    let mime_type = data
-        .get("mimeType")
-        .and_then(|v| v.as_str())
-        .unwrap_or("application/x-mpegURL")
-        .to_string();
-    let mut headers = HashMap::new();
-    if let Some(obj) = data.get("headers").and_then(|v| v.as_object()) {
-        for key in ["Referer", "User-Agent"] {
-            if let Some(hv) = obj.get(key).and_then(|v| v.as_str()) {
-                let clean = hv.trim();
-                if !clean.is_empty() && !clean.contains('\r') && !clean.contains('\n') {
-                    headers.insert(key.to_string(), clean.to_string());
-                }
-            }
-        }
-    }
-    Ok(PlaybackStream {
-        url,
-        mime_type,
-        headers,
-    })
-}
-
-// ============================================================================
 // 每日放送表（Bangumi 公开 Calendar API）
 // ============================================================================
 
@@ -2646,11 +2487,10 @@ pub async fn search_bangumi_via_server_first(
 
     // 动画 / 书籍 / 游戏走服务端 /api/catalog/public/bangumi，国内零梯子可用
     if bgm_type != 3 {
-        if let Ok(env) = cloud_json_request_raw(
-            studio_data_dir,
-            Method::POST,
-            "api/catalog/public/bangumi",
-            Some(json!({
+        let use_default_relay = is_default_cloud_api_base(&cfg.api_base);
+        let skip_relay = use_default_relay && is_bangumi_relay_in_cooldown();
+        if !skip_relay {
+            let search_body = json!({
                 "method": "POST",
                 "path": "/v0/search/subjects?limit=16&offset=0",
                 "body": {
@@ -2658,39 +2498,68 @@ pub async fn search_bangumi_via_server_first(
                     "sort": "match",
                     "filter": { "type": [bgm_type] }
                 }
-            })),
-            false,
-            16,
-        )
-        .await
-        {
-            if let Some(arr) = env
-                .get("data")
-                .and_then(|d| d.get("data"))
-                .and_then(|v| v.as_array())
-            {
-                let mut hits = Vec::new();
-                for item in arr.iter().take(16) {
-                    if item["type"].as_i64().is_some_and(|item_type| item_type != bgm_type) {
-                        continue;
+            });
+            let relay_timeout = if use_default_relay { 4 } else { 10 };
+            let relay_res = cloud_json_request_raw(
+                studio_data_dir,
+                Method::POST,
+                "api/catalog/public/bangumi",
+                Some(search_body.clone()),
+                false,
+                relay_timeout,
+            )
+            .await;
+
+            match relay_res {
+                Ok(env) => {
+                    if use_default_relay {
+                        record_bangumi_relay_success();
                     }
-                    if let Some(d) = parse_bgm_subject_to_discovery(item, normalized_kind, &cfg.api_base) {
-                        hits.push(RemoteCatalogHit {
-                            kind: d.kind,
-                            external_source: d.external_source,
-                            external_id: d.external_id,
-                            title: d.title,
-                            original_title: d.original_title,
-                            cover_url: d.cover_url,
-                            release_date: d.air_date,
-                            total_episodes: d.total_episodes,
-                            public_score: d.score,
-                            studio_or_circle: String::new(),
-                            synopsis: d.summary,
-                        });
+                    if let Some(arr) = env
+                        .get("data")
+                        .and_then(|d| d.get("data"))
+                        .and_then(|v| v.as_array())
+                    {
+                        let hits = parse_bgm_v0_search_hits(arr, bgm_type, normalized_kind, &cfg.api_base);
+                        if crate::studio_features::should_fallback_legacy_bgm_search(
+                            &hits,
+                            q,
+                            normalized_kind,
+                        ) {
+                            match tokio::time::timeout(
+                                Duration::from_secs(6),
+                                fetch_bgm_legacy_via_server_or_direct(
+                                    studio_data_dir,
+                                    q,
+                                    bgm_type,
+                                    normalized_kind,
+                                    &cfg.api_base,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(legacy_hits) if !legacy_hits.is_empty() => {
+                                    return Ok(crate::studio_features::merge_bgm_hits_with_exact_top(
+                                        hits,
+                                        legacy_hits,
+                                        q,
+                                    ));
+                                }
+                                Ok(_) => {}
+                                Err(_) => {
+                                    eprintln!(
+                                        "[animeow-bangumi] 旧版补查超过 6s，已直接保留主搜索结果 (q={q})"
+                                    );
+                                }
+                            }
+                        }
+                        return Ok(hits);
                     }
                 }
-                return Ok(hits);
+                Err(_) if use_default_relay => {
+                    record_bangumi_relay_failure();
+                }
+                Err(_) => {}
             }
         }
     }
@@ -2703,12 +2572,104 @@ pub async fn search_bangumi_via_server_first(
     Ok(hits)
 }
 
+fn parse_bgm_v0_search_hits(
+    arr: &[Value],
+    bgm_type: i64,
+    normalized_kind: &str,
+    api_base: &str,
+) -> Vec<RemoteCatalogHit> {
+    let mut hits = Vec::new();
+    for item in arr.iter().take(16) {
+        if item["type"]
+            .as_i64()
+            .is_some_and(|item_type| item_type != bgm_type)
+        {
+            continue;
+        }
+        if let Some(d) = parse_bgm_subject_to_discovery(item, normalized_kind, api_base) {
+            hits.push(RemoteCatalogHit {
+                kind: d.kind,
+                external_source: d.external_source,
+                external_id: d.external_id,
+                title: d.title,
+                original_title: d.original_title,
+                cover_url: d.cover_url,
+                release_date: d.air_date,
+                total_episodes: d.total_episodes,
+                public_score: d.score,
+                studio_or_circle: String::new(),
+                synopsis: d.summary,
+            });
+        }
+    }
+    hits
+}
+
+async fn fetch_bgm_legacy_via_server_or_direct(
+    studio_data_dir: &Path,
+    q: &str,
+    bgm_type: i64,
+    normalized_kind: &str,
+    api_base: &str,
+) -> Vec<RemoteCatalogHit> {
+    if q == "." || q == ".." {
+        return Vec::new();
+    }
+    let legacy_path = format!(
+        "/search/subject/{}?type={}&responseGroup=medium&max_results=16",
+        urlencoding_component(q),
+        bgm_type
+    );
+    match cloud_json_request_raw(
+        studio_data_dir,
+        Method::POST,
+        "api/catalog/public/bangumi",
+        Some(json!({
+            "method": "GET",
+            "path": legacy_path
+        })),
+        false,
+        6,
+    )
+    .await
+    {
+        Ok(env) => {
+            if let Some(data) = env.get("data") {
+                return crate::studio_features::parse_bgm_legacy_search_list(
+                    data,
+                    bgm_type,
+                    normalized_kind,
+                    Some(api_base),
+                );
+            }
+        }
+        Err(err) => {
+            eprintln!("[animeow-bangumi] 服务端旧版补查不可用，降级直连镜像/官方: {err}");
+        }
+    }
+
+    match crate::studio_features::get_bgm_legacy_search_direct(q, bgm_type, normalized_kind).await {
+        Ok(mut hits) => {
+            for h in &mut hits {
+                h.cover_url = rewrite_public_cover_url(api_base, &h.cover_url);
+            }
+            hits
+        }
+        Err(err) => {
+            eprintln!("[animeow-bangumi] 旧版全文补查失败，保留 v0 结果: {err}");
+            Vec::new()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteSubjectDetail {
     pub external_source: String,
     pub external_id: String,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_cn: Option<String>,
     pub original_title: Option<String>,
     pub cover_url: Option<String>,
     pub cover_thumb_url: Option<String>,
@@ -2729,7 +2690,7 @@ fn parse_bgm_subject_detail_value(raw: &Value, subject_id: &str, api_base: &str)
     };
     let name = clean(raw.get("name").and_then(Value::as_str));
     let name_cn = clean(raw.get("name_cn").and_then(Value::as_str));
-    let title = name_cn.or_else(|| name.clone());
+    let title = name_cn.clone().or_else(|| name.clone());
     let images = raw.get("images");
     let raw_cover = clean(
         images
@@ -2817,6 +2778,7 @@ fn parse_bgm_subject_detail_value(raw: &Value, subject_id: &str, api_base: &str)
         external_source: "bangumi".into(),
         external_id: subject_id.to_string(),
         title,
+        title_cn: name_cn,
         original_title: name,
         cover_url,
         cover_thumb_url,
@@ -2830,6 +2792,274 @@ fn parse_bgm_subject_detail_value(raw: &Value, subject_id: &str, api_base: &str)
     }
 }
 
+#[cfg(test)]
+pub(crate) fn parse_bgm_subject_detail_value_for_test(
+    raw: &Value,
+    subject_id: &str,
+) -> RemoteSubjectDetail {
+    parse_bgm_subject_detail_value(raw, subject_id, "")
+}
+
+static BANGUMI_DETAIL_CACHE: LazyLock<Mutex<HashMap<String, (Instant, RemoteSubjectDetail)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static BANGUMI_RELATIONS_CACHE: LazyLock<
+    Mutex<HashMap<i64, (Instant, Vec<RemoteSubjectRelation>)>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static BANGUMI_DIRECT_POOL_CLIENT: LazyLock<std::result::Result<Client, String>> =
+    LazyLock::new(|| {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .user_agent("AniMeowStudio/2.3 (https://www.xunlys.top)")
+            .build()
+            .map_err(|e| format!("初始化网络客户端失败：{e}"))
+    });
+static BANGUMI_RELAY_HEALTH: LazyLock<Mutex<(u32, Option<Instant>)>> =
+    LazyLock::new(|| Mutex::new((0, None)));
+
+const BANGUMI_DETAIL_CACHE_TTL: Duration = Duration::from_secs(1800);
+const BANGUMI_RELATIONS_CACHE_TTL: Duration = Duration::from_secs(3600);
+const BANGUMI_RELAY_COOLDOWN_SECS: u64 = 180;
+
+fn build_bangumi_direct_pool_client() -> Result<Client> {
+    BANGUMI_DIRECT_POOL_CLIENT
+        .as_ref()
+        .cloned()
+        .map_err(|e| StudioError::InvalidInput(e.clone()))
+}
+
+fn is_default_cloud_api_base(api_base: &str) -> bool {
+    api_base.trim().trim_end_matches('/') == DEFAULT_CLOUD_API_BASE
+}
+
+fn is_bangumi_relay_in_cooldown() -> bool {
+    let Ok(mut state) = BANGUMI_RELAY_HEALTH.lock() else {
+        return false;
+    };
+    if let Some(until) = state.1 {
+        if Instant::now() < until {
+            return true;
+        }
+        state.0 = 0;
+        state.1 = None;
+    }
+    false
+}
+
+fn record_bangumi_relay_success() {
+    if let Ok(mut state) = BANGUMI_RELAY_HEALTH.lock() {
+        state.0 = 0;
+        state.1 = None;
+    }
+}
+
+fn record_bangumi_relay_failure() {
+    if let Ok(mut state) = BANGUMI_RELAY_HEALTH.lock() {
+        state.0 = state.0.saturating_add(1);
+        if state.0 >= 2 {
+            state.1 = Some(Instant::now() + Duration::from_secs(BANGUMI_RELAY_COOLDOWN_SECS));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteSubjectRelation {
+    pub subject_id: i64,
+    pub subject_type: i64,
+    pub kind: String,
+    pub relation: String,
+    pub title: String,
+    pub original_title: String,
+    pub cover_url: String,
+}
+
+fn is_relay_busy_or_rate_limited(err_msg: &str) -> bool {
+    err_msg.contains("429")
+        || err_msg.contains("503")
+        || err_msg.contains("较频繁")
+        || err_msg.contains("繁忙")
+        || err_msg.contains("Public metadata busy")
+}
+
+fn parse_bgm_subject_relations(
+    arr: &[Value],
+    api_base: &str,
+) -> Vec<RemoteSubjectRelation> {
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(subject_id) = item.get("id").and_then(Value::as_i64).filter(|&id| id > 0) else {
+            continue;
+        };
+        let subject_type = item.get("type").and_then(Value::as_i64).unwrap_or(0);
+        let kind = match subject_type {
+            2 => "anime",
+            1 => "book",
+            4 => "game",
+            3 => "audio",
+            _ => "other",
+        }
+        .to_string();
+        let relation = item
+            .get("relation")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let name_cn = item
+            .get("name_cn")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let title = if !name_cn.is_empty() {
+            name_cn
+        } else {
+            name.clone()
+        };
+        if title.is_empty() {
+            continue;
+        }
+        let raw_cover = item
+            .get("images")
+            .and_then(|im| {
+                im.get("large")
+                    .or_else(|| im.get("common"))
+                    .or_else(|| im.get("medium"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("")
+            .trim();
+        let cover_url = if raw_cover.is_empty() {
+            String::new()
+        } else {
+            rewrite_public_cover_url(api_base, raw_cover)
+        };
+        out.push(RemoteSubjectRelation {
+            subject_id,
+            subject_type,
+            kind,
+            relation,
+            title,
+            original_title: name,
+            cover_url,
+        });
+    }
+    out
+}
+
+/// 拉取 Bangumi 条目的关联作品列表（`/v0/subjects/{id}/subjects`），
+/// 默认线上地址启用 4s 中继快切与连续失败冷却，快速降级到长连接池化的自建镜像/官方线路。
+pub async fn fetch_bangumi_subject_relations_via_server_first(
+    studio_data_dir: &Path,
+    subject_id: i64,
+) -> Result<Vec<RemoteSubjectRelation>> {
+    if subject_id <= 0 {
+        return Err(StudioError::InvalidInput(format!(
+            "无效的 Bangumi 条目 ID：{subject_id}"
+        )));
+    }
+    if let Ok(cache) = BANGUMI_RELATIONS_CACHE.lock() {
+        if let Some((ts, list)) = cache.get(&subject_id) {
+            if ts.elapsed() < BANGUMI_RELATIONS_CACHE_TTL {
+                return Ok(list.clone());
+            }
+        }
+    }
+
+    let cfg = load_cloud_endpoint_config(studio_data_dir);
+    let use_default_relay = is_default_cloud_api_base(&cfg.api_base);
+    let path = format!("/v0/subjects/{subject_id}/subjects");
+
+    if !use_default_relay || !is_bangumi_relay_in_cooldown() {
+        let relay_timeout = if use_default_relay { 4 } else { 10 };
+        match cloud_json_request_raw(
+            studio_data_dir,
+            Method::POST,
+            "api/catalog/public/bangumi",
+            Some(json!({
+                "method": "GET",
+                "path": path,
+            })),
+            false,
+            relay_timeout,
+        )
+        .await
+        {
+            Ok(env) => {
+                if use_default_relay {
+                    record_bangumi_relay_success();
+                }
+                if let Some(arr) = env.get("data").and_then(Value::as_array) {
+                    let parsed = parse_bgm_subject_relations(arr, &cfg.api_base);
+                    if let Ok(mut cache) = BANGUMI_RELATIONS_CACHE.lock() {
+                        if cache.len() >= 2048 {
+                            cache.retain(|_, (ts, _)| ts.elapsed() < BANGUMI_RELATIONS_CACHE_TTL);
+                        }
+                        cache.insert(subject_id, (Instant::now(), parsed.clone()));
+                    }
+                    return Ok(parsed);
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if use_default_relay {
+                    record_bangumi_relay_failure();
+                } else if is_relay_busy_or_rate_limited(&msg) {
+                    return Err(StudioError::InvalidInput(msg));
+                }
+            }
+        }
+    }
+
+    let pool_client = build_bangumi_direct_pool_client()?;
+    let mut last_err = String::new();
+    for (base, timeout_secs) in [("https://api-bgm.xunlys.top", 6u64), ("https://api.bgm.tv", 5u64)] {
+        let url = format!("{base}/v0/subjects/{subject_id}/subjects");
+        match pool_client
+            .get(&url)
+            .timeout(Duration::from_secs(timeout_secs))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    last_err = format!("Bangumi 条目 {subject_id} 关联返回 HTTP {}", status.as_u16());
+                    continue;
+                }
+                if let Ok(raw) = serde_json::from_str::<Value>(&body) {
+                    if let Some(arr) = raw.as_array() {
+                        let parsed = parse_bgm_subject_relations(arr, &cfg.api_base);
+                        if let Ok(mut cache) = BANGUMI_RELATIONS_CACHE.lock() {
+                            if cache.len() >= 2048 {
+                                cache.retain(|_, (ts, _)| ts.elapsed() < BANGUMI_RELATIONS_CACHE_TTL);
+                            }
+                            cache.insert(subject_id, (Instant::now(), parsed.clone()));
+                        }
+                        return Ok(parsed);
+                    }
+                }
+                last_err = format!("解析 Bangumi 条目 {subject_id} 关联失败");
+            }
+            Err(e) => {
+                last_err = format!("获取 Bangumi 条目 {subject_id} 关联失败：{e}");
+            }
+        }
+    }
+    Err(StudioError::InvalidInput(if last_err.is_empty() {
+        format!("获取 Bangumi 条目 {subject_id} 关联失败")
+    } else {
+        last_err
+    }))
+}
+
 /// 经追番喵服务器优先（失败回退直连镜像/官方）拉取 Bangumi 条目完整元数据，供回填骨架记录与桌面端一键补全使用。
 pub async fn fetch_bangumi_subject_detail_via_server_first(
     studio_data_dir: &Path,
@@ -2840,52 +3070,111 @@ pub async fn fetch_bangumi_subject_detail_via_server_first(
         return Err(StudioError::InvalidInput(format!("无效的 Bangumi 条目 ID：{sid}")));
     }
     let cfg = load_cloud_endpoint_config(studio_data_dir);
-    let path = format!("/v0/subjects/{sid}");
-
-    if let Ok(env) = cloud_json_request_raw(
-        studio_data_dir,
-        Method::POST,
-        "api/catalog/public/bangumi",
-        Some(json!({
-            "method": "GET",
-            "path": path,
-        })),
-        false,
-        16,
-    )
-    .await
-    {
-        if let Some(data) = env.get("data").filter(|d| d.is_object() && d.get("id").is_some()) {
-            return Ok(parse_bgm_subject_detail_value(data, sid, &cfg.api_base));
+    let cache_key = format!("{}::{sid}", cfg.api_base);
+    if let Ok(cache) = BANGUMI_DETAIL_CACHE.lock() {
+        if let Some((ts, detail)) = cache.get(&cache_key) {
+            if ts.elapsed() < BANGUMI_DETAIL_CACHE_TTL {
+                return Ok(detail.clone());
+            }
         }
     }
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(16))
-        .user_agent("AniMeowStudio/2.3 (https://www.xunlys.top)")
-        .build()
-        .map_err(|e| StudioError::InvalidInput(format!("初始化网络客户端失败：{e}")))?;
-    let direct_url = format!("https://api.bgm.tv/v0/subjects/{sid}");
-    let resp = client
-        .get(&direct_url)
-        .send()
+    let use_default_relay = is_default_cloud_api_base(&cfg.api_base);
+    let path = format!("/v0/subjects/{sid}");
+    if !use_default_relay || !is_bangumi_relay_in_cooldown() {
+        let relay_timeout = if use_default_relay { 4 } else { 10 };
+        match cloud_json_request_raw(
+            studio_data_dir,
+            Method::POST,
+            "api/catalog/public/bangumi",
+            Some(json!({
+                "method": "GET",
+                "path": path,
+            })),
+            false,
+            relay_timeout,
+        )
         .await
-        .map_err(|e| StudioError::InvalidInput(format!("获取 Bangumi 条目 {sid} 详情失败：{e}")))?;
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(StudioError::InvalidInput(format!(
-            "Bangumi 条目 {sid} 返回 HTTP {}",
-            status.as_u16()
-        )));
+        {
+            Ok(env) => {
+                if use_default_relay {
+                    record_bangumi_relay_success();
+                }
+                if let Some(data) = env.get("data").filter(|d| d.is_object() && d.get("id").is_some()) {
+                    let detail = parse_bgm_subject_detail_value(data, sid, &cfg.api_base);
+                    if let Ok(mut cache) = BANGUMI_DETAIL_CACHE.lock() {
+                        if cache.len() >= 1024 {
+                            cache.retain(|_, (ts, _)| ts.elapsed() < BANGUMI_DETAIL_CACHE_TTL);
+                        }
+                        cache.insert(cache_key, (Instant::now(), detail.clone()));
+                    }
+                    return Ok(detail);
+                }
+            }
+            Err(_) if use_default_relay => {
+                record_bangumi_relay_failure();
+            }
+            Err(_) => {}
+        }
     }
-    let raw: Value = serde_json::from_str(&body)
-        .map_err(|e| StudioError::InvalidInput(format!("解析 Bangumi 条目 {sid} 失败：{e}")))?;
-    Ok(parse_bgm_subject_detail_value(&raw, sid, &cfg.api_base))
+
+    let pool_client = build_bangumi_direct_pool_client()?;
+    let mut last_err = String::new();
+    for (base, timeout_secs) in [("https://api-bgm.xunlys.top", 6u64), ("https://api.bgm.tv", 5u64)] {
+        let url = format!("{base}/v0/subjects/{sid}");
+        match pool_client
+            .get(&url)
+            .timeout(Duration::from_secs(timeout_secs))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    last_err = format!("Bangumi 条目 {sid} 返回 HTTP {}", status.as_u16());
+                    continue;
+                }
+                if let Ok(raw) = serde_json::from_str::<Value>(&body) {
+                    let detail = parse_bgm_subject_detail_value(&raw, sid, &cfg.api_base);
+                    if let Ok(mut cache) = BANGUMI_DETAIL_CACHE.lock() {
+                        if cache.len() >= 1024 {
+                            cache.retain(|_, (ts, _)| ts.elapsed() < BANGUMI_DETAIL_CACHE_TTL);
+                        }
+                        cache.insert(cache_key, (Instant::now(), detail.clone()));
+                    }
+                    return Ok(detail);
+                }
+                last_err = format!("解析 Bangumi 条目 {sid} 失败");
+            }
+            Err(e) => {
+                last_err = format!("获取 Bangumi 条目 {sid} 详情失败：{e}");
+            }
+        }
+    }
+    Err(StudioError::InvalidInput(if last_err.is_empty() {
+        format!("获取 Bangumi 条目 {sid} 详情失败")
+    } else {
+        last_err
+    }))
 }
 
-fn detect_image_extension(bytes: &[u8]) -> Option<&'static str> {
+fn compute_file_sha256_hex(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn detect_image_extension(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() < 12 {
         return None;
     }
@@ -2904,7 +3193,7 @@ fn detect_image_extension(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-fn build_remote_cover_candidates(raw_url: &str) -> Vec<String> {
+pub fn build_remote_cover_candidates(raw_url: &str) -> Vec<String> {
     let trimmed_raw = raw_url.trim();
     if trimmed_raw.is_empty() {
         return Vec::new();
@@ -2920,6 +3209,8 @@ fn build_remote_cover_candidates(raw_url: &str) -> Vec<String> {
     if let Some(rest) = lower
         .strip_prefix("https://lain.bgm.tv/")
         .or_else(|| lower.strip_prefix("http://lain.bgm.tv/"))
+        .or_else(|| lower.strip_prefix("https://img-bgm.xunlys.top/"))
+        .or_else(|| lower.strip_prefix("http://img-bgm.xunlys.top/"))
     {
         let orig_path = &trimmed[trimmed.len() - rest.len()..];
         urls.push(format!("https://img-bgm.xunlys.top/{orig_path}"));
@@ -2931,6 +3222,30 @@ fn build_remote_cover_candidates(raw_url: &str) -> Vec<String> {
         urls.push(trimmed.to_string());
     }
     urls
+}
+
+/// 归一化远程封面缓存键：将 `lain.bgm.tv` 与镜像 `img-bgm.xunlys.top` 映射到同一缓存键，避免重复存两份。
+pub fn canonicalize_remote_cover_cache_key(raw_url: &str) -> Option<String> {
+    let trimmed_raw = raw_url.trim();
+    if trimmed_raw.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed_raw.starts_with("//") {
+        format!("https:{trimmed_raw}")
+    } else {
+        trimmed_raw.to_string()
+    };
+    let lower = normalized.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("https://lain.bgm.tv/")
+        .or_else(|| lower.strip_prefix("http://lain.bgm.tv/"))
+        .or_else(|| lower.strip_prefix("https://img-bgm.xunlys.top/"))
+        .or_else(|| lower.strip_prefix("http://img-bgm.xunlys.top/"))
+    {
+        let orig_path = &normalized[normalized.len() - rest.len()..];
+        return Some(format!("https://lain.bgm.tv/{orig_path}"));
+    }
+    Some(normalized)
 }
 
 /// D4/D6(7)：将远端封面下载并校验为真实图片后落盘至 `covers/native/`，返回规范 `animeow-cover://native/...` 标记，
@@ -3014,8 +3329,8 @@ pub async fn probe_remote_cover_url(raw_url: &str) -> std::result::Result<String
         return Err("无效的远端封面 URL".into());
     }
     let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(5))
         .user_agent("AniMeowStudio/2.3 (https://www.xunlys.top)")
         .build()
         .map_err(|e| format!("初始化探测客户端失败：{e}"))?;
@@ -3495,6 +3810,38 @@ pub async fn search_characters_via_server_first(
     Ok(hits)
 }
 
+/// 作品角色列表常省略中文名和简介，优先查本页最靠前的角色详情。
+pub(crate) async fn enrich_bangumi_character_names(
+    studio_data_dir: &Path,
+    characters: &mut [RemoteCharacterHit],
+) {
+    for character in characters.iter_mut().filter(|hit| hit.name_cn.is_empty()).take(6) {
+        let Some(id) = character.bgm_id else { continue };
+        match cloud_json_request_raw(
+            studio_data_dir,
+            Method::POST,
+            "api/catalog/public/bangumi",
+            Some(json!({"method": "GET", "path": format!("/v0/characters/{id}")})),
+            false,
+            4,
+        ).await {
+            Ok(envelope) => {
+                let data = &envelope["data"];
+                if data["id"].as_i64() != Some(id) {
+                    continue;
+                }
+                if let Some(detail) = parse_remote_character_item(data, "") {
+                    character.name_cn = detail.name_cn;
+                    if character.summary.is_empty() {
+                        character.summary = detail.summary;
+                    }
+                }
+            }
+            Err(err) => eprintln!("[animeow-agent] 未能补齐角色 {id} 的公开资料: {err}"),
+        }
+    }
+}
+
 /// 按 Bangumi 作品 ID 拉取该作品的全部出场角色（含头像、主角/配角定位与声优 CV）
 pub async fn fetch_work_characters_via_server_first(
     studio_data_dir: &Path,
@@ -3583,7 +3930,7 @@ pub async fn fetch_work_characters_via_server_first(
     Ok(hits)
 }
 
-fn urlencoding_component(s: &str) -> String {
+pub(crate) fn urlencoding_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.as_bytes() {
         match b {
@@ -3596,4 +3943,25 @@ fn urlencoding_component(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod relay_health_tests {
+    use super::*;
+
+    #[test]
+    fn bangumi_relay_health_cools_down_after_two_failures_and_resets_on_success() {
+        record_bangumi_relay_success();
+        assert!(!is_bangumi_relay_in_cooldown());
+        assert!(is_default_cloud_api_base(DEFAULT_CLOUD_API_BASE));
+        assert!(!is_default_cloud_api_base("http://127.0.0.1:8080"));
+
+        record_bangumi_relay_failure();
+        assert!(!is_bangumi_relay_in_cooldown());
+        record_bangumi_relay_failure();
+        assert!(is_bangumi_relay_in_cooldown());
+
+        record_bangumi_relay_success();
+        assert!(!is_bangumi_relay_in_cooldown());
+    }
 }

@@ -7,6 +7,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -36,6 +37,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,6 +48,8 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -50,6 +57,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import com.animeow.app.ui.components.GlassBackdrop
 import com.animeow.app.ui.components.glassBackdropEffect
 import com.animeow.app.ui.components.motionAnimationSpec
@@ -73,6 +81,10 @@ fun FloatingNavigationBar(
 ) {
     if (destinations.isEmpty()) return
     val glass = settings.activeNavigationBarStyle == NavigationBarStyle.LIQUID_GLASS
+    val layoutDirection = LocalLayoutDirection.current
+    var dragTarget by remember(glass, destinations, layoutDirection) { mutableStateOf<AppDestination?>(null) }
+    val latestCurrent by rememberUpdatedState(current)
+    val selectDestination by rememberUpdatedState(onSelected)
     val accentColors = com.animeow.app.ui.theme.LocalAccentColorScheme.current
     val minimal = settings.activeNavigationBarStyle == NavigationBarStyle.MINIMAL
     val opacity = settings.floatingBarOpacity.coerceIn(0f, 1f)
@@ -89,18 +101,19 @@ fun FloatingNavigationBar(
             Box(Modifier.fillMaxWidth().padding(start = margin, end = margin, bottom = settings.floatingBarBottomMargin.coerceIn(0, 40).dp)) {
                 BoxWithConstraints(
                     Modifier.fillMaxWidth()
-                        .shadow(if (minimal) 0.dp else (settings.floatingBarShadowElevation * opacity).dp, shape)
+                        .shadow(if (minimal) 0.dp else (settings.floatingBarShadowElevation * 0.65f * opacity).dp, shape)
                         .clip(shape)
-                        .then(if (glass) Modifier.glassBackdropEffect(backdrop, opacity, settings.floatingBarBlur, MaterialTheme.colorScheme.surfaceContainer)
+                        .then(if (glass) Modifier.glassBackdropEffect(backdrop, opacity, settings.floatingBarBlur,
+                            MaterialTheme.colorScheme.surfaceContainer, blurIndependentOfTint = true)
                             else Modifier.background(MaterialTheme.colorScheme.surfaceContainer.copy(alpha = opacity)))
                         .then(if (minimal || opacity == 0f) Modifier else Modifier.border(
-                            0.7.dp,
-                            if (glass) Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.6f * opacity), MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.15f * opacity)))
-                            else Brush.linearGradient(listOf(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f * opacity), MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f * opacity))), shape,
+                            0.75.dp,
+                            if (glass) Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.65f * opacity), MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f * opacity)))
+                            else Brush.linearGradient(listOf(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f * opacity), MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f * opacity))), shape,
                         )),
                 ) {
                     val cellWidth = (maxWidth - 8.dp) / destinations.size
-                    val selectedIndex = destinations.indexOf(current)
+                    val selectedIndex = destinations.indexOf(dragTarget ?: current)
                     val indicatorX by animateDpAsState(4.dp + cellWidth * selectedIndex.coerceAtLeast(0), motionAnimationSpec(280), label = "navigation_indicator_x")
                     if (selectedIndex >= 0) {
                         Box(Modifier.matchParentSize()) {
@@ -117,10 +130,34 @@ fun FloatingNavigationBar(
                             }
                         }
                     }
-                    Row(Modifier.fillMaxWidth().selectableGroup().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val dragModifier = if (glass && destinations.size > 1) {
+                        Modifier.pointerInput(destinations, layoutDirection) {
+                            fun updateTarget(x: Float) {
+                                val fraction = (x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                val fromLeft = (fraction * destinations.size).toInt().coerceAtMost(destinations.lastIndex)
+                                val index = if (layoutDirection == LayoutDirection.Rtl) destinations.lastIndex - fromLeft else fromLeft
+                                dragTarget = destinations[index]
+                            }
+                            detectHorizontalDragGestures(
+                                onDragStart = { updateTarget(it.x) },
+                                onDragCancel = { dragTarget = null },
+                                onDragEnd = {
+                                    val target = dragTarget
+                                    dragTarget = null
+                                    if (target != null && target != latestCurrent) selectDestination(target)
+                                },
+                                onHorizontalDrag = { change, _ -> updateTarget(change.position.x) },
+                            )
+                        }
+                    } else Modifier
+                    Row(
+                        Modifier.fillMaxWidth().selectableGroup().padding(horizontal = 4.dp).then(dragModifier),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         destinations.forEach { destination ->
                             val selected = current == destination
-                            val foreground by animateColorAsState(if (selected) accentColors.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            val unselectedTint = if (glass) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.76f) else MaterialTheme.colorScheme.onSurfaceVariant
+                            val foreground by animateColorAsState(if (selected) accentColors.primary else unselectedTint,
                                 motionAnimationSpec(180), label = "navigation_color")
                             val scale by animateFloatAsState(if (selected) 1.06f else 1f, motionAnimationSpec(240), label = "navigation_scale")
                             val showLabel = settings.navigationLabelMode == NavigationLabelMode.ALWAYS ||

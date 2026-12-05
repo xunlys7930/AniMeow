@@ -20,6 +20,9 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.animeow.app.data.playback.*
 import com.animeow.app.data.preferences.*
+import com.animeow.app.ui.agent.EmptyAgentWelcome
+import com.animeow.app.ui.anime.ProgressEditorCard
+import com.animeow.app.ui.screens.BentoCollectionHeader
 import com.animeow.app.ui.tracker.RecentPlaybackCard
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.first
@@ -40,6 +43,94 @@ import java.io.File
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class CollectionDailyUiTest {
     @get:Rule val compose = createEmptyComposeRule()
+
+    @Test fun welcomeCardsUseTwoColumnsOnStandardPhoneAndStackWithLargeText() {
+        Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
+            var scale by androidx.compose.runtime.mutableStateOf(1f)
+            controller.get().setContent {
+                MaterialTheme {
+                    CompositionLocalProvider(LocalDensity provides Density(2f, scale)) {
+                        EmptyAgentWelcome(null, true, false, null, {}, {}, Modifier.width(360.dp))
+                    }
+                }
+            }
+            controller.visible()
+            compose.waitForIdle()
+            val first = compose.onNodeWithText("藏品库概览")
+            val second = compose.onNodeWithText("今日新番放送")
+            assertEquals(first.getUnclippedBoundsInRoot().top, second.getUnclippedBoundsInRoot().top)
+            compose.runOnIdle { scale = 1.4f }
+            assertTrue(second.getUnclippedBoundsInRoot().top >= first.getUnclippedBoundsInRoot().bottom)
+        }
+    }
+
+    @Test fun progressFieldsFitWhenSpaceAllowsAndStackWithLargeText() {
+        Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
+            var scale by androidx.compose.runtime.mutableStateOf(1f)
+            controller.get().setContent {
+                MaterialTheme {
+                    CompositionLocalProvider(LocalDensity provides Density(2f, scale)) {
+                        ProgressEditorCard("3", "12", "在看", listOf("在看"), {}, {}, {}, Modifier.width(318.dp))
+                    }
+                }
+            }
+            controller.visible()
+            compose.waitForIdle()
+            val watched = compose.onNodeWithText("已看集数")
+            val total = compose.onNodeWithText("总集数")
+            assertEquals(watched.getUnclippedBoundsInRoot().top, total.getUnclippedBoundsInRoot().top)
+            compose.runOnIdle { scale = 1.4f }
+            assertTrue(total.getUnclippedBoundsInRoot().top >= watched.getUnclippedBoundsInRoot().bottom)
+            compose.onNodeWithText("未知时填 0").assertIsDisplayed()
+        }
+    }
+
+    @Test fun overviewHeadingFitsBothActionsOnOneLineAndWrapsForLargeText() {
+        Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            var large by androidx.compose.runtime.mutableStateOf(false)
+            var scope by androidx.compose.runtime.mutableStateOf(HomeBottomScope.ANIME_ONLY)
+            var layout by androidx.compose.runtime.mutableStateOf(BentoCollectionLayout.GRID)
+            activity.setContent {
+                MaterialTheme {
+                    CompositionLocalProvider(LocalDensity provides Density(2f, if (large) 1.4f else 1f)) {
+                        Box(Modifier.width(if (large) 300.dp else 340.dp)) {
+                            BentoCollectionHeader(
+                                title = if (scope == HomeBottomScope.ANIME_ONLY) "全部动画" else "全部作品",
+                                subtitle = if (large) "1272 部" else "72 部",
+                                scope = scope,
+                                layout = layout,
+                                onScopeSelected = { scope = it },
+                                onLayoutSelected = { layout = it },
+                            )
+                        }
+                    }
+                }
+            }
+            controller.visible()
+            compose.waitForIdle()
+            val title = compose.onNodeWithText("全部动画").assertIsDisplayed().getUnclippedBoundsInRoot()
+            val count = compose.onNodeWithText("72 部").assertIsDisplayed().getUnclippedBoundsInRoot()
+            val scopeButton = compose.onNode(hasText("仅动画") and hasClickAction()).assertIsDisplayed()
+            val gridButton = compose.onNode(hasText("网格") and hasClickAction()).assertIsDisplayed()
+            val scopeBounds = scopeButton.getUnclippedBoundsInRoot()
+            val gridBounds = gridButton.getUnclippedBoundsInRoot()
+            assertTrue(title.right < count.left && count.right < scopeBounds.left)
+            assertTrue(title.top >= scopeBounds.top && title.bottom <= scopeBounds.bottom)
+            assertTrue(scopeBounds.right < gridBounds.left && scopeBounds.top == gridBounds.top)
+
+            compose.runOnIdle { large = true }
+            scopeButton.performClick()
+            gridButton.performClick()
+            val largeTitle = compose.onNode(hasText("全部作品") and !hasClickAction())
+                .assertIsDisplayed().getUnclippedBoundsInRoot()
+            compose.onNodeWithText("1272 部").assertIsDisplayed()
+            val largeScopeButton = compose.onNode(hasText(HomeBottomScope.ALL.displayName) and hasClickAction())
+                .assertIsDisplayed().getUnclippedBoundsInRoot()
+            compose.onNode(hasText(BentoCollectionLayout.LIST.displayName) and hasClickAction()).assertIsDisplayed()
+            assertTrue(largeScopeButton.top >= largeTitle.bottom)
+        }
+    }
 
     @Test fun shortPlaybackCardUsesCoverSideForResumeAtNormalAndLargeTextSizes() {
         for (scale in listOf(1f, 1.4f)) {
@@ -139,18 +230,18 @@ class CollectionDailyUiTest {
         var changes = 0
         Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
             controller.get().setContent { MaterialTheme { Surface {
-                com.animeow.app.ui.playback.PlaybackWorkHeader(state, {}, { changes++ })
+                com.animeow.app.ui.playback.PlaybackWorkHeader(state, { changes++ }, {}, {}, {})
             } } }
             controller.visible()
-            compose.onNodeWithText("01 · 本集使用缓存").assertIsDisplayed()
-            compose.onNodeWithText("更换来源").performClick()
-            compose.onNodeWithText("切换线路").assertIsDisplayed()
+            compose.onNodeWithText("本集使用缓存").assertIsDisplayed()
+            compose.onNodeWithText("来源与线路").performClick()
+            compose.onNodeWithText("更换来源").assertDoesNotExist()
             assertEquals(1, changes)
             compose.runOnIdle { state = state.copy(session = session.copy(offline = false), source = "candidate",
                 work = work.copy(id = "other", title = "尚未播放的候选作品"), sources = listOf(
                     com.animeow.app.data.remote.PlaybackSource("source", "当前来源"),
                     com.animeow.app.data.remote.PlaybackSource("candidate", "候选来源"))) }
-            compose.onNodeWithText("01 · 当前来源").assertIsDisplayed()
+            compose.onNodeWithText("当前来源").assertIsDisplayed()
             compose.onNodeWithText("候选来源").assertDoesNotExist()
 
             compose.runOnIdle { state = state.copy(offlineOnly = true) }

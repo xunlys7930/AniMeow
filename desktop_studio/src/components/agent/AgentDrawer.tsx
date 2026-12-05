@@ -3,7 +3,14 @@ import { studioApi } from '../../api'
 import { StudioSelect, type StudioSelectOption } from '../StudioSelect'
 import { useStudioDialog } from '../StudioDialog'
 import { useDraggablePanel, useFloatingLayer } from '../../utils/floatingLayer'
-import { startNativeWindowDragFromEvent } from '../../utils/popout'
+import { useModalFocusRestore } from '../../hooks/useModalFocusRestore'
+import {
+  animateFlipMorph,
+  measureRect,
+  MOTION_DURATION,
+  MOTION_EASING
+} from '../../utils/continuityMotion'
+import { startNativeWindowDragFromEvent, type AgentPillSnapshot } from '../../utils/popout'
 import {
   formatAgentDateDivider,
   formatAgentFullTimestamp,
@@ -13,16 +20,13 @@ import {
 import type {
   AgentActiveContextChip,
   AgentDiagnosticError,
-  AgentMemoryChangeEvent,
   AgentMessage,
+  AgentPersona,
+  AgentPersonaMode,
   AgentPolicyConfig,
   AgentProfile,
   AgentProposal,
-  AgentSession,
-  AgentSettingsUndoRecord,
   AgentSlashCommand,
-  AgentStreamEnvelope,
-  AgentToolTraceItem,
   AgentUiActionCommand,
   AgentVerifyJobSummary,
   CuratorItem,
@@ -37,14 +41,80 @@ import {
   IconShield,
   IconSliders,
   IconSpark,
-  IconSummary
+  IconSummary,
+  IconUpload
 } from './AgentIcons'
-import { AgentFloatingPill, type AgentFloatingStatus, type MorphRect } from './AgentFloatingPill'
-import { AgentMessageItem } from './AgentMessageItem'
+import { AgentFloatingPill, type MorphRect } from './AgentFloatingPill'
+import { AgentImportJobCard } from './AgentImportJobCard'
+import { AgentImportPreviewModal } from './AgentImportPreviewModal'
+import { AgentMessageItem, RoleplayAvatarHeader, SimpleMarkdown } from './AgentMessageItem'
+import { CoverImage } from '../CoverImage'
 import { AgentProposalCard } from './AgentProposalCard'
 import { AgentTrajectoryModal } from './AgentTrajectoryModal'
 import { AgentVerifyJobCard } from './AgentVerifyJobCard'
+import { resolveStarterPrompts } from './starterPrompts'
 import { useAgentAutoScroll } from './useAgentAutoScroll'
+import { useAgentComposer } from './useAgentComposer'
+import { useAgentProposals } from './useAgentProposals'
+import { useAgentSessions } from './useAgentSessions'
+import { useAgentStream } from './useAgentStream'
+import {
+  getDefaultProfileId,
+  getPersonaCacheNoticeReason,
+  resolveSessionProfileId,
+  type PersonaCacheNoticeReason
+} from './agentDrawerLogic'
+
+function PersonaCacheSwitchNotice({
+  reason,
+  personaName,
+  onCreateSession,
+  onSuppressForever
+}: {
+  reason: PersonaCacheNoticeReason
+  personaName: string
+  onCreateSession: () => void
+  onSuppressForever: () => void
+}) {
+  const [dismissed, setDismissed] = useState(false)
+  if (dismissed) return null
+  const isModified = reason === 'modified'
+  return (
+    <div
+      className="agent-context-bar"
+      style={{
+        justifyContent: 'space-between',
+        flexWrap: 'wrap',
+        borderColor: 'var(--border-strong)',
+        background: 'color-mix(in srgb, var(--bg-surface) 90%, var(--accent) 10%)'
+      }}
+    >
+      <span style={{ fontSize: '0.8846rem' }}>
+        {isModified
+          ? `「${personaName}」的人设内容已修改，建议新开对话让新设定干净生效（继续在本对话发送会受前文语气影响且需重算缓存）`
+          : `已切换为「${personaName}」，继续在本对话发送会重新计算上下文缓存，且旧对话语气可能影响新设定（建议新开对话）`}
+      </span>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+        <button type="button" className="agent-mini-btn" onClick={onCreateSession}>
+          {isModified ? '用新设定新开对话' : '用新人设新开对话'}
+        </button>
+        <button type="button" className="agent-mini-btn" onClick={() => setDismissed(true)}>
+          关闭提示
+        </button>
+        <button
+          type="button"
+          className="agent-mini-btn"
+          onClick={() => {
+            setDismissed(true)
+            onSuppressForever()
+          }}
+        >
+          不再提醒
+        </button>
+      </div>
+    </div>
+  )
+}
 
 function ProviderSwitchNotice({
   profileName,
@@ -89,6 +159,8 @@ interface AgentDrawerProps {
   onToggleFloating?: (floating: boolean) => void
   onPopOut?: () => void
   onRunningChange?: (running: boolean) => void
+  onPillStateChange?: (snapshot: AgentPillSnapshot) => void
+  externalControlsRef?: React.MutableRefObject<{ stop: () => void } | null>
   standalone?: boolean
   contextChip: AgentActiveContextChip | null
   filteredItems?: CuratorItem[]
@@ -100,54 +172,6 @@ interface AgentDrawerProps {
   onDomainsChanged: (domains: string[]) => void
   onToast: (msg: string) => void
 }
-
-const STARTER_PROMPTS = [
-  {
-    tag: '体检整理',
-    title: '扫描可整理数据',
-    desc: '检查待归并同系列、疑似重复条目与未绑外部 ID',
-    prompt: '/整理',
-    slash: '/整理'
-  },
-  {
-    tag: '补全资料',
-    title: '排查缺封面与骨架条目',
-    desc: '筛出缺失封面、开播日或标签的作品并从官方源补全',
-    prompt: '帮我筛出库里所有缺封面或者缺少开播日期、标签的动画，列成清单，再看看哪些可以从 Bangumi 补全',
-    slash: null
-  },
-  {
-    tag: '个性推荐',
-    title: '按我口味推 5 部番',
-    desc: '结合高分作品与标签画像避雷已看并推荐',
-    prompt: '/推番',
-    slash: '/推番'
-  },
-  {
-    tag: '防剧透聊番',
-    title: '查在看进度与防剧透复盘',
-    desc: '按当前已看集数梳理线索，绝不剧透后续剧情',
-    prompt: '列出我正在看的动画和当前进度，挑最近更新的一部帮我无剧透回顾前面的看点',
-    slash: null
-  },
-  {
-    tag: '软件调教',
-    title: '调整桌面外观或超分',
-    desc: '切暗色护眼主题、调大字号或优化播放流畅度',
-    prompt: '帮我看看现在的主题、字号和视频超分设置，给我推荐一套舒服的配置',
-    slash: null
-  },
-  {
-    tag: '使用指南',
-    title: '本地封面与手机端同步',
-    desc: '查阅当前版本指南并直达对应入口',
-    prompt: '桌面端怎么和手机端同步数据和本地封面，怎么绑定 Bangumi？顺便帮我打开同步页面',
-    slash: null
-  }
-]
-
-const isProposalAppliedStatus = (status: string): boolean =>
-  status === 'applied' || status === 'auto_applied'
 
 const PERSONA_LABELS: Record<string, string> = {
   curator: '温和策展官',
@@ -165,6 +189,8 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
   onToggleFloating,
   onPopOut,
   onRunningChange,
+  onPillStateChange,
+  externalControlsRef,
   standalone = false,
   contextChip,
   filteredItems,
@@ -190,11 +216,8 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
   const drawerAsideRef = useRef<HTMLElement | null>(null)
   const [pillMorphOrigin, setPillMorphOrigin] = useState<MorphRect | null>(null)
   const drawerMorphOriginRef = useRef<MorphRect | null>(null)
+  const wideMorphOriginRef = useRef<MorphRect | null>(null)
   const [wideMode, setWideMode] = useState(false)
-  const [showSessions, setShowSessions] = useState(false)
-  const [showSummaryBox, setShowSummaryBox] = useState(false)
-  const [summaryDraft, setSummaryDraft] = useState('')
-  const [compacting, setCompacting] = useState(false)
 
   const [configOpen, setConfigOpen] = useState(false)
   const [configTab, setConfigTab] = useState<AgentConfigTab>('models')
@@ -203,90 +226,42 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
   const [profiles, setProfiles] = useState<AgentProfile[]>([])
   const [selectedProfileId, setSelectedProfileId] = useState<string>('')
   const [policy, setPolicy] = useState<AgentPolicyConfig | null>(null)
+  const [personas, setPersonas] = useState<AgentPersona[]>([])
   const [commands, setCommands] = useState<AgentSlashCommand[]>([])
   const [memoryCount, setMemoryCount] = useState(0)
 
-  // Session management state
-  const [sessions, setSessions] = useState<AgentSession[]>([])
-  const [sessionSearch, setSessionSearch] = useState('')
-  const [showArchivedSessions, setShowArchivedSessions] = useState(false)
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
-  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null)
-  const [renameText, setRenameText] = useState('')
-
-  // Messages & proposals
-  const [messages, setMessages] = useState<AgentMessage[]>([])
-  const [proposalsMap, setProposalsMap] = useState<Record<string, AgentProposal>>({})
-  const [verifyJobs, setVerifyJobs] = useState<AgentVerifyJobSummary[]>([])
-  /** 记录从某张分批核实卡片当场点击生成的提案锚点（propId -> jobId），确保提案紧贴在对应核实卡片下方出现 */
-  const [proposalJobAnchors, setProposalJobAnchors] = useState<Record<string, string>>({})
-
-  // Streaming state
-  const [activeRunId, setActiveRunId] = useState<string | null>(null)
-  useEffect(() => {
-    onRunningChange?.(activeRunId !== null)
-  }, [activeRunId, onRunningChange])
-  const [streamingContent, setStreamingContent] = useState('')
-  const [streamingReasoning, setStreamingReasoning] = useState('')
-  const [streamingTraces, setStreamingTraces] = useState<AgentToolTraceItem[]>([])
-  const [streamingPendingTool, setStreamingPendingTool] = useState<string | null>(null)
-  const [streamingStepText, setStreamingStepText] = useState<string | null>(null)
-  const [streamingUiActions, setStreamingUiActions] = useState<AgentUiActionCommand[]>([])
-  const [streamingMemEvents, setStreamingMemEvents] = useState<AgentMemoryChangeEvent[]>([])
-  const [streamingSettingsUndo, setStreamingSettingsUndo] =
-    useState<AgentSettingsUndoRecord | null>(null)
-
-  // Composer state
-  const [draft, setDraft] = useState('')
-  const [attachContext, setAttachContext] = useState(true)
-  const [attachFilterSnapshot, setAttachFilterSnapshot] = useState(false)
-  const [antiSpoiler, setAntiSpoiler] = useState(true)
-  const [slashIndex, setSlashIndex] = useState(0)
-  const [confirmedCrossProviderKey, setConfirmedCrossProviderKey] = useState<string | null>(null)
-  const [sessionAutopilot, setSessionAutopilot] = useState(false)
-  const [batchBusy, setBatchBusy] = useState(false)
-  const [lastBatchUndo, setLastBatchUndo] = useState<{
-    batchGroupId: string
-    summary: string
-  } | null>(null)
-
   const feedRef = useRef<HTMLDivElement | null>(null)
   const activeRunRef = useRef<string | null>(null)
-  const activeSessionRef = useRef<string | null>(null)
-  const sendingRef = useRef(false)
-  const imeComposingRef = useRef(false)
-  const earlyEventsRef = useRef<Map<string, AgentStreamEnvelope[]>>(new Map())
-  const loadSeqRef = useRef(0)
-  const drawerVisibleRef = useRef(open && !floating)
-  const [sessionLoadSeq, setSessionLoadSeq] = useState(0)
-  const [bgFinishState, setBgFinishState] = useState<'none' | 'completed' | 'error'>('none')
-
   const isDrawerVisible = open && !floating
-  useEffect(() => {
-    drawerVisibleRef.current = isDrawerVisible
-    if (isDrawerVisible) {
-      setBgFinishState('none')
-    }
-  }, [isDrawerVisible])
 
-  useEffect(() => {
-    activeRunRef.current = activeRunId
-  }, [activeRunId])
-
-  useEffect(() => {
-    activeSessionRef.current = activeSessionId
-    setSessionAutopilot(false)
-    setLastBatchUndo(null)
-  }, [activeSessionId])
+  useModalFocusRestore(isDrawerVisible, drawerAsideRef, {
+    disabled: standalone || floating,
+    initialFocusSelector: '.agent-composer textarea, .agent-composer input'
+  })
 
   const personaOptions = useMemo<StudioSelectOption[]>(
-    () =>
-      Object.entries(PERSONA_LABELS).map(([k, lbl]) => ({
+    () => [
+      ...Object.entries(PERSONA_LABELS).map(([k, lbl]) => ({
         value: k,
         label: lbl
       })),
-    []
+      ...personas.map((p) => ({
+        value: p.id,
+        label: p.name,
+        sublabel: p.summary,
+        badges: [p.mode === 'pure_roleplay' ? '纯扮演' : '角色助手']
+      }))
+    ],
+    [personas]
   )
+
+  const personaLabelMap = useMemo(() => {
+    const map: Record<string, string> = { ...PERSONA_LABELS }
+    for (const p of personas) {
+      map[p.id] = p.name
+    }
+    return map
+  }, [personas])
 
   const profileSelectOptions = useMemo<StudioSelectOption[]>(
     () =>
@@ -306,11 +281,6 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
     [profiles]
   )
 
-  const activeSession = useMemo(
-    () => sessions.find((s) => s.id === activeSessionId) ?? null,
-    [sessions, activeSessionId]
-  )
-
   const activeProfile = useMemo(
     () => profiles.find((p) => p.id === selectedProfileId) ?? profiles[0] ?? null,
     [profiles, selectedProfileId]
@@ -318,20 +288,22 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
 
   const refreshMetadata = useCallback(async () => {
     try {
-      const [profs, pol, cmds, mems] = await Promise.all([
+      const [profs, pol, pers, cmds, mems] = await Promise.all([
         studioApi.agentListProfiles(),
         studioApi.agentGetPolicy(),
+        studioApi.agentListPersonas(),
         studioApi.agentListCommands(),
         studioApi.agentListMemories()
       ])
       setProfiles(profs)
       setPolicy(pol)
-      setAntiSpoiler(pol.defaultAntiSpoiler)
+      setPersonas(pers)
       setCommands(cmds)
       setMemoryCount(mems.filter((m) => m.enabled).length)
       if (profs.length > 0) {
+        const defaultId = getDefaultProfileId(profs)
         setSelectedProfileId((prev) =>
-          prev && profs.some((p) => p.id === prev) ? prev : profs[0].id
+          prev && profs.some((p) => p.id === prev) ? prev : defaultId
         )
       } else {
         setSelectedProfileId('')
@@ -342,90 +314,164 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
     }
   }, [onToast])
 
-  const refreshSessions = useCallback(
-    async (ensureOne = false) => {
-      try {
-        let list = await studioApi.agentListSessions(showArchivedSessions, sessionSearch)
-        if (ensureOne && list.length === 0 && !sessionSearch.trim() && !showArchivedSessions) {
-          const created = await studioApi.agentCreateSession('新对话', null, policy?.personaId ?? 'curator')
-          list = [created]
-        }
-        setSessions(list)
-        if (!activeSessionRef.current && list.length > 0) {
-          setActiveSessionId(list[0].id)
-        }
-      } catch (err) {
-        console.warn('[AgentDrawer] 加载会话列表失败:', err)
-        onToast(`加载对话列表失败：${err instanceof Error ? err.message : String(err)}`)
-      }
-    },
-    [showArchivedSessions, sessionSearch, policy?.personaId, onToast]
-  )
-
-  const refreshVerifyJobs = useCallback(async (sid: string | null) => {
-    if (!sid) {
-      setVerifyJobs([])
-      return
-    }
-    try {
-      const jobs = await studioApi.agentListVerifyJobs(sid)
-      setVerifyJobs(jobs)
-    } catch (err) {
-      console.warn('[AgentDrawer] 加载后台核查任务失败:', err)
-      setVerifyJobs([])
-    }
-  }, [])
-
-  const loadSessionContent = useCallback(
-    async (sid: string) => {
-      const seq = ++loadSeqRef.current
-      try {
-        const [data, jobs] = await Promise.all([
-          studioApi.agentLoadSessionData(sid),
-          studioApi.agentListVerifyJobs(sid).catch((err) => {
-            console.warn('[AgentDrawer] 读取核查任务失败，已降级为空列表:', err)
-            return [] as AgentVerifyJobSummary[]
-          })
-        ])
-        if (seq !== loadSeqRef.current) return
-        setMessages(data.messages)
-        const map: Record<string, AgentProposal> = {}
-        for (const p of data.proposals) {
-          map[p.id] = p
-        }
-        setProposalsMap(map)
-        setVerifyJobs(jobs)
-        setProposalJobAnchors({})
-        setSessionLoadSeq((n) => n + 1)
-      } catch (err) {
-        console.warn('[AgentDrawer] 加载对话历史失败:', err)
-        onToast(`读取历史对话失败：${err instanceof Error ? err.message : String(err)}`)
-      }
-    },
-    [onToast]
-  )
-
   useEffect(() => {
     if (!open && !floating) return
     refreshMetadata()
-    refreshSessions(true)
-  }, [open, floating, refreshMetadata, refreshSessions])
+  }, [open, floating, refreshMetadata])
 
-  useEffect(() => {
-    if (!open) return
-    const timer = window.setTimeout(() => {
-      refreshSessions(false)
-    }, 180)
-    return () => window.clearTimeout(timer)
-  }, [sessionSearch, showArchivedSessions, open, refreshSessions])
+  const {
+    showSessions,
+    setShowSessions,
+    showSummaryBox,
+    setShowSummaryBox,
+    summaryDraft,
+    setSummaryDraft,
+    compacting,
+    sessions,
+    setSessions,
+    sessionSearch,
+    setSessionSearch,
+    showArchivedSessions,
+    setShowArchivedSessions,
+    activeSessionId,
+    setActiveSessionId,
+    renamingSessionId,
+    setRenamingSessionId,
+    renameText,
+    setRenameText,
+    messages,
+    setMessages,
+    proposalsMap,
+    setProposalsMap,
+    setVerifyJobs,
+    importJobs,
+    setProposalJobAnchors,
+    sessionProvider,
+    setSessionProvider,
+    sessionPersona,
+    setSessionPersona,
+    sessionLoadSeq,
+    activeSessionRef,
+    activeSession,
+    visibleMessages,
+    lastAssistantId,
+    timelineAnchors,
+    refreshSessions,
+    refreshVerifyJobs,
+    handleCreateSession,
+    handleCompactNow,
+    handleSaveSummaryManual,
+    handleExportSession,
+    handleClearSession,
+    handleDeleteSession,
+    handleForkFromMessage,
+    handleSwitchVersion,
+    handleEditResend: sessionHandleEditResend
+  } = useAgentSessions({
+    open,
+    floating,
+    isDrawerVisible,
+    policy,
+    profiles,
+    selectedProfileId,
+    activeRunRef,
+    dialog,
+    onToast
+  })
 
+  // 会话级模型独立绑定：切换对话时恢复该对话各自保存的模型（不再沿用上个对话的模型）
+  const activeSessionLastProfileId =
+    sessionProvider?.sessionId === activeSessionId ? sessionProvider?.provider?.profileId : null
   useEffect(() => {
-    if (isDrawerVisible && activeSessionId) {
-      loadSessionContent(activeSessionId)
-      const found = sessions.find((s) => s.id === activeSessionId)
-      setSummaryDraft(found?.rollingSummary ?? '')
+    if (!activeSessionId || profiles.length === 0) return
+    const resolved = resolveSessionProfileId(activeSession, profiles, activeSessionLastProfileId)
+    if (resolved) {
+      setSelectedProfileId((prev) => (prev === resolved ? prev : resolved))
     }
-  }, [isDrawerVisible, activeSessionId, loadSessionContent])
+  }, [activeSessionId, activeSession?.profileId, activeSessionLastProfileId, profiles])
+
+  const handleProposalDomainsChanged = useCallback(
+    (domains?: string[]) => {
+      if (!domains || domains.length === 0) return
+      const assistantDomains = new Set([
+        'agent_personas',
+        'agent_memories',
+        'agent_commands',
+        'agent_sessions'
+      ])
+      if (domains.some((d) => assistantDomains.has(d))) {
+        void refreshMetadata()
+        void refreshSessions(false)
+      }
+      const libraryDomains = domains.filter((d) => !assistantDomains.has(d))
+      if (libraryDomains.length > 0) {
+        onDomainsChanged(libraryDomains)
+      }
+    },
+    [refreshMetadata, refreshSessions, onDomainsChanged]
+  )
+
+  const {
+    sessionAutopilot,
+    batchBusy,
+    lastBatchUndo,
+    setLastBatchUndo,
+    pendingProposals,
+    pendingTotalDiffs,
+    activeApprovalMode,
+    handleBatchCommitProposals,
+    handleBatchRejectProposals,
+    handleRevertLastBatch,
+    handleSelectApprovalMode
+  } = useAgentProposals({
+    activeSessionId,
+    proposalsMap,
+    setProposalsMap,
+    policy,
+    setPolicy,
+    onDomainsChanged: handleProposalDomainsChanged,
+    onToast
+  })
+
+  const {
+    activeRunId,
+    setActiveRunId,
+    streamingContent,
+    streamingReasoning,
+    streamingTraces,
+    streamingPendingTool,
+    streamingStepText,
+    streamingUiActions,
+    streamingMemEvents,
+    streamingSettingsUndo,
+    resetStreamingBuffers,
+    activateRunAndFlush,
+    handleStop,
+    floatingStatus,
+    floatingTitle,
+    floatingDetail
+  } = useAgentStream({
+    activeRunRef,
+    isDrawerVisible,
+    onRunningChange,
+    onExecuteUiAction,
+    onApplySettingsPatch,
+    onDomainsChanged,
+    onToast,
+    refreshMetadata,
+    refreshSessions,
+    refreshVerifyJobs,
+    onSessionTitleUpdated: (sid, nextTitle) => {
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sid ? { ...s, title: nextTitle } : s))
+      )
+    },
+    setMessages,
+    setProposalsMap,
+    setSessionProvider,
+    setSessionPersona,
+    setSummaryDraft
+  })
 
   // 智能滚动控制：进入旧对话首帧前瞬时定格最新内容；流式回复时支持随时上翻浏览历史，不抢滚动条
   const {
@@ -448,621 +494,65 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
     streamingStepText
   })
 
-  const resetStreamingBuffers = useCallback(() => {
-    setStreamingContent('')
-    setStreamingReasoning('')
-    setStreamingTraces([])
-    setStreamingPendingTool(null)
-    setStreamingStepText(null)
-    setStreamingUiActions([])
-    setStreamingMemEvents([])
-    setStreamingSettingsUndo(null)
-  }, [])
-
-  const processStreamEnvelope = useCallback(
-    (env: AgentStreamEnvelope) => {
-      const ev = env.event
-      switch (ev.type) {
-        case 'started':
-          if (ev.userMessage) {
-            setMessages((prev) =>
-              prev.some((m) => m && m.id === ev.userMessage.id)
-                ? prev
-                : [...prev, ev.userMessage]
-            )
-          }
-          break
-        case 'stepStart':
-          setStreamingStepText(ev.step > 1 ? `第 ${ev.step}/${ev.maxSteps} 步推理中…` : '思考中…')
-          break
-        case 'delta':
-          setStreamingPendingTool(null)
-          setStreamingContent((prev) => prev + ev.text)
-          break
-        case 'reasoningDelta':
-          setStreamingReasoning((prev) => prev + ev.text)
-          break
-        case 'toolStart':
-          setStreamingPendingTool(`${ev.label}…`)
-          break
-        case 'toolResult':
-          setStreamingPendingTool(null)
-          setStreamingTraces((prev) =>
-            prev.some((t) => t.id === ev.trace.id) ? prev : [...prev, ev.trace]
-          )
-          break
-        case 'uiAction':
-          setStreamingUiActions((prev) => [...prev, ev.action])
-          onExecuteUiAction(ev.action)
-          break
-        case 'settingsApplied':
-          setStreamingSettingsUndo(ev.undo)
-          onApplySettingsPatch(ev.undo.patch as Partial<DesktopSettings>)
-          onToast(ev.undo.summary)
-          break
-        case 'memoryChanged':
-          setStreamingMemEvents((prev) => [...prev, ev.event])
-          refreshMetadata()
-          break
-        case 'contextCompacted':
-          setSummaryDraft(ev.summary)
-          onToast(`长对话已自动整理压缩（归档 ${ev.compactedMessages} 条前文，关键记忆完整保留）`)
-          refreshSessions(false)
-          void refreshVerifyJobs(env.sessionId)
-          break
-        case 'proposalCreated':
-          setProposalsMap((prev) => ({ ...prev, [ev.proposal.id]: ev.proposal }))
-          break
-        case 'quickApplied':
-        case 'autoApplied':
-          setProposalsMap((prev) => ({ ...prev, [ev.proposal.id]: ev.proposal }))
-          onDomainsChanged(ev.changedDomains)
-          onToast(ev.summary)
-          break
-        case 'done':
-          activeRunRef.current = null
-          setActiveRunId(null)
-          resetStreamingBuffers()
-          if (!drawerVisibleRef.current) {
-            setBgFinishState('completed')
-          }
-          if (ev.assistantMessage) {
-            setMessages((prev) => {
-              const idx = prev.findIndex((m) => m && m.id === ev.assistantMessage.id)
-              if (idx >= 0) {
-                const next = [...prev]
-                next[idx] = ev.assistantMessage
-                return next
-              }
-              return [...prev, ev.assistantMessage]
-            })
-          }
-          refreshSessions(false)
-          void refreshVerifyJobs(env.sessionId)
-          break
-        case 'diagnosticError':
-          activeRunRef.current = null
-          setActiveRunId(null)
-          resetStreamingBuffers()
-          if (!drawerVisibleRef.current) {
-            setBgFinishState('error')
-          }
-          if (ev.partialMessage) {
-            setMessages((prev) => {
-              const idx = prev.findIndex((m) => m.id === ev.partialMessage!.id)
-              if (idx >= 0) {
-                const next = [...prev]
-                next[idx] = ev.partialMessage!
-                return next
-              }
-              return [...prev, ev.partialMessage!]
-            })
-          } else {
-            const errMsg: AgentMessage = {
-              id: `err-${Date.now()}`,
-              sessionId: env.sessionId,
-              role: 'assistant',
-              content: '',
-              toolTraces: [],
-              uiActions: [],
-              memoryEvents: [],
-              diagnosticError: ev.error,
-              createdAt: new Date().toISOString()
-            }
-            setMessages((prev) => [...prev, errMsg])
-          }
-          refreshSessions(false)
-          void refreshVerifyJobs(env.sessionId)
-          break
-      }
-    },
-    [
-      onApplySettingsPatch,
-      onDomainsChanged,
-      onExecuteUiAction,
-      onToast,
-      refreshMetadata,
-      refreshSessions,
-      refreshVerifyJobs,
-      resetStreamingBuffers
-    ]
-  )
-
-  const activateRunAndFlush = useCallback(
-    (runId: string) => {
-      activeRunRef.current = runId
-      setActiveRunId(runId)
-      const buffered = earlyEventsRef.current.get(runId)
-      if (buffered && buffered.length > 0) {
-        earlyEventsRef.current.delete(runId)
-        for (const env of buffered) {
-          processStreamEnvelope(env)
-        }
-      }
-    },
-    [processStreamEnvelope]
-  )
-
-  const processStreamRef = useRef(processStreamEnvelope)
-  useEffect(() => {
-    processStreamRef.current = processStreamEnvelope
-  }, [processStreamEnvelope])
-
-  // 单例订阅 Rust 实时流事件（仅挂载注册一次，异步销毁加 disposed 守卫杜绝重复监听导致提问/输出翻倍）
-  useEffect(() => {
-    let disposed = false
-    let unlisten: (() => void) | null = null
-    studioApi
-      .onAgentStream((env: AgentStreamEnvelope) => {
-        if (disposed) return
-        if (env.runId !== activeRunRef.current) {
-          const list = earlyEventsRef.current.get(env.runId) ?? []
-          list.push(env)
-          earlyEventsRef.current.set(env.runId, list)
-          if (earlyEventsRef.current.size > 16) {
-            const oldestKey = earlyEventsRef.current.keys().next().value
-            if (oldestKey) earlyEventsRef.current.delete(oldestKey)
-          }
-          return
-        }
-        processStreamRef.current(env)
-      })
-      .then((fn) => {
-        if (disposed) {
-          fn()
-        } else {
-          unlisten = fn
-        }
-      })
-      .catch(() => {})
-    return () => {
-      disposed = true
-      if (unlisten) {
-        unlisten()
-        unlisten = null
-      }
-    }
-  }, [])
-
-  const slashMatches = useMemo(() => {
-    if (!draft.startsWith('/')) return []
-    const token = draft.split(/\s+/)[0].toLowerCase()
-    if (draft.includes(' ')) return []
-    return commands.filter(
-      (c) =>
-        c.command.toLowerCase().startsWith(token) ||
-        c.label.toLowerCase().includes(token.slice(1))
-    )
-  }, [draft, commands])
-
-  const pushNoModelDiagnostic = useCallback(
-    (sessionId: string | null) => {
-      const errMsg: AgentMessage = {
-        id: `err-no-model-${Date.now()}`,
-        sessionId: sessionId ?? 'local',
-        role: 'assistant',
-        content: '',
-        toolTraces: [],
-        uiActions: [],
-        memoryEvents: [],
-        diagnosticError: {
-          code: 'NO_MODEL_CONFIGURED',
-          title: '尚未接入大模型',
-          explanation: '当前还没有已保存的大模型档案，因此无法发起对话或调用智能体工具。',
-          suggestion:
-            '请点击下方「打开模型接入配置」，选择 DeepSeek、硅基流动、阿里百炼、OpenAI 或本地 Ollama（免 Key）完成 30 秒接入后再发送。',
-          quickFix: 'open_config',
-          technicalDetail: 'activeProfile is null (0 profiles configured)'
-        },
-        createdAt: new Date().toISOString()
-      }
-      setMessages((prev) => [...prev, errMsg])
-      onToast('尚未接入大模型，请先配置一个模型档案')
-    },
-    [onToast]
-  )
-
-  const sessionBoundProfile = useMemo(() => {
-    if (!activeSession?.profileId) return null
-    return profiles.find((p) => p.id === activeSession.profileId) ?? null
-  }, [activeSession?.profileId, profiles])
-
-  const isCrossProviderSwitch = useMemo(() => {
-    if (!activeSession || !activeProfile || !sessionBoundProfile) return false
-    if (messages.filter((m) => m && (m.role === 'user' || m.role === 'assistant')).length === 0) {
-      return false
-    }
-    const sameProvider =
-      sessionBoundProfile.providerId === activeProfile.providerId &&
-      sessionBoundProfile.baseUrl.trim().replace(/\/+$/, '') ===
-        activeProfile.baseUrl.trim().replace(/\/+$/, '')
-    return !sameProvider
-  }, [activeSession, activeProfile, sessionBoundProfile, messages])
-
-  const handleSend = async (overrideText?: string, overrideSlash?: string | null) => {
-    const rawText = (overrideText ?? draft).trim()
-    if (!rawText || activeRunId || activeRunRef.current || sendingRef.current) return
-
-    if (!activeProfile) {
-      pushNoModelDiagnostic(activeSessionId)
-      return
-    }
-
-    let sid = activeSessionId
-    if (sid && isCrossProviderSwitch) {
-      const switchKey = `${sid}:${activeProfile.id}`
-      if (confirmedCrossProviderKey !== switchKey) {
-        const carryHistory = await dialog.confirm({
-          title: '切换了不同的模型服务商',
-          message: `当前对话之前使用的是「${sessionBoundProfile?.name ?? '原模型'}」，现在将切换为「${activeProfile.name}」。继续发送会把当前对话历史发给新服务商。`,
-          detail: '选「带上历史继续」将把这段聊天记录交给新模型；选「新开空白对话」将保留原对话，用新模型另开一条干净对话。',
-          confirmText: '带上历史继续',
-          cancelText: '新开空白对话',
-          tone: 'warning'
-        })
-        if (carryHistory) {
-          setConfirmedCrossProviderKey(switchKey)
-        } else {
-          const created = await studioApi.agentCreateSession(
-            rawText.slice(0, 24),
-            activeProfile.id,
-            policy?.personaId ?? 'curator'
-          )
-          sid = created.id
-          setActiveSessionId(sid)
-          setSessions((prev) => [created, ...prev])
-          setMessages([])
-          setProposalsMap({})
-          setVerifyJobs([])
-          setSummaryDraft('')
-        }
-      }
-    }
-
-    sendingRef.current = true
-    try {
-      if (!sid) {
-        const created = await studioApi.agentCreateSession(
-          rawText.slice(0, 24),
-          selectedProfileId || null,
-          policy?.personaId ?? 'curator'
-        )
-        sid = created.id
-        setActiveSessionId(sid)
-        setSessions((prev) => [created, ...prev])
-      }
-
-      let slashCmd = overrideSlash ?? null
-      if (!slashCmd && rawText.startsWith('/')) {
-        const firstToken = rawText.split(/\s+/)[0]
-        if (commands.some((c) => c.command.toLowerCase() === firstToken.toLowerCase())) {
-          slashCmd = firstToken
-        }
-      }
-
-      setDraft('')
-      resetStreamingBuffers()
-      scrollToBottom(false)
-
-      let filterResultId: string | null = null
-      let filterCount: number | null = null
-      let effectiveFilterLabel: string | null = null
-      if (attachFilterSnapshot && filteredItems && filteredItems.length > 0) {
-        try {
-          effectiveFilterLabel = filterLabel || `当前筛选结果 (${filteredItems.length} 部)`
-          filterResultId = await studioApi.agentSaveFilterSnapshot(
-            sid,
-            filteredItems,
-            effectiveFilterLabel
-          )
-          filterCount = filteredItems.length
-        } catch (err) {
-          console.warn('[AgentDrawer] 保存筛选结果快照失败，已降级为不附带筛选快照:', err)
-          onToast('附加当前筛选列表快照失败，本次将直接发送消息')
-        }
-      }
-
-      const baseChip: AgentActiveContextChip | null =
-        attachContext && contextChip
-          ? { ...contextChip, antiSpoilerEnabled: antiSpoiler }
-          : filterResultId
-            ? {
-                activeTab: contextChip?.activeTab ?? 'curator',
-                activeSubView: contextChip?.activeSubView ?? null,
-                antiSpoilerEnabled: antiSpoiler
-              }
-            : null
-
-      const chipPayload: AgentActiveContextChip | null = baseChip
-        ? {
-            ...baseChip,
-            filterResultId,
-            filterCount,
-            filterLabel: effectiveFilterLabel
-          }
-        : null
-
-      const runId = await studioApi.agentSendMessage({
-        sessionId: sid,
-        profileId: selectedProfileId || null,
-        userMessage: rawText,
-        slashCommand: slashCmd,
-        contextChip: chipPayload,
-        currentSettings: settings as unknown as Record<string, unknown>,
-        sessionAutopilot
-      })
-      activateRunAndFlush(runId)
-    } catch (e) {
-      activeRunRef.current = null
-      setActiveRunId(null)
-      onToast(e instanceof Error ? e.message : String(e))
-    } finally {
-      sendingRef.current = false
-    }
-  }
-
-  const handleStop = async () => {
-    if (!activeRunId) return
-    try {
-      const cancelled = await studioApi.agentCancelRun(activeRunId)
-      if (!cancelled) {
-        activeRunRef.current = null
-        setActiveRunId(null)
-        resetStreamingBuffers()
-      }
-      onToast('已停止生成')
-    } catch (err) {
-      console.warn('[AgentDrawer] 停止生成请求返回异常:', err)
-      activeRunRef.current = null
-      setActiveRunId(null)
-      resetStreamingBuffers()
-      onToast(`停止请求出现异常，已重置本地运行状态：${err instanceof Error ? err.message : String(err)}`)
-    }
-  }
-
-  const handleCreateSession = async () => {
-    if (activeRunId) return
-    // 当前已经是空对话时不再重复新建
-    if (
-      activeSessionId &&
-      visibleMessages.length === 0 &&
-      !activeSession?.rollingSummary
-    ) {
-      setShowSessions(false)
-      onToast('当前已经是空的新对话')
-      return
-    }
-    // 若对话列表中已有未归档的空对话，直接复用切换而不重复创建
-    const existingEmpty = sessions.find(
-      (s) => !s.archived && s.messageCount === 0 && !s.rollingSummary
-    )
-    if (existingEmpty) {
-      setActiveSessionId(existingEmpty.id)
-      setMessages([])
-      setProposalsMap({})
-      setSummaryDraft('')
-      setShowSessions(false)
-      onToast('已切换到已有的空对话')
-      return
-    }
-    const created = await studioApi.agentCreateSession(
-      '新对话',
-      selectedProfileId || null,
-      policy?.personaId ?? 'curator'
-    )
-    setSessions((prev) => [created, ...prev])
-    setActiveSessionId(created.id)
-    setMessages([])
-    setProposalsMap({})
-    setSummaryDraft('')
-    setShowSessions(false)
-  }
-
-  const handleCompactNow = async () => {
-    if (!activeSessionId || compacting || activeRunId) return
-    setCompacting(true)
-    try {
-      const res = await studioApi.agentCompactSession(
-        activeSessionId,
-        selectedProfileId || null,
-        policy?.maxHistoryTurns ?? 6
-      )
-      if (res.compacted && res.summary) {
-        setSummaryDraft(res.summary)
-        setShowSummaryBox(true)
-        onToast(`已将较早的 ${res.compactedMessages} 条对话压缩为滚动摘要，后续长对话更省 Token`)
-        refreshSessions(false)
-      } else {
-        onToast('当前对话还比较精简，暂无需压缩')
-      }
-    } catch (e) {
-      onToast(e instanceof Error ? e.message : String(e))
-    } finally {
-      setCompacting(false)
-    }
-  }
-
-  const handleSaveSummaryManual = async () => {
-    if (!activeSessionId) return
-    await studioApi.agentUpdateSession({
-      sessionId: activeSessionId,
-      rollingSummary: summaryDraft
-    })
-    refreshSessions(false)
-    onToast(summaryDraft.trim() ? '已更新本对话滚动摘要' : '已清空滚动摘要')
-  }
-
-  const handleExportSession = async () => {
-    if (!activeSessionId || !activeSession) return
-    try {
-      const savedPath = await studioApi.agentExportSessionMarkdown(
-        activeSessionId,
-        activeSession.title || '追番喵AI对话'
-      )
-      if (savedPath) onToast('对话已导出为 Markdown 文件')
-    } catch (e) {
-      onToast(e instanceof Error ? e.message : String(e))
-    }
-  }
-
-  const handleClearSession = async () => {
-    if (!activeSessionId || activeRunId) return
-    const revertibleCount = Object.values(proposalsMap).filter(
-      (p) => isProposalAppliedStatus(p.status) && p.canRevert
-    ).length
-    const ok = await dialog.confirm({
-      title: '清空当前对话消息？',
-      message:
-        revertibleCount > 0
-          ? `清空后，本对话里最近 ${revertibleCount} 次藏品修改将无法再从这里一键撤销。`
-          : '会清除当前对话的消息和滚动摘要，但保留你的长期记忆和藏品库数据。',
-      detail:
-        revertibleCount > 0
-          ? '如果之后可能还要撤销修改，建议改为在左侧「对话」列表里点「归档」保留撤销记录。'
-          : undefined,
-      confirmText: '确认清空',
-      tone: 'danger'
-    })
-    if (!ok) return
-    await studioApi.agentClearSession(activeSessionId)
-    setMessages([])
-    setProposalsMap({})
-    setVerifyJobs([])
-    setSummaryDraft('')
-    refreshSessions(false)
-    onToast('已清空当前对话')
-  }
-
-  const handleDeleteSession = async (sess: AgentSession) => {
-    let revertibleCount = 0
-    try {
-      if (sess.id === activeSessionId) {
-        revertibleCount = Object.values(proposalsMap).filter(
-          (p) => isProposalAppliedStatus(p.status) && p.canRevert
-        ).length
-      } else {
-        const data = await studioApi.agentLoadSessionData(sess.id)
-        revertibleCount = data.proposals.filter(
-          (p) => isProposalAppliedStatus(p.status) && p.canRevert
-        ).length
-      }
-    } catch {
-      revertibleCount = 0
-    }
-    const ok = await dialog.confirm({
-      title: `删除对话「${sess.title}」？`,
-      message:
-        revertibleCount > 0
-          ? `删除后，该对话里最近 ${revertibleCount} 次已执行的藏品修改将无法再从这里一键撤销。`
-          : '该对话记录将被永久移除，不影响长期记忆与藏品库。',
-      detail:
-        revertibleCount > 0
-          ? '如需保留撤销入口，建议取消删除并点击「归档」按钮。'
-          : undefined,
-      confirmText: '确认删除',
-      tone: 'danger'
-    })
-    if (!ok) return
-    await studioApi.agentDeleteSession(sess.id)
-    if (activeSessionId === sess.id) {
-      setActiveSessionId(null)
-      setMessages([])
-      setProposalsMap({})
-      setVerifyJobs([])
-    }
-    await refreshSessions(true)
-    onToast('已删除对话')
-  }
-
-  const handleRegenerateMessage = async (targetMsg?: AgentMessage) => {
-    if (!activeSessionId || activeRunId || activeRunRef.current || sendingRef.current) return
-    if (!activeProfile) {
-      pushNoModelDiagnostic(activeSessionId)
-      return
-    }
-    const visible = messages.filter((m) => m.role === 'user' || m.role === 'assistant')
-    const assistantMsg =
-      targetMsg ?? [...visible].reverse().find((m) => m.role === 'assistant')
-    if (!assistantMsg) return
-    const lastUser = [...visible].reverse().find((m) => m.role === 'user')
-    sendingRef.current = true
-    resetStreamingBuffers()
-    scrollToBottom(false)
-    const chipPayload: AgentActiveContextChip | null =
-      attachContext && contextChip
-        ? { ...contextChip, antiSpoilerEnabled: antiSpoiler }
-        : null
-    try {
-      const runId = await studioApi.agentSendMessage({
-        sessionId: activeSessionId,
-        profileId: selectedProfileId || null,
-        userMessage: lastUser?.content ?? '',
-        slashCommand: null,
-        contextChip: chipPayload,
-        currentSettings: settings as unknown as Record<string, unknown>,
-        regenerateMessageId: assistantMsg.id
-      })
-      activateRunAndFlush(runId)
-    } catch (e) {
-      activeRunRef.current = null
-      setActiveRunId(null)
-      onToast(e instanceof Error ? e.message : String(e))
-    } finally {
-      sendingRef.current = false
-    }
-  }
-
-  const handleForkFromMessage = async (msg: AgentMessage) => {
-    if (!activeSessionId || activeRunId) return
-    try {
-      const forked = await studioApi.agentForkSession(activeSessionId, msg.id)
-      setSessions((prev) => [forked, ...prev])
-      setActiveSessionId(forked.id)
-      onToast(`已从该节点分叉出平行对话「${forked.title}」`)
-    } catch (e) {
-      onToast(e instanceof Error ? e.message : String(e))
-    }
-  }
-
-  const handleSwitchVersion = async (msg: AgentMessage, versionIdx: number) => {
-    if (!activeSessionId || activeRunId) return
-    try {
-      const updated = await studioApi.agentSwitchMessageVersion(
-        activeSessionId,
-        msg.id,
-        versionIdx
-      )
-      setMessages((prev) => prev.map((m) => (m.id === updated.id ? updated : m)))
-    } catch (e) {
-      onToast(e instanceof Error ? e.message : String(e))
-    }
-  }
+  const {
+    draft,
+    setDraft,
+    attachContext,
+    setAttachContext,
+    attachFilterSnapshot,
+    setAttachFilterSnapshot,
+    antiSpoiler,
+    setAntiSpoiler,
+    slashIndex,
+    setSlashIndex,
+    pendingImportFile,
+    setPendingImportFile,
+    previewImportJobId,
+    setPreviewImportJobId,
+    pickingImportFile,
+    imeComposingRef,
+    slashMatches,
+    isCrossProviderSwitch,
+    handlePickImportFile,
+    handleSwitchImportSheet,
+    handleSend,
+    handleRegenerateMessage
+  } = useAgentComposer({
+    activeSessionId,
+    setActiveSessionId,
+    activeSession,
+    activeSessionRef,
+    setSessions,
+    messages,
+    setMessages,
+    setProposalsMap,
+    setVerifyJobs,
+    setSummaryDraft,
+    sessionProvider,
+    profiles,
+    activeProfile,
+    policy,
+    commands,
+    activeRunId,
+    setActiveRunId,
+    activeRunRef,
+    resetStreamingBuffers,
+    activateRunAndFlush,
+    scrollToBottom,
+    sessionAutopilot,
+    contextChip,
+    filteredItems,
+    filterLabel,
+    settings,
+    dialog,
+    onToast
+  })
 
   const handleEditResend = async (msg: AgentMessage) => {
-    if (!activeSessionId || activeRunId) return
-    await studioApi.agentTruncateSessionFrom(activeSessionId, msg.id)
-    await loadSessionContent(activeSessionId)
-    setDraft(msg.content)
+    const restored = await sessionHandleEditResend(msg)
+    if (restored !== null) {
+      setDraft(restored)
+    }
   }
 
   const handleQuickFix = async (err: AgentDiagnosticError) => {
@@ -1114,331 +604,78 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
     }
   }
 
-  const visibleMessages = useMemo(
-    () =>
-      messages.filter((m) => {
-        if (!m) return false
-        if (m.role === 'user') return true
-        if (m.role !== 'assistant') return false
-        const isIntermediateToolCall =
-          Boolean(m.toolCalls && m.toolCalls.length > 0) &&
-          !m.content.trim() &&
-          !m.diagnosticError &&
-          !m.proposalId &&
-          (!m.proposalIds || m.proposalIds.length === 0) &&
-          m.toolTraces.length === 0
-        return !isIntermediateToolCall
-      }),
-    [messages]
-  )
-
-  const lastAssistantId = useMemo(() => {
-    for (let i = visibleMessages.length - 1; i >= 0; i--) {
-      if (visibleMessages[i].role === 'assistant') return visibleMessages[i].id
-    }
-    return null
-  }, [visibleMessages])
-
-  /**
-   * 按对话时间线归位「分批核实卡片」与「游离提案（例如从核实卡片生成的绑定方案）」，
-   * 避免历史核实任务和旧提案一直堆叠在最新对话的最底部。
-   */
-  const timelineAnchors = useMemo(() => {
-    const parseIsoMs = (iso: string | null | undefined): number => {
-      if (!iso) return 0
-      const ms = Date.parse(iso)
-      return Number.isFinite(ms) ? ms : 0
-    }
-
-    const jobsAfterMsg = new Map<string, AgentVerifyJobSummary[]>()
-    const trailingJobs: AgentVerifyJobSummary[] = []
-
-    const sortedJobs = [...verifyJobs].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-    const assistantMessages = visibleMessages.filter((m) => m.role === 'assistant')
-
-    for (const job of sortedJobs) {
-      let anchorMsgId: string | null = null
-      // 1) 优先通过句柄精确锚定到创建该核实任务的助手回复
-      for (const msg of assistantMessages) {
-        const hitTrace = msg.toolTraces.some(
-          (tr) =>
-            tr.name === 'search_remote_catalog' &&
-            ((job.id && tr.argsPreview.includes(job.id)) ||
-              (job.resultId && tr.argsPreview.includes(job.resultId)))
-        )
-        const hitAction = msg.uiActions.some(
-          (act) =>
-            act.action === 'library_result' &&
-            typeof act.payload?.resultId === 'string' &&
-            act.payload.resultId === job.resultId
-        )
-        if (hitTrace || hitAction) {
-          anchorMsgId = msg.id
-          break
-        }
-      }
-      // 2) 回退按时间戳锚定到紧邻该核实任务创建后的第一条助手回复
-      if (!anchorMsgId) {
-        const jobMs = parseIsoMs(job.createdAt)
-        const byTime = assistantMessages.find((m) => parseIsoMs(m.createdAt) >= jobMs - 1000)
-        if (byTime) anchorMsgId = byTime.id
-      }
-
-      if (anchorMsgId) {
-        const list = jobsAfterMsg.get(anchorMsgId) ?? []
-        list.push(job)
-        jobsAfterMsg.set(anchorMsgId, list)
-      } else {
-        trailingJobs.push(job)
-      }
-    }
-
-    const attachedIds = new Set<string>()
-    for (const msg of visibleMessages) {
-      if (msg.proposalId) attachedIds.add(msg.proposalId)
-      if (msg.proposalIds) {
-        for (const pid of msg.proposalIds) attachedIds.add(pid)
-      }
-    }
-
-    const orphanProposals = Object.values(proposalsMap)
-      .filter((p) => !attachedIds.has(p.id))
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-
-    const existingJobIds = new Set(verifyJobs.map((j) => j.id))
-    const proposalsByJob = new Map<string, AgentProposal[]>()
-    const proposalsAfterMsg = new Map<string, AgentProposal[]>()
-    const trailingProposals: AgentProposal[] = []
-
-    for (const prop of orphanProposals) {
-      const explicitJobId = proposalJobAnchors[prop.id]
-      if (explicitJobId && existingJobIds.has(explicitJobId)) {
-        const list = proposalsByJob.get(explicitJobId) ?? []
-        list.push(prop)
-        proposalsByJob.set(explicitJobId, list)
-        continue
-      }
-
-      // 历史游离提案按创建时间插入到对应时间线消息下方
-      const propMs = parseIsoMs(prop.createdAt)
-      let anchorMsgId: string | null = null
-      for (let i = visibleMessages.length - 1; i >= 0; i--) {
-        if (parseIsoMs(visibleMessages[i].createdAt) <= propMs + 1000) {
-          anchorMsgId = visibleMessages[i].id
-          break
-        }
-      }
-
-      if (anchorMsgId) {
-        const list = proposalsAfterMsg.get(anchorMsgId) ?? []
-        list.push(prop)
-        proposalsAfterMsg.set(anchorMsgId, list)
-      } else {
-        trailingProposals.push(prop)
-      }
-    }
-
-    return {
-      jobsAfterMsg,
-      trailingJobs,
-      proposalsByJob,
-      proposalsAfterMsg,
-      trailingProposals
-    }
-  }, [verifyJobs, visibleMessages, proposalsMap, proposalJobAnchors])
-
-  const pendingProposals = useMemo(
-    () =>
-      Object.values(proposalsMap)
-        .filter((p) => p.status === 'pending')
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
-    [proposalsMap]
-  )
-
-  const pendingTotalDiffs = useMemo(
-    () => pendingProposals.reduce((acc, p) => acc + p.diffs.length, 0),
-    [pendingProposals]
-  )
-
-  const handleBatchCommitProposals = async (safeOnly: boolean) => {
-    if (batchBusy || pendingProposals.length === 0) return
-    setBatchBusy(true)
-    try {
-      const res = await studioApi.agentCommitProposalsBatch(
-        pendingProposals.map((p) => p.id),
-        safeOnly
-      )
-      setProposalsMap((prev) => {
-        const next = { ...prev }
-        for (const item of res.outcomes) {
-          if (item.proposal) next[item.proposal.id] = item.proposal
-        }
-        return next
-      })
-      if (res.changedDomains.length > 0) {
-        onDomainsChanged(res.changedDomains)
-      }
-      if (res.appliedProposals > 0) {
-        setLastBatchUndo({
-          batchGroupId: res.batchGroupId,
-          summary: `已批量执行 ${res.appliedProposals} 份方案（共 ${res.totalAppliedItems} 项）`
-        })
-      }
-      onToast(res.message)
-    } catch (e) {
-      onToast(`批量审批失败：${e instanceof Error ? e.message : String(e)}`)
-    } finally {
-      setBatchBusy(false)
-    }
-  }
-
-  const handleBatchRejectProposals = async () => {
-    if (batchBusy || pendingProposals.length === 0) return
-    setBatchBusy(true)
-    try {
-      let rejectedCount = 0
-      for (const p of pendingProposals) {
-        try {
-          const nextProp = await studioApi.agentRejectProposal(p.id)
-          setProposalsMap((prev) => ({ ...prev, [nextProp.id]: nextProp }))
-          rejectedCount += 1
-        } catch {
-          // 忽略单条状态已变化的提案
-        }
-      }
-      onToast(`已放弃 ${rejectedCount} 份待确认方案`)
-    } finally {
-      setBatchBusy(false)
-    }
-  }
-
-  const handleRevertLastBatch = async () => {
-    if (batchBusy || !lastBatchUndo) return
-    setBatchBusy(true)
-    try {
-      const res = await studioApi.agentRevertProposalsBatch(lastBatchUndo.batchGroupId)
-      setProposalsMap((prev) => {
-        const next = { ...prev }
-        for (const item of res.outcomes) {
-          if (item.proposal) next[item.proposal.id] = item.proposal
-        }
-        return next
-      })
-      if (res.changedDomains.length > 0) {
-        onDomainsChanged(res.changedDomains)
-      }
-      setLastBatchUndo(null)
-      onToast(res.message)
-    } catch (e) {
-      onToast(`整批撤销失败：${e instanceof Error ? e.message : String(e)}`)
-    } finally {
-      setBatchBusy(false)
-    }
-  }
-
-  const handleSelectApprovalMode = async (mode: 'balanced' | 'auto_safe' | 'autopilot') => {
-    if (mode === 'autopilot') {
-      setSessionAutopilot(true)
-      onToast('已开启本会话临时托管（切会话或关闭后自动恢复；删除/合并/覆盖手写值仍强制确认）')
-      return
-    }
-    setSessionAutopilot(false)
-    if (!policy) return
-    try {
-      const saved = await studioApi.agentSavePolicy({
-        ...policy,
-        trustMode: mode
-      })
-      setPolicy(saved)
-      onToast(
-        mode === 'auto_safe'
-          ? '已切为「安全自动审批」（记账、空值补全与高置信绑定自动生效并可一键撤销）'
-          : '已切为「手动确认」模式'
-      )
-    } catch (e) {
-      onToast(`切换审批模式失败：${e instanceof Error ? e.message : String(e)}`)
-    }
-  }
-
-  const activeApprovalMode: 'balanced' | 'auto_safe' | 'autopilot' = sessionAutopilot
-    ? 'autopilot'
-    : policy?.trustMode === 'auto_safe' || policy?.trustMode === 'quick_log'
-      ? 'auto_safe'
-      : 'balanced'
-
-  const floatingStatus: AgentFloatingStatus = activeRunId
-    ? 'running'
-    : bgFinishState === 'error'
-      ? 'error'
-      : bgFinishState === 'completed'
-        ? 'completed'
-        : 'idle'
-
-  const floatingTitle =
-    floatingStatus === 'running'
-      ? '助手运行中'
-      : floatingStatus === 'error'
-        ? '执行异常'
-        : floatingStatus === 'completed'
-          ? '任务完成'
-          : 'AI 助手'
-
-  const floatingDetail =
-    floatingStatus === 'running'
-      ? streamingPendingTool ?? streamingStepText ?? '思考中…'
-      : floatingStatus === 'error'
-        ? '查看异常'
-        : ''
-
   useLayoutEffect(() => {
     if (!isDrawerVisible) return
     const fromRect = drawerMorphOriginRef.current
     if (!fromRect) return
     drawerMorphOriginRef.current = null
-    const el = drawerAsideRef.current
-    if (!el || typeof el.animate !== 'function') return
-    const reduce =
-      document.documentElement.dataset.reduceMotion === 'true' ||
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-    if (reduce) return
-    const target = el.getBoundingClientRect()
-    if (target.width <= 0 || target.height <= 0) return
-    const dx = fromRect.left + fromRect.width / 2 - (target.left + target.width / 2)
-    const dy = fromRect.top + fromRect.height / 2 - (target.top + target.height / 2)
-    const sx = Math.max(0.24, Math.min(1, fromRect.width / target.width))
-    const sy = Math.max(0.12, Math.min(1, fromRect.height / target.height))
-    const endTransform = drawerMoved
-      ? `translate(${drawerOffset.x}px, ${drawerOffset.y}px)`
-      : 'translate(0px, 0px)'
-    el.animate(
-      [
-        {
-          transform: `translate(${drawerOffset.x + dx}px, ${drawerOffset.y + dy}px) scale(${sx}, ${sy})`,
-          opacity: 0.4,
-          borderRadius: '28px'
-        },
-        {
-          transform: `${endTransform} scale(1, 1)`,
-          opacity: 1,
-          borderRadius: '14px'
-        }
-      ],
-      {
-        duration: 240,
-        easing: 'cubic-bezier(0.22, 1, 0.36, 1)'
-      }
-    )
+    animateFlipMorph(drawerAsideRef.current, fromRect, {
+      duration: MOTION_DURATION.morph,
+      easing: MOTION_EASING.snappy,
+      minScaleX: 0.24,
+      maxScaleX: 1,
+      minScaleY: 0.12,
+      maxScaleY: 1,
+      baseOffset: drawerMoved ? drawerOffset : undefined,
+      fromOpacity: 0.4,
+      skipWhenReduced: true
+    })
   }, [isDrawerVisible, drawerMoved, drawerOffset.x, drawerOffset.y])
+
+  useLayoutEffect(() => {
+    if (!isDrawerVisible) return
+    const fromRect = wideMorphOriginRef.current
+    if (!fromRect) return
+    wideMorphOriginRef.current = null
+    animateFlipMorph(drawerAsideRef.current, fromRect, {
+      anchor: 'top-right',
+      duration: MOTION_DURATION.base,
+      easing: MOTION_EASING.continuity,
+      baseOffset: drawerMoved ? drawerOffset : undefined,
+      skipWhenReduced: true
+    })
+  }, [wideMode, isDrawerVisible, drawerMoved, drawerOffset.x, drawerOffset.y])
 
   const clearPillMorphOrigin = useCallback(() => {
     setPillMorphOrigin(null)
   }, [])
 
+  useEffect(() => {
+    onPillStateChange?.({
+      status: floatingStatus,
+      title: floatingTitle,
+      detail: floatingDetail,
+      pendingProposalCount: pendingProposals.length,
+      canStop: Boolean(activeRunId)
+    })
+  }, [
+    activeRunId,
+    floatingDetail,
+    floatingStatus,
+    floatingTitle,
+    onPillStateChange,
+    pendingProposals.length
+  ])
+
+  useEffect(() => {
+    if (!externalControlsRef) return
+    externalControlsRef.current = {
+      stop: () => {
+        void handleStop()
+      }
+    }
+    return () => {
+      externalControlsRef.current = null
+    }
+  }, [externalControlsRef, handleStop])
+
   if (!open && !floating) return null
+
+  const renderDrawerPane = standalone ? open : isDrawerVisible
 
   return (
     <>
-      {floating && (
+      {!standalone && floating && (
         <AgentFloatingPill
           status={floatingStatus}
           title={floatingTitle}
@@ -1457,7 +694,7 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
         />
       )}
 
-      {isDrawerVisible && (
+      {renderDrawerPane && (
         <aside
         ref={drawerAsideRef}
         className={`agent-drawer ${wideMode ? 'is-wide' : ''}`}
@@ -1492,7 +729,7 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
           }
         >
           <div className="agent-drawer-title-row">
-            <span className="agent-drag-grip" aria-hidden="true">⋮⋮</span>
+            {!standalone && <span className="agent-drag-grip" aria-hidden="true">⋮⋮</span>}
             <button
               type="button"
               className={`agent-icon-btn ${showSessions ? 'is-active' : ''}`}
@@ -1519,9 +756,11 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
             <button
               type="button"
               className="agent-icon-btn"
-              title="新建对话"
+              title="新建对话（使用默认模型）"
               disabled={Boolean(activeRunId)}
-              onClick={handleCreateSession}
+              onClick={() => {
+                void handleCreateSession()
+              }}
             >
               +{wideMode ? ' 新对话' : ''}
             </button>
@@ -1591,14 +830,19 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                 type="button"
                 className="agent-icon-btn"
                 title={wideMode ? '收窄为侧边抽屉' : '展开为宽屏工作台'}
-                onClick={() => setWideMode((v) => !v)}
+                onClick={() => {
+                  wideMorphOriginRef.current = measureRect(drawerAsideRef.current)
+                  setWideMode((v) => !v)
+                }}
               >
                 {wideMode ? '◧' : '◨'}
               </button>
             )}
-            <button type="button" className="agent-icon-btn" title="关闭窗口 (Ctrl+J)" onClick={onClose}>
-              ✕
-            </button>
+            {!standalone && (
+              <button type="button" className="agent-icon-btn" title="关闭窗口 (Ctrl+J)" onClick={onClose}>
+                ✕
+              </button>
+            )}
           </div>
         </div>
 
@@ -1606,25 +850,51 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
         <div className="agent-subbar">
           <div className="agent-subbar-left">
             {activeSession && (
-              <StudioSelect
-                className="agent-compact-select"
-                value={activeSession.personaId}
-                options={personaOptions}
-                triggerLabel={`人设：${PERSONA_LABELS[activeSession.personaId] ?? activeSession.personaId}`}
-                ariaLabel="当前对话人设风格"
-                title="当前对话人设风格"
-                placement="bottom"
-                zIndex={drawerZ + 25}
-                minMenuWidth={168}
-                maxMenuWidth={220}
-                onChange={async (nextPersona) => {
-                  await studioApi.agentUpdateSession({
-                    sessionId: activeSession.id,
-                    personaId: nextPersona
-                  })
-                  refreshSessions(false)
-                }}
-              />
+              <>
+                <StudioSelect
+                  className="agent-compact-select"
+                  value={activeSession.personaId}
+                  options={personaOptions}
+                  triggerLabel={`人设：${personaLabelMap[activeSession.personaId] ?? activeSession.personaId}`}
+                  ariaLabel="当前对话人设风格"
+                  title="当前对话人设风格"
+                  placement="bottom"
+                  zIndex={drawerZ + 25}
+                  minMenuWidth={200}
+                  maxMenuWidth={260}
+                  onChange={async (nextPersona) => {
+                    const updated = await studioApi.agentUpdateSession({
+                      sessionId: activeSession.id,
+                      personaId: nextPersona
+                    })
+                    setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)))
+                    refreshSessions(false)
+                  }}
+                  footerAction={{
+                    label: '+ 新建或管理人设',
+                    onClick: () => {
+                      setConfigTab('policy')
+                      setConfigOpen(true)
+                    }
+                  }}
+                />
+                {(() => {
+                  const curPersona = personas.find((p) => p.id === activeSession.personaId)
+                  if (curPersona?.mode !== 'pure_roleplay') return null
+                  return (
+                    <span
+                      className="agent-tag-pill"
+                      title={
+                        curPersona.allowLibraryRead
+                          ? '纯角色陪伴模式（已授权只读藏品库，仍禁止写库与改设置）'
+                          : '纯角色陪伴模式（默认仅保留记忆与沉浸对话，不查改藏品库）'
+                      }
+                    >
+                      {curPersona.allowLibraryRead ? '纯扮演 · 可读库' : '纯扮演'}
+                    </span>
+                  )
+                })()}
+              </>
             )}
             <button
               type="button"
@@ -1906,45 +1176,100 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                 onScroll={handleFeedScroll}
                 onWheel={handleFeedWheel}
               >
-              {visibleMessages.length === 0 && !activeRunId ? (
-                <div className="agent-empty-stage">
-                  <div className="agent-empty-hero">
-                    <div className="agent-hero-emblem" aria-hidden="true">
-                      <IconSpark size={18} />
+              {(() => {
+                const curPersonaId = activeSession?.personaId ?? policy?.personaId ?? 'curator'
+                const currentPersonaObj = personas.find((p) => p.id === curPersonaId) ?? null
+                const isCurrentPureRoleplay = currentPersonaObj?.mode === 'pure_roleplay'
+                if (visibleMessages.length === 0 && !activeRunId) {
+                  const activePersonaObj = currentPersonaObj
+                  const activeMode: AgentPersonaMode = activePersonaObj?.mode ?? 'assistant_roleplay'
+                  const { items: starterList } = resolveStarterPrompts(activeMode, policy)
+                  const isPureRoleplay = activeMode === 'pure_roleplay'
+                  const heroTitle = activePersonaObj
+                    ? activePersonaObj.name
+                    : '追番喵私人智能体'
+                  const heroSubtitle = activePersonaObj
+                    ? activePersonaObj.summary?.trim() ||
+                      (isPureRoleplay
+                        ? '纯角色陪伴模式 · 随时开始对话'
+                        : '带人设的藏品库助手 · 查库整理、推荐复盘，改动均先预览确认且可撤销。')
+                    : '查库整理不剧透、批量补全封面与角色档案、导入清单自动去重——所有改动均先预览确认且可撤销。'
+
+                  return (
+                    <div className="agent-empty-stage">
+                      <div className="agent-empty-hero">
+                        <div className="agent-hero-emblem" aria-hidden="true">
+                          {activePersonaObj?.avatarUrl ? (
+                            <CoverImage
+                              coverUrl={activePersonaObj.avatarUrl}
+                              alt={activePersonaObj.name}
+                              style={{
+                                width: '100%',
+                                height: '100%',
+                                objectFit: 'cover',
+                                objectPosition: 'top center',
+                                borderRadius: 'inherit'
+                              }}
+                              fallback={<span style={{ fontWeight: 700 }}>{activePersonaObj.name.slice(0, 1)}</span>}
+                            />
+                          ) : activePersonaObj ? (
+                            <span style={{ fontWeight: 700 }}>{activePersonaObj.name.slice(0, 1)}</span>
+                          ) : (
+                            <IconSpark size={18} />
+                          )}
+                        </div>
+                        <div className="agent-hero-copy" style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                            <h4>{heroTitle}</h4>
+                            <button
+                              type="button"
+                              className="agent-link-btn"
+                              onClick={() => {
+                                setConfigTab('policy')
+                                setConfigOpen(true)
+                              }}
+                            >
+                              自定义开场白
+                            </button>
+                          </div>
+                          <p className="agent-muted">{heroSubtitle}</p>
+                        </div>
+                      </div>
+                      {starterList.length === 0 ? (
+                        <div className="agent-empty-hint">
+                          当前模式尚未配置开场白，可点击右上角「自定义开场白」添加，或直接在下方输入消息开始对话。
+                        </div>
+                      ) : (
+                        <div className="agent-starter-grid">
+                          {starterList.map((sp, idx) => (
+                            <button
+                              key={`${sp.id}-${idx}`}
+                              type="button"
+                              className="agent-starter-card"
+                              style={{ animationDelay: `${idx * 35}ms` }}
+                              onClick={() => handleSend(sp.prompt, sp.slash ?? null)}
+                            >
+                              <span className="agent-starter-tag">{sp.tag}</span>
+                              <strong>{sp.title}</strong>
+                              <span>{sp.desc || sp.prompt}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                    <div className="agent-hero-copy">
-                      <h4>追番喵私人智能体</h4>
-                      <p className="agent-muted">
-                        读库不剧透、检索一次完整入库、批量补全缺封面与骨架资料、分批核实并排对比——所有写库均先预览确认且可撤销。
-                      </p>
-                    </div>
-                  </div>
-                  <div className="agent-starter-grid">
-                    {STARTER_PROMPTS.map((sp, idx) => (
-                      <button
-                        key={sp.title}
-                        type="button"
-                        className="agent-starter-card"
-                        style={{ animationDelay: `${idx * 35}ms` }}
-                        onClick={() => handleSend(sp.prompt, sp.slash)}
-                      >
-                        <span className="agent-starter-tag">{sp.tag}</span>
-                        <strong>{sp.title}</strong>
-                        <span>{sp.desc}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : (
+                  )
+                }
+                return (
                 <>
                   {(() => {
                     const renderProposalCard = (p: AgentProposal) => (
                       <AgentProposalCard
                         key={p.id}
                         proposal={p}
+                        personas={personas}
                         onUpdated={(nextProp, domains) => {
                           setProposalsMap((prev) => ({ ...prev, [nextProp.id]: nextProp }))
-                          if (domains && domains.length > 0) onDomainsChanged(domains)
+                          handleProposalDomainsChanged(domains)
                         }}
                         onToast={onToast}
                       />
@@ -1995,6 +1320,7 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                           const msgProposals = pidList
                             .map((id) => proposalsMap[id])
                             .filter((p): p is AgentProposal => Boolean(p))
+                          const msgImportJobs = timelineAnchors.importJobsAfterMsg.get(msg.id) ?? []
                           const msgJobs = timelineAnchors.jobsAfterMsg.get(msg.id) ?? []
                           const msgOrphanProps = timelineAnchors.proposalsAfterMsg.get(msg.id) ?? []
                           const dayKey = getLocalDayKey(msg.createdAt)
@@ -2015,11 +1341,13 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                                 message={msg}
                                 proposal={msgProposals[0] ?? null}
                                 proposals={msgProposals}
+                                personas={personas}
+                                activePersona={currentPersonaObj}
                                 isLastAssistant={msg.id === lastAssistantId}
                                 busy={Boolean(activeRunId)}
                                 onProposalUpdated={(nextProp, domains) => {
                                   setProposalsMap((prev) => ({ ...prev, [nextProp.id]: nextProp }))
-                                  if (domains && domains.length > 0) onDomainsChanged(domains)
+                                  handleProposalDomainsChanged(domains)
                                 }}
                                 onUndoSettings={(undo) => {
                                   onApplySettingsPatch(undo.revertPatch as Partial<DesktopSettings>)
@@ -2042,6 +1370,28 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                                 onSwitchVersion={handleSwitchVersion}
                                 onToast={onToast}
                               />
+
+                              {activeSessionId && msgImportJobs.length > 0 && (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+                                  {msgImportJobs.map((ijob) => (
+                                    <AgentImportJobCard
+                                      key={ijob.id}
+                                      sessionId={activeSessionId}
+                                      job={ijob}
+                                      onOpenPreview={(picked) => setPreviewImportJobId(picked.id)}
+                                      onChanged={() => refreshVerifyJobs(activeSessionId)}
+                                      onDomainsChanged={onDomainsChanged}
+                                      onVerifyStarted={async () => {
+                                        await refreshVerifyJobs(activeSessionId)
+                                      }}
+                                      onProposalCreated={(prop) => {
+                                        setProposalsMap((prev) => ({ ...prev, [prop.id]: prop }))
+                                      }}
+                                      onToast={onToast}
+                                    />
+                                  ))}
+                                </div>
+                              )}
 
                               {msgJobs.length > 0 && (
                                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
@@ -2071,6 +1421,28 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                           </div>
                         )}
 
+                        {activeSessionId && timelineAnchors.trailingImportJobs.length > 0 && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
+                            {timelineAnchors.trailingImportJobs.map((ijob) => (
+                              <AgentImportJobCard
+                                key={ijob.id}
+                                sessionId={activeSessionId}
+                                job={ijob}
+                                onOpenPreview={(picked) => setPreviewImportJobId(picked.id)}
+                                onChanged={() => refreshVerifyJobs(activeSessionId)}
+                                onDomainsChanged={onDomainsChanged}
+                                onVerifyStarted={async () => {
+                                  await refreshVerifyJobs(activeSessionId)
+                                }}
+                                onProposalCreated={(prop) => {
+                                  setProposalsMap((prev) => ({ ...prev, [prop.id]: prop }))
+                                }}
+                                onToast={onToast}
+                              />
+                            ))}
+                          </div>
+                        )}
+
                         {timelineAnchors.trailingProposals.length > 0 && (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: '8px 12px' }}>
                             {timelineAnchors.trailingProposals.map(renderProposalCard)}
@@ -2081,7 +1453,14 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                   })()}
 
                   {activeRunId && (
-                    <div className="agent-msg is-assistant is-streaming">
+                    <div
+                      className={`agent-msg is-assistant is-streaming${
+                        isCurrentPureRoleplay ? ' is-pure-roleplay' : ''
+                      }`}
+                    >
+                      {isCurrentPureRoleplay && currentPersonaObj && (
+                        <RoleplayAvatarHeader persona={currentPersonaObj} />
+                      )}
                       <div className="agent-msg-bubble">
                         <div className="agent-stream-status">
                           <span className="agent-pulse-dot" />
@@ -2123,13 +1502,18 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                           </div>
                         )}
                         {streamingContent && (
-                          <div className="agent-stream-text">{streamingContent}</div>
+                          isCurrentPureRoleplay ? (
+                            <SimpleMarkdown text={streamingContent} roleplayStyle />
+                          ) : (
+                            <div className="agent-stream-text">{streamingContent}</div>
+                          )
                         )}
                       </div>
                     </div>
                   )}
                 </>
-              )}
+                )
+              })()}
               </div>
               {showScrollToBottom && (
                 <button
@@ -2223,8 +1607,96 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                 <ProviderSwitchNotice
                   key={JSON.stringify([activeSessionId, activeProfile.id])}
                   profileName={activeProfile.name}
-                  onCreateSession={handleCreateSession}
+                  onCreateSession={() => {
+                    void handleCreateSession(activeProfile.id, activeSession?.personaId ?? null)
+                  }}
                 />
+              )}
+
+              {(() => {
+                const curPersonaId = activeSession?.personaId ?? policy?.personaId ?? 'curator'
+                const curPersonaObj = personas.find((p) => p.id === curPersonaId) ?? null
+                const hasHist =
+                  Boolean(activeSession?.rollingSummary) ||
+                  messages.some((m) => m?.sessionId === activeSessionId && m.role === 'user')
+                const personaNoticeReason = getPersonaCacheNoticeReason({
+                  activeSessionId,
+                  personaHistoryLoaded: sessionPersona?.sessionId === activeSessionId,
+                  hasModelHistory: hasHist,
+                  lastUsedPersona: sessionPersona?.persona,
+                  currentPersonaId: curPersonaId,
+                  currentPersonaObj: curPersonaObj,
+                  suppressedByPolicy: policy?.suppressPersonaCacheNotice
+                })
+                if (!personaNoticeReason || !activeSessionId) return null
+                return (
+                  <PersonaCacheSwitchNotice
+                    key={JSON.stringify([
+                      activeSessionId,
+                      curPersonaId,
+                      curPersonaObj?.mode ?? '',
+                      curPersonaObj?.fingerprint ?? ''
+                    ])}
+                    reason={personaNoticeReason}
+                    personaName={personaLabelMap[curPersonaId] ?? curPersonaId}
+                    onCreateSession={() => {
+                      void handleCreateSession(null, curPersonaId)
+                    }}
+                    onSuppressForever={() => {
+                      if (!policy) return
+                      const nextPol = { ...policy, suppressPersonaCacheNotice: true }
+                      setPolicy(nextPol)
+                      void studioApi.agentSavePolicy(nextPol).catch((err) => {
+                        console.warn('[AgentDrawer] 保存不再提醒开关失败:', err)
+                      })
+                    }}
+                  />
+                )
+              })()}
+
+              {pendingImportFile && (
+                <div className="agent-file-attach-card is-composer">
+                  <div className="agent-file-attach-main">
+                    <span className="agent-file-ext-badge">
+                      {(pendingImportFile.card.fileExt ||
+                        pendingImportFile.card.fileName.split('.').pop() ||
+                        'FILE').toUpperCase()}
+                    </span>
+                    <div className="agent-file-attach-info">
+                      <strong className="agent-file-attach-name" title={pendingImportFile.card.fileName}>
+                        {pendingImportFile.card.fileName}
+                      </strong>
+                      <div className="agent-file-attach-meta">
+                        <span>共 {pendingImportFile.card.totalRows} 行</span>
+                        <span>· {pendingImportFile.card.headers.length} 列</span>
+                        {pendingImportFile.card.availableSheets.length > 1 ? (
+                          <select
+                            value={pendingImportFile.card.sheetName}
+                            disabled={pickingImportFile}
+                            onChange={(e) => handleSwitchImportSheet(e.target.value)}
+                            className="agent-file-sheet-select"
+                          >
+                            {pendingImportFile.card.availableSheets.map((s) => (
+                              <option key={s} value={s}>
+                                工作表：{s}
+                              </option>
+                            ))}
+                          </select>
+                        ) : pendingImportFile.card.sheetName ? (
+                          <span>· 工作表「{pendingImportFile.card.sheetName}」</span>
+                        ) : null}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="agent-mini-btn"
+                      onClick={() => setPendingImportFile(null)}
+                      title="移除附加文件"
+                    >
+                      移除
+                    </button>
+                  </div>
+                </div>
               )}
 
               {(contextChip?.workTitle || (filteredItems && filteredItems.length > 0)) && (
@@ -2367,7 +1839,20 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                     zIndex={drawerZ + 25}
                     minMenuWidth={248}
                     maxMenuWidth={330}
-                    onChange={(nextId) => setSelectedProfileId(nextId)}
+                    onChange={(nextId) => {
+                      setSelectedProfileId(nextId)
+                      if (activeSessionId) {
+                        setSessions((prev) =>
+                          prev.map((s) => (s.id === activeSessionId ? { ...s, profileId: nextId } : s))
+                        )
+                        void studioApi
+                          .agentUpdateSession({ sessionId: activeSessionId, profileId: nextId })
+                          .catch((err) => {
+                            console.warn('[AgentDrawer] 持久化会话模型失败:', err)
+                            onToast('保存当前对话模型失败，请重试')
+                          })
+                      }
+                    }}
                     footerAction={{
                       label: '+ 接入或管理模型',
                       onClick: () => {
@@ -2383,6 +1868,15 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                     onClick={() => setDraft('/')}
                   >
                     / 指令
+                  </button>
+                  <button
+                    type="button"
+                    className="agent-mini-btn"
+                    title="上传表格或清单文件（支持 .md / .csv / .tsv / .json / .txt / .xlsx / .xls / .docx）"
+                    disabled={pickingImportFile || Boolean(activeRunId)}
+                    onClick={handlePickImportFile}
+                  >
+                    <IconUpload size={12} /> {pickingImportFile ? '解析中…' : '导入文件'}
                   </button>
                   <div className="agent-approval-pills" role="group" aria-label="提案审批模式">
                     <button
@@ -2420,7 +1914,7 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                   <button
                     type="button"
                     className="btn-primary agent-btn-sm"
-                    disabled={!draft.trim()}
+                    disabled={!draft.trim() && !pendingImportFile}
                     onClick={() => handleSend()}
                   >
                     发送 ↵
@@ -2436,6 +1930,10 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
       <AgentConfigModal
         open={configOpen}
         initialTab={configTab}
+        initialStarterMode={
+          personas.find((p) => p.id === (activeSession?.personaId ?? policy?.personaId ?? 'curator'))
+            ?.mode ?? 'assistant_roleplay'
+        }
         onClose={() => setConfigOpen(false)}
         onChanged={() => {
           refreshMetadata()
@@ -2449,6 +1947,22 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
         sessionId={activeSessionId}
         sessionTitle={activeSession?.title ?? '当前对话'}
         onClose={() => setTrajectoryOpen(false)}
+        onToast={onToast}
+      />
+
+      <AgentImportPreviewModal
+        open={previewImportJobId !== null}
+        sessionId={activeSessionId}
+        job={importJobs.find((j) => j.id === previewImportJobId) ?? null}
+        onClose={() => setPreviewImportJobId(null)}
+        onChanged={() => refreshVerifyJobs(activeSessionId)}
+        onDomainsChanged={onDomainsChanged}
+        onVerifyStarted={async () => {
+          await refreshVerifyJobs(activeSessionId)
+        }}
+        onProposalCreated={(prop) => {
+          setProposalsMap((prev) => ({ ...prev, [prop.id]: prop }))
+        }}
         onToast={onToast}
       />
     </>

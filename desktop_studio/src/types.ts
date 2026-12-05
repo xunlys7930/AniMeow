@@ -151,6 +151,7 @@ export interface LocalPlaybackTicket {
   token: string
   streamUrl: string
   subtitleUrl: string | null
+  subtitleFormat?: 'ass' | 'vtt' | null
   scriptText: string | null
   mimeType: string
   fileName: string
@@ -172,7 +173,10 @@ export interface BackupSummary {
   fingerprintMatches: boolean | null
 }
 
+export type MergeItemDecision = 'KEEP_LOCAL' | 'USE_REMOTE' | 'SKIP'
+
 export interface BackupDiffEntry {
+  itemKey: string
   kind: string
   title: string
   diffType: 'changed' | 'only_remote' | 'only_local'
@@ -456,6 +460,50 @@ export interface BangumiDiffRow {
   remoteComment: string
 }
 
+export interface PlaybackDiscussionEntry {
+  id: number
+  content: string
+  time_ms: number | null
+  author: { nickname: string } | null
+  spoiler: boolean
+  unavailable: boolean
+}
+
+export type PlaybackDiscussionKind = 'comment' | 'danmaku'
+
+export interface PlaybackDiscussionRequest {
+  subjectId: number
+  episodeId: number
+  kind: PlaybackDiscussionKind
+  fromMs?: number
+  beforeId?: number
+  post?: { content: string; clientId: string; timeMs?: number; spoiler: boolean }
+}
+
+export interface PlaybackDiscussionPage {
+  items: PlaybackDiscussionEntry[]
+  next_before_id: number | null
+}
+
+export interface PortablePlaybackCheckpoint {
+  source: string
+  workId: string
+  episodeId: string
+  position: number
+  duration: number
+  savedAt: number
+  ranges?: [number, number][]
+  handled?: boolean
+}
+
+export interface PortablePlaybackRow {
+  animeId: number
+  identity: string
+  episode: string
+  updatedAt: number
+  checkpoint: PortablePlaybackCheckpoint
+}
+
 export interface PlaybackSource {
   id: string
   name: string
@@ -652,11 +700,21 @@ export interface SeriesManageItem {
   members: SeriesManageMember[]
 }
 
+export interface WatchStatusItem {
+  id: number
+  name: string
+  color: number
+  sortOrder: number
+  usageCount: number
+}
+
 export interface TagManageItem {
   id: number
   name: string
   blocked: boolean
   usageCount: number
+  color: number | null
+  sortOrder: number | null
 }
 
 export interface CharacterWorkLink {
@@ -866,6 +924,15 @@ export interface AgentAutoApprovePolicy {
   maxItemsPerAutoBatch: number
 }
 
+export interface AgentStarterPrompt {
+  id: string
+  tag: string
+  title: string
+  desc: string
+  prompt: string
+  slash?: string | null
+}
+
 export interface AgentPolicyConfig {
   trustMode: 'strict' | 'balanced' | 'auto_safe' | 'quick_log'
   enabledGroups: AgentEnabledToolGroups
@@ -877,6 +944,72 @@ export interface AgentPolicyConfig {
   autoApprove?: AgentAutoApprovePolicy
   coverStoragePolicy?: CoverStoragePolicy
   filterMetadataTags?: boolean
+  suppressPersonaCacheNotice?: boolean
+  assistantStarterPrompts?: AgentStarterPrompt[] | null
+  roleplayStarterPrompts?: AgentStarterPrompt[] | null
+}
+
+export type AgentPersonaMode = 'assistant_roleplay' | 'pure_roleplay'
+
+export interface AgentPersona {
+  id: string
+  name: string
+  summary: string
+  mode: AgentPersonaMode
+  systemPrompt: string
+  avatarUrl?: string | null
+  linkedCharacterId?: number | null
+  linkedWorkKind?: string | null
+  linkedWorkId?: number | null
+  antiSpoilerWorkLock: boolean
+  allowLibraryRead?: boolean
+  fingerprint?: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface SaveAgentPersonaInput {
+  id?: string | null
+  name: string
+  summary?: string | null
+  mode?: AgentPersonaMode | null
+  systemPrompt: string
+  avatarUrl?: string | null
+  linkedCharacterId?: number | null
+  linkedWorkKind?: string | null
+  linkedWorkId?: number | null
+  antiSpoilerWorkLock?: boolean | null
+  allowLibraryRead?: boolean | null
+}
+
+export interface GeneratePersonaCardInput {
+  characterName: string
+  workTitle?: string | null
+  linkedCharacterId?: number | null
+  mode?: AgentPersonaMode | null
+  profileId?: string | null
+  extraRequirements?: string | null
+}
+
+export interface GeneratedPersonaCardDraft {
+  name: string
+  summary: string
+  mode: AgentPersonaMode
+  systemPrompt: string
+  avatarUrl?: string | null
+  linkedCharacterId?: number | null
+  linkedWorkKind?: string | null
+  linkedWorkId?: number | null
+  antiSpoilerWorkLock: boolean
+  allowLibraryRead?: boolean
+  sourcesUsed: string[]
+}
+
+export interface AgentConversationPersona {
+  id: string
+  name: string
+  mode: AgentPersonaMode
+  fingerprint: string
 }
 
 export interface AgentTokenUsage {
@@ -910,6 +1043,7 @@ export interface AgentVerifyJobSummary {
   probableCount: number
   noMatchCount: number
   failedCount: number
+  readyToBindCount: number
   verifyIds: string[]
   createdAt: string
   updatedAt: string
@@ -948,6 +1082,61 @@ export interface WorkRehydrateResult {
   skippedExisting: string[]
   coverUpdated: boolean
   summary: string
+}
+
+export interface TitleAlignCandidate {
+  kind: string
+  workId: number
+  bangumiId: number
+  currentTitle: string
+  currentOriginalTitle: string
+  titleIsUserEdited: boolean
+}
+
+export interface TitleAlignCandidateList {
+  kindFilter: string
+  totalInScope: number
+  boundCount: number
+  skippedUnboundCount: number
+  candidates: TitleAlignCandidate[]
+}
+
+export interface TitleAlignPreviewRow {
+  kind: string
+  workId: number
+  bangumiId: number
+  currentTitle: string
+  currentOriginalTitle: string
+  titleIsUserEdited: boolean
+  status: 'ok' | 'failed'
+  diffKind: 'missing_cn' | 'same' | 'punctuation_only' | 'title_changed' | 'failed'
+  remoteTitleCn?: string | null
+  remoteOriginalTitle?: string | null
+  canFillOriginalTitle: boolean
+  errorMessage?: string | null
+}
+
+export interface ApplyTitleAlignItem {
+  kind: string
+  workId: number
+  expectedCurrentTitle: string
+  newTitle: string
+  newOriginalTitle?: string | null
+}
+
+export interface TitleAlignBatchSummary {
+  id: string
+  status: 'applied' | 'reverted' | 'invalidated'
+  kindFilter: string
+  appliedCount: number
+  createdAt: string
+  revertedAt?: string | null
+  canRevert: boolean
+}
+
+export interface RevertTitleAlignResult {
+  batch: TitleAlignBatchSummary
+  revertedCount: number
 }
 
 export interface AgentToolTraceItem {
@@ -990,13 +1179,27 @@ export interface AgentMemoryChangeEvent {
   content: string
 }
 
+export type ProposalStatus =
+  | 'pending'
+  | 'applied'
+  | 'auto_applied'
+  | 'noop'
+  | 'rejected'
+  | 'reverted'
+  | 'unconfirmed'
+  | 'expired'
+
+export function isProposalAppliedStatus(status: ProposalStatus | string | null | undefined): boolean {
+  return status === 'applied' || status === 'auto_applied'
+}
+
 export interface AgentProposal {
   id: string
   sessionId: string
   kind: string
   title: string
   summary: string
-  status: 'pending' | 'applied' | 'auto_applied' | 'noop' | 'rejected' | 'reverted' | 'unconfirmed' | 'expired'
+  status: ProposalStatus
   ops: unknown
   diffs: AgentProposalItemDiff[]
   canRevert: boolean
@@ -1072,6 +1275,35 @@ export interface OrphanCoverCleanupResult {
   message: string
 }
 
+export interface CoverCacheStats {
+  fileCount: number
+  totalBytes: number
+  maxBytes: number
+  cacheDir: string
+}
+
+export interface CoverCacheClearResult {
+  removedCount: number
+  freedBytes: number
+  message: string
+}
+
+export interface AgentConversationProvider {
+  name: string
+  providerId: string | null
+  baseUrl: string
+  profileId?: string | null
+}
+
+export interface AgentAttachedImportFile {
+  fileId: string
+  fileName: string
+  fileExt?: string
+  sheetName?: string
+  totalRows: number
+  headers: string[]
+}
+
 export interface AgentSession {
   id: string
   title: string
@@ -1121,6 +1353,7 @@ export interface AgentMessage {
   tokenUsage?: AgentTokenUsage | null
   stopped?: boolean
   webSources?: AgentWebSourceCitation[]
+  attachedFile?: AgentAttachedImportFile | null
   versions?: AgentMessageVersion[]
   activeVersionIdx?: number
   createdAt: string
@@ -1214,6 +1447,10 @@ export interface AgentRunEvent {
     | 'compaction'
     | 'run_end'
     | 'run_error'
+    | 'proposal_applied'
+    | 'proposal_apply_failed'
+    | 'proposal_rejected'
+    | 'proposal_reverted'
     | string
   title: string
   status: 'ok' | 'warn' | 'error' | string
@@ -1263,10 +1500,17 @@ export interface SendAgentMessageInput {
   currentSettings?: Record<string, unknown> | null
   regenerateMessageId?: string | null
   sessionAutopilot?: boolean
+  attachedFile?: AgentAttachedImportFile | null
 }
 
 export type AgentStreamEvent =
-  | { type: 'started'; userMessage: AgentMessage; activeGroups: string[] }
+  | {
+      type: 'started'
+      userMessage: AgentMessage
+      activeGroups: string[]
+      modelProvider: AgentConversationProvider
+      persona?: AgentConversationPersona | null
+    }
   | { type: 'stepStart'; step: number; maxSteps: number }
   | { type: 'delta'; text: string }
   | { type: 'reasoningDelta'; text: string }
@@ -1282,9 +1526,179 @@ export type AgentStreamEvent =
   | { type: 'usage'; usage: AgentTokenUsage }
   | { type: 'done'; assistantMessage: AgentMessage; cancelled: boolean }
   | { type: 'diagnosticError'; error: AgentDiagnosticError; partialMessage?: AgentMessage | null }
+  | { type: 'sessionTitleUpdated'; sessionId: string; title: string }
 
 export interface AgentStreamEnvelope {
   runId: string
   sessionId: string
   event: AgentStreamEvent
+}
+
+export type ImportJobStatus = 'draft' | 'dry_run_ready' | 'committed' | 'reverted' | 'failed'
+export type ImportItemCategory = 'new' | 'conflict' | 'ambiguous' | 'error'
+
+export function isImportJobCommittedStatus(status: string | null | undefined): boolean {
+  return status === 'committed'
+}
+
+export function isImportJobReadyStatus(status: string | null | undefined): boolean {
+  return status === 'dry_run_ready' || status === 'reverted'
+}
+
+export interface ImportFileHealthCard {
+  fileId: string
+  fileName: string
+  fileExt: string
+  sheetName: string
+  availableSheets: string[]
+  encodingNote?: string | null
+  totalRows: number
+  headers: string[]
+}
+
+export interface DryRunSummary {
+  totalRows: number
+  newCount: number
+  conflictCount: number
+  ambiguousCount: number
+  errorCount: number
+}
+
+export interface ImportJobSummary {
+  id: string
+  sessionId: string
+  fileId: string
+  fileName: string
+  targetKind: string
+  status: ImportJobStatus
+  summary: DryRunSummary
+  committedCount: number
+  verifyJobId?: string | null
+  canRevert: boolean
+  canStartVerify: boolean
+  canRehydrateBound?: boolean
+  boundRehydrateCount?: number
+  unboundVerifyCount?: number
+  errorMessage?: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ImportJobItemPayload {
+  title: string
+  originalTitle?: string | null
+  kind: string
+  status?: string | null
+  progress?: number | null
+  score?: number | null
+  clearScoreOnEmpty?: boolean
+  tags?: string[] | null
+  notes?: string | null
+  releaseDate?: string | null
+  externalId?: string | null
+  conflictStrategy?: string | null
+}
+
+export interface ImportJobItemDiff {
+  existingTitle?: string | null
+  existingStatus?: string | null
+  importStatus?: string | null
+  existingProgress?: number | null
+  importProgress?: number | null
+  existingRating?: number | null
+  importScore?: number | null
+}
+
+export interface ImportJobItem {
+  rowIndex: number
+  category: ImportItemCategory
+  normalizedTitle: string
+  payload: ImportJobItemPayload
+  matchedWorkId?: number | null
+  matchedKind?: string | null
+  matchReason?: string | null
+  diff?: ImportJobItemDiff | null
+  edgeReason?: string | null
+}
+
+export interface ImportJobItemsPage {
+  importJobId: string
+  category: string
+  offset: number
+  returnedCount: number
+  totalFilteredCount: number
+  summary: DryRunSummary
+  items: ImportJobItem[]
+}
+
+export interface CommitImportJobResult {
+  job: ImportJobSummary
+  createdCount: number
+  updatedCount: number
+  skippedCount: number
+  changedDomains: string[]
+}
+
+export interface RevertImportJobResult {
+  job: ImportJobSummary
+  revertedCount: number
+  changedDomains: string[]
+}
+
+export interface WatchRecordRow {
+  id: number
+  animeId: number
+  animeTitle: string
+  animeCoverUrl: string
+  animeStatus: string
+  animeTotalEpisodes: number
+  episode: number
+  status: string | null
+  recordDate: string | null
+  normalizedDate: string | null
+  recordSyncId: string | null
+  originalRecordDate: string | null
+  recordDateEditedAt: number | null
+}
+
+export interface ChangeWatchRecordDateInput {
+  recordId: number
+  expectedAnimeId: number
+  expectedEpisode: number
+  expectedRecordDate: string | null
+  expectedRecordDateEditedAt: number | null
+  newDate: string
+}
+
+export interface BackfillWatchRecordsInput {
+  animeId: number
+  date: string
+  firstEpisode: number
+  lastEpisode: number
+}
+
+export interface BackfillWatchRecordsResult {
+  insertedCount: number
+  insertedRecordIds: number[]
+  progressUpdated: boolean
+  previousWatchedEpisodes: number
+  newWatchedEpisodes: number
+  previousStatus: string
+  newStatus: string
+  previousWatchStartDate: string | null
+  previousWatchFinishDate: string | null
+  previousStatusChangedAt: number | null
+}
+
+export interface UndoBackfillWatchRecordsInput {
+  animeId: number
+  insertedRecordIds: number[]
+  progressUpdated: boolean
+  previousWatchedEpisodes: number
+  expectedWatchedEpisodes: number
+  previousStatus: string
+  expectedStatus: string
+  previousWatchStartDate: string | null
+  previousWatchFinishDate: string | null
+  previousStatusChangedAt: number | null
 }

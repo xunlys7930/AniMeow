@@ -5,8 +5,14 @@ import android.app.Instrumentation
 import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -356,7 +362,7 @@ class MarginalPolishAndCardsUiTest {
 
     @Test
     fun personalCenterHidesCommunityTabsAndKeepsReadingTools() {
-        val showActivity = mutableStateOf(true)
+        val showActivity = mutableStateOf(AppearanceSettings().showCommunityActivityInProfile)
 
         Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
             controller.get().setContent {
@@ -382,6 +388,10 @@ class MarginalPolishAndCardsUiTest {
                 }
             }
             controller.visible()
+            PersonalActivityTab.entries.forEach { compose.onNodeWithText(it.label).assertDoesNotExist() }
+            compose.onNodeWithText("最近阅读").performScrollTo().assertIsDisplayed()
+
+            compose.runOnIdle { showActivity.value = true }
             compose.onNode(hasScrollAction()).performScrollToIndex(3)
             PersonalActivityTab.entries.forEach { compose.onNodeWithText(it.label).assertIsDisplayed() }
             compose.onNodeWithText("登录，留住每一次分享").assertIsDisplayed()
@@ -568,6 +578,180 @@ class MarginalPolishAndCardsUiTest {
             compose.waitForIdle()
             compose.onNodeWithText("返回退出方式").assertIsDisplayed()
             compose.onNodeWithText("预测性返回手势").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun posterCardsAndSeriesCardKeepUniformHeightAcrossOrientationsAndTitleLengths() {
+        val portraitShort = AnimeEntity(
+            id = 101L,
+            title = "短标题",
+            status = "在看",
+            coverOrientation = "portrait",
+            watchedEpisodes = 3,
+            totalEpisodes = 12,
+            airDate = "2026-10-02",
+        )
+        val landscapeLong = AnimeEntity(
+            id = 102L,
+            title = "这是一个非常非常长用于验证海报卡片在两行截断下依然保持行内完全等高的测试标题",
+            status = "想看",
+            coverOrientation = "landscape",
+            watchedEpisodes = 0,
+            totalEpisodes = 24,
+        )
+        val seriesItem = com.animeow.app.ui.tracker.LibraryDisplayItem.SeriesItem(
+            series = com.animeow.app.data.local.SeriesEntity(id = 1L, name = "系列短名"),
+            members = listOf(portraitShort),
+        )
+        Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            activity.setContent {
+                MaterialTheme {
+                    Row(
+                        modifier = Modifier.width(360.dp).height(IntrinsicSize.Max),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(Modifier.weight(1f).fillMaxHeight().testTag("home-card-1")) {
+                            PosterAnimeCard(
+                                anime = portraitShort,
+                                settings = AppearanceSettings(coverTitlePosition = CoverTitlePosition.BELOW),
+                                trackerSettings = TrackerSettings(showCoverSubjectType = true, showCoverUpdateWeekday = true),
+                                selected = false,
+                                onClick = {},
+                                onLongClick = {},
+                                swipeEnabled = false,
+                                onSwipe = { _, _ -> },
+                                modifier = Modifier.fillMaxHeight(),
+                            )
+                        }
+                        Box(Modifier.weight(1f).fillMaxHeight().testTag("home-card-2")) {
+                            PosterAnimeCard(
+                                anime = landscapeLong,
+                                settings = AppearanceSettings(coverTitlePosition = CoverTitlePosition.BELOW),
+                                trackerSettings = TrackerSettings(showCoverSubjectType = true, showCoverUpdateWeekday = true),
+                                selected = false,
+                                onClick = {},
+                                onLongClick = {},
+                                swipeEnabled = false,
+                                onSwipe = { _, _ -> },
+                                modifier = Modifier.fillMaxHeight(),
+                            )
+                        }
+                        Box(Modifier.weight(1f).fillMaxHeight().testTag("home-card-3")) {
+                            com.animeow.app.ui.screens.PosterSeriesCard(
+                                item = seriesItem,
+                                settings = AppearanceSettings(coverTitlePosition = CoverTitlePosition.BELOW),
+                                trackerSettings = TrackerSettings(showCoverSubjectType = true, showCoverUpdateWeekday = true),
+                                selected = false,
+                                onClick = {},
+                                onLongClick = {},
+                                modifier = Modifier.fillMaxHeight(),
+                            )
+                        }
+                    }
+                }
+            }
+            controller.visible()
+            compose.waitForIdle()
+            val h1 = compose.onNodeWithTag("home-card-1").getBoundsInRoot().let { it.bottom - it.top }
+            val h2 = compose.onNodeWithTag("home-card-2").getBoundsInRoot().let { it.bottom - it.top }
+            val h3 = compose.onNodeWithTag("home-card-3").getBoundsInRoot().let { it.bottom - it.top }
+            assertEquals(h1.value, h2.value, 0.5f)
+            assertEquals(h1.value, h3.value, 0.5f)
+        }
+    }
+
+    @Test
+    fun discoveryGridRowCardsKeepUniformHeightWithMixedTitlesAndMetadata() {
+        val itemA = com.animeow.app.data.remote.RemoteAnime(
+            source = com.animeow.app.data.remote.RemoteCatalogSource.BANGUMI,
+            id = "1",
+            title = "短名番剧",
+            episodes = 12,
+            airDate = "2026-10-01",
+            score = 8.4,
+            tags = listOf("日常", "校园"),
+        )
+        val itemB = com.animeow.app.data.remote.RemoteAnime(
+            source = com.animeow.app.data.remote.RemoteCatalogSource.ANILIST,
+            id = "2",
+            title = "一个非常长的跨季度大作标题测试网格卡片高度对齐表现",
+            episodes = 24,
+            airDate = "2026-10-05",
+            score = 88.0,
+            tags = emptyList(),
+        )
+        Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            activity.setContent {
+                MaterialTheme {
+                    Box(Modifier.width(360.dp)) {
+                        com.animeow.app.ui.screens.DiscoveryGridRow(
+                            items = listOf(itemA, itemB),
+                            display = com.animeow.app.data.preferences.DiscoveryDisplayConfig(
+                                layout = com.animeow.app.data.preferences.DiscoveryResultLayout.GRID,
+                                gridColumns = 2,
+                                showTags = true,
+                            ),
+                            spacing = 8.dp,
+                            onClick = {},
+                            onImport = {},
+                        )
+                    }
+                }
+            }
+            controller.visible()
+            compose.waitForIdle()
+            val b1 = compose.onNodeWithText("短名番剧", useUnmergedTree = true).getBoundsInRoot()
+            val b2 = compose.onNodeWithText("一个非常长的跨季度大作标题测试网格卡片高度对齐表现", useUnmergedTree = true).getBoundsInRoot()
+            assertEquals(b1.top.value, b2.top.value, 1.0f)
+        }
+    }
+
+    @Test
+    fun animatedPressClickTriggersCallbacksWithoutRecompositionChurnAndTrackerCoverSupportsSaturationVariants() {
+        for (motion in listOf(com.animeow.app.ui.theme.MotionLevel.FULL, com.animeow.app.ui.theme.MotionLevel.NONE)) {
+            var clicks = 0
+            var compositions = 0
+            Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
+                val activity = controller.get()
+                activity.setContent {
+                    CompositionLocalProvider(com.animeow.app.ui.theme.LocalMotionLevel provides motion) {
+                        MaterialTheme {
+                            androidx.compose.runtime.SideEffect { compositions += 1 }
+                            Column {
+                                Box(
+                                    modifier = Modifier
+                                        .width(120.dp)
+                                        .height(44.dp)
+                                        .testTag("press-target")
+                                        .animatedPressClick(onClick = { clicks += 1 }),
+                                )
+                                com.animeow.app.ui.screens.TrackerCoverImage(
+                                    model = null,
+                                    contentDescription = "默认饱和度封面",
+                                    modifier = Modifier.width(60.dp).height(80.dp),
+                                    trackerSettings = TrackerSettings(coverSaturation = 1f, coverImageOpacity = 1f),
+                                )
+                                com.animeow.app.ui.screens.TrackerCoverImage(
+                                    model = null,
+                                    contentDescription = "低饱和度封面",
+                                    modifier = Modifier.width(60.dp).height(80.dp),
+                                    trackerSettings = TrackerSettings(coverSaturation = 0.6f, coverImageOpacity = 0.85f),
+                                )
+                            }
+                        }
+                    }
+                }
+                controller.visible()
+                compose.waitForIdle()
+                val beforeClickCompositions = compositions
+                compose.onNodeWithTag("press-target").performClick()
+                compose.waitForIdle()
+                assertEquals(1, clicks)
+                assertEquals(beforeClickCompositions, compositions)
+            }
         }
     }
 

@@ -1,3 +1,4 @@
+use crate::cover_cache::CoverCache;
 use crate::{Result, StudioError};
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -36,12 +37,15 @@ struct RegisteredRemoteStream {
     headers: HashMap<String, String>,
 }
 
+pub const PREFERRED_MEDIA_PORT: u16 = 47821;
+
 #[derive(Clone)]
 struct MediaRegistry {
     entries: Arc<RwLock<HashMap<String, RegisteredMedia>>>,
     remote_streams: Arc<RwLock<HashMap<String, RegisteredRemoteStream>>>,
     covers_root: Arc<RwLock<Option<PathBuf>>>,
     captures_root: Arc<RwLock<Option<PathBuf>>>,
+    cover_cache: CoverCache,
     http_client: reqwest::Client,
 }
 
@@ -57,6 +61,7 @@ pub struct LocalPlaybackTicket {
     pub token: String,
     pub stream_url: String,
     pub subtitle_url: Option<String>,
+    pub subtitle_format: Option<String>,
     pub script_text: Option<String>,
     pub mime_type: String,
     pub file_name: String,
@@ -74,11 +79,26 @@ pub struct RemoteStreamTicket {
 }
 
 impl LocalMediaServer {
-    /// 启动仅绑定本机回环 `127.0.0.1:0` 的轻量流媒体服务（支持 206 Range 秒拖、SRT->WebVTT 字幕转换、封面读取与在线 HLS/MP4 代理）
+    /// 启动仅绑定本机回环 `127.0.0.1` 的轻量流媒体服务（支持 206 Range 秒拖、SRT->WebVTT 字幕转换、封面与头像缓存及在线 HLS/MP4 代理）
     pub async fn start(covers_root: Option<PathBuf>) -> Result<Self> {
         let captures_root = covers_root
             .as_ref()
             .and_then(|p| p.parent().map(|parent| parent.join("captures")));
+        let cover_cache_dir = covers_root
+            .as_ref()
+            .and_then(|p| p.parent().map(|parent| parent.join("cache").join("covers")));
+        let cover_cache = CoverCache::new(cover_cache_dir.clone())?;
+        if let Some(dir) = cover_cache_dir {
+            if dir.is_dir() {
+                let cache_clone = cover_cache.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(err) = cache_clone.prune_lru() {
+                        eprintln!("[cover_cache] 启动后台缓存巡检失败：{err}");
+                    }
+                });
+            }
+        }
+
         let http_client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(12))
             .read_timeout(std::time::Duration::from_secs(30))
@@ -89,8 +109,9 @@ impl LocalMediaServer {
         let registry = MediaRegistry {
             entries: Arc::new(RwLock::new(HashMap::new())),
             remote_streams: Arc::new(RwLock::new(HashMap::new())),
-            covers_root: Arc::new(RwLock::new(covers_root)),
+            covers_root: Arc::new(RwLock::new(covers_root.clone())),
             captures_root: Arc::new(RwLock::new(captures_root)),
+            cover_cache,
             http_client,
         };
 
@@ -102,10 +123,18 @@ impl LocalMediaServer {
                 get(handle_remote_proxy).options(handle_proxy_options),
             )
             .route("/cover/*rel", get(handle_cover))
+            .route("/cover-cache", get(handle_cover_cache))
             .route("/capture/*rel", get(handle_capture))
             .with_state(registry.clone());
 
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let listener = if covers_root.is_some() {
+            match TcpListener::bind(("127.0.0.1", PREFERRED_MEDIA_PORT)).await {
+                Ok(l) => l,
+                Err(_) => TcpListener::bind("127.0.0.1:0").await?,
+            }
+        } else {
+            TcpListener::bind("127.0.0.1:0").await?
+        };
         let addr = listener.local_addr()?;
 
         tokio::spawn(async move {
@@ -119,11 +148,18 @@ impl LocalMediaServer {
         format!("http://127.0.0.1:{}", self.addr.port())
     }
 
+    pub fn cover_cache(&self) -> CoverCache {
+        self.registry.cover_cache.clone()
+    }
+
     pub fn set_covers_root(&self, root: PathBuf) {
         if let Some(parent) = root.parent() {
             if let Ok(mut cap_guard) = self.registry.captures_root.write() {
                 *cap_guard = Some(parent.join("captures"));
             }
+            self.registry
+                .cover_cache
+                .set_cache_dir(parent.join("cache").join("covers"));
         }
         if let Ok(mut guard) = self.registry.covers_root.write() {
             *guard = Some(root);
@@ -175,6 +211,9 @@ impl LocalMediaServer {
 
         Ok(LocalPlaybackTicket {
             stream_url: format!("{base}/media/{token}"),
+            subtitle_format: sub_buf.as_deref().map(|path| {
+                if is_ass_subtitle(path) { "ass" } else { "vtt" }.to_string()
+            }),
             subtitle_url: sub_buf.map(|_| format!("{base}/subtitle/{token}")),
             script_text,
             token,
@@ -182,6 +221,11 @@ impl LocalMediaServer {
             file_name,
             file_path: file_path.to_string_lossy().into_owned(),
         })
+    }
+
+    pub fn registered_file(&self, token: &str) -> Option<PathBuf> {
+        self.registry.entries.read().ok()?
+            .get(token).map(|entry| entry.file_path.clone())
     }
 
     /// 为在线播放流签发本机代理票据（自动附加 Referer/User-Agent 与 CORS，并重写 HLS 分片地址）
@@ -290,6 +334,11 @@ async fn handle_media_stream(
     builder.body(Body::from_stream(stream)).unwrap()
 }
 
+fn is_ass_subtitle(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ass") || ext.eq_ignore_ascii_case("ssa"))
+}
+
 async fn handle_subtitle(
     AxumPath(token): AxumPath<String>,
     State(registry): State<MediaRegistry>,
@@ -305,6 +354,15 @@ async fn handle_subtitle(
     let Ok(bytes) = tokio::fs::read(&sub_path).await else {
         return (StatusCode::NOT_FOUND, "字幕文件读取失败").into_response();
     };
+    if is_ass_subtitle(&sub_path) {
+        let (text, _, _) = encoding_rs::UTF_8.decode(&bytes);
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/x-ssa; charset=utf-8")
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .body(Body::from(text.into_owned()))
+            .unwrap();
+    }
     let raw_text = String::from_utf8_lossy(&bytes);
     let ext = sub_path
         .extension()
@@ -327,21 +385,88 @@ async fn handle_subtitle(
 
 async fn handle_cover(
     AxumPath(rel): AxumPath<String>,
+    req_headers: HeaderMap,
     State(registry): State<MediaRegistry>,
 ) -> Response {
     let root = registry.covers_root.read().ok().and_then(|g| g.clone());
-    serve_safe_image(root, &rel, "封面").await
+    serve_safe_image(root, &rel, "封面", &req_headers).await
 }
 
 async fn handle_capture(
     AxumPath(rel): AxumPath<String>,
+    req_headers: HeaderMap,
     State(registry): State<MediaRegistry>,
 ) -> Response {
     let root = registry.captures_root.read().ok().and_then(|g| g.clone());
-    serve_safe_image(root, &rel, "截帧手账").await
+    serve_safe_image(root, &rel, "截帧手账", &req_headers).await
 }
 
-async fn serve_safe_image(root: Option<PathBuf>, rel: &str, label: &str) -> Response {
+async fn handle_cover_cache(
+    Query(query): Query<ProxyQuery>,
+    req_headers: HeaderMap,
+    State(registry): State<MediaRegistry>,
+) -> Response {
+    let Some(raw_url) = query.u.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, "缺少目标封面地址").into_response();
+    };
+    let max_width = crate::cover_cache::normalize_thumb_width(query.w);
+    let if_none_match = req_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok());
+
+    if let Some(etag) = registry.cover_cache.cached_etag_if_present_sized(raw_url, max_width) {
+        if etag_matches(if_none_match, &etag) {
+            return Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, etag)
+                .header(header::CACHE_CONTROL, "public, max-age=86400")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(Body::empty())
+                .unwrap();
+        }
+    }
+
+    match registry.cover_cache.get_or_fetch_sized(raw_url, max_width).await {
+        Ok(cached) => {
+            if etag_matches(if_none_match, &cached.etag) {
+                return Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::ETAG, cached.etag)
+                    .header(header::CACHE_CONTROL, "public, max-age=86400")
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .body(Body::empty())
+                    .unwrap();
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, cached.mime)
+                .header(header::ETAG, cached.etag)
+                .header(header::CACHE_CONTROL, "public, max-age=86400")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(Body::from(cached.bytes))
+                .unwrap()
+        }
+        Err((status, msg)) => (status, msg).into_response(),
+    }
+}
+
+fn etag_matches(if_none_match: Option<&str>, etag: &str) -> bool {
+    let Some(raw) = if_none_match else {
+        return false;
+    };
+    let target_unquoted = etag.trim().trim_matches('"');
+    raw.split(',').any(|part| {
+        let p = part.trim();
+        p == "*" || p == etag || p.trim_matches('"') == target_unquoted
+    })
+}
+
+async fn serve_safe_image(
+    root: Option<PathBuf>,
+    rel: &str,
+    label: &str,
+    req_headers: &HeaderMap,
+) -> Response {
     let Some(root) = root else {
         return (StatusCode::NOT_FOUND, format!("{label}根目录未就绪")).into_response();
     };
@@ -359,6 +484,32 @@ async fn serve_safe_image(root: Option<PathBuf>, rel: &str, label: &str) -> Resp
             return (StatusCode::FORBIDDEN, format!("禁止越界访问{label}")).into_response();
         }
     };
+    let etag = match tokio::fs::metadata(&target).await {
+        Ok(meta) => {
+            let nanos = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            Some(format!("\"{}-{}\"", meta.len(), nanos))
+        }
+        Err(_) => None,
+    };
+    if let Some(ref tag) = etag {
+        let inm = req_headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok());
+        if etag_matches(inm, tag) {
+            return Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, tag.as_str())
+                .header(header::CACHE_CONTROL, "public, max-age=86400")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(Body::empty())
+                .unwrap();
+        }
+    }
     let Ok(bytes) = tokio::fs::read(&target).await else {
         return (StatusCode::NOT_FOUND, format!("{label}不存在")).into_response();
     };
@@ -374,12 +525,15 @@ async fn serve_safe_image(root: Option<PathBuf>, rel: &str, label: &str) -> Resp
         "gif" => "image/gif",
         _ => "image/jpeg",
     };
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .body(Body::from(bytes))
-        .unwrap()
+        .header(header::CACHE_CONTROL, "public, max-age=86400")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+    if let Some(tag) = etag {
+        builder = builder.header(header::ETAG, tag);
+    }
+    builder.body(Body::from(bytes)).unwrap()
 }
 
 pub fn srt_to_webvtt(srt: &str) -> String {
@@ -420,6 +574,8 @@ fn parse_byte_range(header_val: &str, total_size: u64) -> Option<(u64, u64)> {
 #[derive(Deserialize)]
 struct ProxyQuery {
     u: Option<String>,
+    #[serde(default)]
+    w: Option<u32>,
 }
 
 static M3U8_URI_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"URI="([^"]+)""#).unwrap());
@@ -606,5 +762,45 @@ fn guess_media_mime(path: &Path) -> &'static str {
         "ogg" => "audio/ogg",
         "m4a" => "audio/mp4",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cover_endpoint_sets_cache_headers_and_returns_304() {
+        let dir = tempfile::tempdir().unwrap();
+        let covers_dir = dir.path().join("covers");
+        let native_dir = covers_dir.join("native");
+        std::fs::create_dir_all(&native_dir).unwrap();
+        std::fs::write(native_dir.join("test.jpg"), b"\xFF\xD8\xFF\xE0hello-jpg").unwrap();
+
+        let server = LocalMediaServer::start(Some(covers_dir)).await.unwrap();
+        let url = format!("{}/cover/native/test.jpg", server.base_url());
+        let client = reqwest::Client::new();
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let cc = resp
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(cc.contains("max-age=86400"));
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+
+        let resp_304 = client
+            .get(&url)
+            .header(reqwest::header::IF_NONE_MATCH, etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_304.status(), reqwest::StatusCode::NOT_MODIFIED);
     }
 }

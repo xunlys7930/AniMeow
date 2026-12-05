@@ -657,8 +657,8 @@ internal class BangumiService(
         return executeByMode(
             settings = settings,
             label = path,
-            official = { client.post(OFFICIAL_BASE_URL + path, body) },
-            proxy = { client.post(settings.bangumiApiProxyBase.trimEnd('/') + path, body) },
+            official = { client.post(OFFICIAL_BASE_URL + path, body, respectRateLimit = path.startsWith("/v0/search/subjects?")) },
+            proxy = { client.post(settings.bangumiApiProxyBase.trimEnd('/') + path, body, respectRateLimit = path.startsWith("/v0/search/subjects?")) },
         )
 
     }

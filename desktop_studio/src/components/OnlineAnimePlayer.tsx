@@ -1,8 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { capturePlaybackFrame, formatPlaybackTime } from '../utils/playbackControls'
 import Hls from 'hls.js'
 import { studioApi } from '../api'
 import { LoadingSpinner, SkeletonRows } from './LoadingIndicator'
 import { StudioSelect } from './StudioSelect'
+import { IconButton, PlayerIcon } from './PlayerIcon'
+import { CoverImage } from './CoverImage'
+import { usePlaybackEpisodeInfo } from '../hooks/usePlaybackEpisodeInfo'
+import { useAutoMarkEpisode } from '../hooks/useAutoMarkEpisode'
+import { useOpenMiniPlayback } from './MiniPlaybackWindow'
+import { PlaybackFinishCard, PlaybackNotes } from './PlaybackNotes'
+import { PlaybackCommunity } from './PlaybackCommunity'
+import { PlaybackCharacterCards } from './PlaybackCharacterCards'
 import { UpscaledVideoStage } from './UpscaledVideoStage'
 import {
   DESKTOP_SETTINGS_EVENT,
@@ -10,24 +19,31 @@ import {
   persistLocalDesktopSettings
 } from '../utils/desktopSettings'
 import {
-  VIDEO_UPSCALE_OPTIONS,
   VideoUpscaleMode
 } from '../utils/videoUpscaler'
 import type {
+  CellPatch,
   CuratorItem,
   PlaybackEpisode,
   PlaybackLine,
   PlaybackSource,
   PlaybackWork,
+  PortablePlaybackRow,
   RemoteStreamTicket
 } from '../types'
 
 interface OnlineAnimePlayerProps {
+  modeTabs: React.ReactNode
+  theaterToggle: React.ReactNode
+  theaterMode: boolean
+  autoMark: boolean
+  onAutoMarkChange: (enabled: boolean) => void
   targetAnime: CuratorItem | null
   animeItems: CuratorItem[]
   initialSearchTitle?: string | null
   onSelectTargetAnime: (item: CuratorItem | null) => void
-  onSyncAnimeEpisodeWithUndo: (animeId: number, nextEpisode: number) => Promise<void>
+  onUpdateCell: (patch: CellPatch) => Promise<void>
+  onSyncAnimeEpisodeWithUndo: (animeId: number, nextEpisode: number, automatic?: boolean) => Promise<void>
 }
 
 interface SourceSearchGroup {
@@ -44,6 +60,7 @@ interface ResumeCheckpoint {
   lineId: string
   episode: PlaybackEpisode
   currentTime: number
+  duration?: number
   updatedAt: number
 }
 
@@ -72,19 +89,16 @@ function saveResumeEntry(key: string, cp: ResumeCheckpoint): void {
   }
 }
 
-function formatClock(sec: number): string {
-  if (!Number.isFinite(sec) || sec <= 0) return '00:00'
-  const total = Math.floor(sec)
-  const mins = Math.floor(total / 60)
-  const rem = total % 60
-  return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`
-}
-
 export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
+  modeTabs,
+  theaterToggle,
+  theaterMode,
+  autoMark, onAutoMarkChange,
   targetAnime,
   animeItems,
   initialSearchTitle,
   onSelectTargetAnime,
+  onUpdateCell,
   onSyncAnimeEpisodeWithUndo
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null)
@@ -94,15 +108,24 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
   const resolveSerialRef = useRef(0)
   const pendingSeekSecRef = useRef<number | null>(null)
   const lastAutoSearchKeyRef = useRef<string>('')
-  const lastSavedClockRef = useRef<number>(0)
+  const lastSavedClockRef = useRef(0)
+  const activePlaybackRef = useRef<{ key: string; checkpoint: ResumeCheckpoint; target: CuratorItem | null; token: string } | null>(null)
+  const lastPortableSaveRef = useRef(0)
+  const readyPlaybackTokenRef = useRef<string | null>(null)
 
   const [sources, setSources] = useState<PlaybackSource[]>([])
   const [loadingSources, setLoadingSources] = useState(false)
   const [sourcesError, setSourcesError] = useState<string | null>(null)
 
+  const episodeInfo = usePlaybackEpisodeInfo(targetAnime)
+  const [detailedEpisodes, setDetailedEpisodes] = useState(false)
+  const [panelOpen, setPanelOpen] = useState(true)
+  useEffect(() => { if (theaterMode) setPanelOpen(false) }, [theaterMode])
   const [query, setQuery] = useState<string>(
     targetAnime?.title ?? initialSearchTitle ?? ''
   )
+  const [matchesExpanded, setMatchesExpanded] = useState(false)
+  const [captureStamp, setCaptureStamp] = useState(0)
   const [searchGroups, setSearchGroups] = useState<SourceSearchGroup[]>([])
   const [activeSourceFilter, setActiveSourceFilter] = useState<string>('ALL')
 
@@ -119,13 +142,12 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
   const [streamTicket, setStreamTicket] = useState<RemoteStreamTicket | null>(null)
   const [playbackRate, setPlaybackRate] = useState<number>(initialDesktopPrefs.defaultPlaybackRate)
   const [upscaleMode, setUpscaleMode] = useState<VideoUpscaleMode>(initialDesktopPrefs.upscaleMode)
-  const [upscaleStatus, setUpscaleStatus] = useState<string>('')
-  const [upscaleCanvasActive, setUpscaleCanvasActive] = useState<boolean>(false)
   const [autoFallbackLine, setAutoFallbackLine] = useState<boolean>(initialDesktopPrefs.autoFallbackLine)
   const [autoNextEpisode, setAutoNextEpisode] = useState<boolean>(initialDesktopPrefs.autoNextEpisode)
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
-  const [resumeBanner, setResumeBanner] = useState<ResumeCheckpoint | null>(null)
+  const [resumeMap, setResumeMap] = useState(loadResumeMap)
+  const [portableHistory, setPortableHistory] = useState<PortablePlaybackRow[]>([])
   const upscaleCanvasRef = useRef<HTMLCanvasElement | null>(null)
 
   useEffect(() => {
@@ -147,15 +169,45 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
     return ''
   }, [targetAnime, selectedSourceId, selectedWork])
 
-  // 加载对应动画的续播记忆
-  useEffect(() => {
-    if (!targetAnime) {
-      setResumeBanner(null)
-      return
+  const resumeBanner = useMemo(() => {
+    const rows = Object.entries(resumeMap).map(([key, checkpoint]) => ({ key, checkpoint }))
+    for (const row of portableHistory) {
+      const item = animeItems.find(anime => anime.id === row.animeId)
+      const point = row.checkpoint
+      if (!item || point.position <= 0) continue
+      const key = 'anime:' + row.animeId
+      if ((resumeMap[key]?.updatedAt ?? 0) >= row.updatedAt) continue
+      rows.push({ key, checkpoint: {
+        sourceId: point.source,
+        sourceName: sources.find(source => source.id === point.source)?.name ?? '上次使用的来源',
+        work: { id: point.workId, title: item.title, coverUrl: item.coverUrl },
+        lineId: '',
+        episode: { id: point.episodeId, label: row.episode, number: null },
+        currentTime: point.position / 1000,
+        duration: point.duration / 1000,
+        updatedAt: row.updatedAt
+      } })
     }
-    const saved = loadResumeMap()[`anime:${targetAnime.id}`] ?? null
-    setResumeBanner(saved)
-  }, [targetAnime])
+    const candidates = targetAnime ? rows.filter(row => row.key === 'anime:' + targetAnime.id) : rows
+    return candidates.filter(row => row.checkpoint.currentTime > 0)
+      .sort((left, right) => right.checkpoint.updatedAt - left.checkpoint.updatedAt)[0]?.checkpoint
+  }, [targetAnime, resumeMap, portableHistory, animeItems, sources])
+
+  useEffect(() => {
+    if (streamTicket) return
+    setResumeMap(loadResumeMap())
+    let cancelled = false
+    void studioApi.playbackPortableHistory().then(rows => {
+      if (!cancelled && Array.isArray(rows)) setPortableHistory(rows)
+    }).catch(error => console.warn('读取跨设备续播记录失败', error))
+    return () => { cancelled = true }
+  }, [streamTicket, targetAnime?.id])
+
+  useEffect(() => {
+    if (!captureStamp) return
+    const timer = window.setTimeout(() => setCaptureStamp(0), 2200)
+    return () => window.clearTimeout(timer)
+  }, [captureStamp])
 
   const loadSources = useCallback(async () => {
     setLoadingSources(true)
@@ -199,6 +251,7 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
         } else {
           setErrorMsg('该来源此作品暂无可用线路/集数，请直接点击上方其他来源切换')
         }
+        if (fetched.length > 0) setMatchesExpanded(false)
         return fetched
       } catch (err) {
         if (serial !== epLoadSerialRef.current) return null
@@ -313,19 +366,40 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
     setStatusMsg('已取消解析，请直接点击其他集数、线路或来源')
   }, [])
 
-  const handleExitPlayback = useCallback(() => {
+  const saveActivePlayback = useCallback((force: boolean) => {
     const video = videoRef.current
-    if (resumeKey && selectedWork && activeEpisode && video && Number.isFinite(video.currentTime) && video.currentTime > 3) {
-      saveResumeEntry(resumeKey, {
-        sourceId: selectedSourceId,
-        sourceName: selectedSourceName,
-        work: selectedWork,
-        lineId: selectedLineId,
-        episode: activeEpisode,
-        currentTime: video.currentTime,
-        updatedAt: Date.now()
-      })
+    const activePlayback = activePlaybackRef.current
+    if (!video || !activePlayback || readyPlaybackTokenRef.current !== activePlayback.token || video.readyState < 1 || !Number.isFinite(video.currentTime)) return
+    const currentTime = video.currentTime
+    if (force ? currentTime <= 3 : Math.abs(currentTime - lastSavedClockRef.current) < 5) return
+    lastSavedClockRef.current = currentTime
+    const updatedAt = Date.now()
+    saveResumeEntry(activePlayback.key, {
+      ...activePlayback.checkpoint,
+      currentTime,
+      duration: Number.isFinite(video.duration) ? video.duration : undefined,
+      updatedAt
+    })
+    const target = activePlayback.target
+    if (!target || (!force && updatedAt - lastPortableSaveRef.current < 20_000)) return
+    lastPortableSaveRef.current = updatedAt
+    const point = activePlayback.checkpoint
+    const ranges: [number, number][] = []
+    for (let index = 0; index < Math.min(video.played.length, 256); index += 1) {
+      ranges.push([Math.round(video.played.start(index) * 1000), Math.round(video.played.end(index) * 1000)])
     }
+    void studioApi.savePortablePlayback({ animeId: target.id, title: target.title, episode: point.episode.label,
+      checkpoint: { source: point.sourceId, workId: point.work.id, episodeId: point.episode.id,
+        position: Math.round(currentTime * 1000), duration: Number.isFinite(video.duration) ? Math.round(video.duration * 1000) : 0,
+        savedAt: updatedAt, ranges }
+    }).catch(error => console.warn('保存跨设备续播记录失败', error))
+  }, [])
+
+  const handleExitPlayback = useCallback(() => {
+    saveActivePlayback(true)
+    activePlaybackRef.current = null
+    readyPlaybackTokenRef.current = null
+    const video = videoRef.current
     resolveSerialRef.current += 1
     if (hlsRef.current) {
       hlsRef.current.destroy()
@@ -345,10 +419,9 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
     setResolvingHint('')
     setStreamTicket(null)
     setActiveEpisode(null)
-    setUpscaleCanvasActive(false)
     setErrorMsg(null)
     setStatusMsg('已退出当前播放')
-  }, [resumeKey, selectedWork, activeEpisode, selectedSourceId, selectedSourceName, selectedLineId])
+  }, [saveActivePlayback])
 
   // 非阻塞解析：点击任意集数或线路立刻作废上一次解析请求；可选自动顺延尝试同作品其他线路
   const playEpisodeInternal = useCallback(
@@ -410,26 +483,23 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
           } else {
             pendingSeekSecRef.current = null
           }
+          saveActivePlayback(true)
+          const key = targetAnime ? 'anime:' + targetAnime.id : 'work:' + sourceId + ':' + work.id
+          const checkpoint = {
+            sourceId, sourceName: srcName, work, lineId: cand.line.id, episode: cand.episode,
+            currentTime: seekSeconds ?? 0, updatedAt: Date.now()
+          }
+          readyPlaybackTokenRef.current = null
+          activePlaybackRef.current = { key, checkpoint, target: targetAnime, token: ticket.token }
+          lastPortableSaveRef.current = 0
+          lastSavedClockRef.current = checkpoint.currentTime
           setSelectedLineId(cand.line.id)
           setActiveEpisode(cand.episode)
           setStreamTicket(ticket)
           setResolving(false)
           setResolvingHint('')
           setErrorMsg(null)
-          setStatusMsg(
-            `正在播放：${work.title} · ${cand.episode.label}（${srcName} / ${cand.line.name}）`
-          )
-          if (resumeKey) {
-            saveResumeEntry(resumeKey, {
-              sourceId,
-              sourceName: srcName,
-              work,
-              lineId: cand.line.id,
-              episode: cand.episode,
-              currentTime: seekSeconds ?? 0,
-              updatedAt: Date.now()
-            })
-          }
+          setStatusMsg(null)
           return
         } catch (err) {
           lastErr = err instanceof Error ? err.message : String(err)
@@ -443,7 +513,7 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
         `解析失败（${lastErr}）。可点击下方「切换下一来源」或直接点右侧其他来源/线路，无需等待。`
       )
     },
-    [sources, resumeKey]
+    [sources, targetAnime, saveActivePlayback]
   )
 
   const handlePlayEpisode = useCallback(
@@ -532,7 +602,11 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
       resumeBanner.lineId
     )
     if (fetched && fetched.length > 0) {
-      const targetLine = fetched.find((l) => l.id === resumeBanner.lineId) ?? fetched[0]
+      const targetLine = fetched.find(line => line.id === resumeBanner.lineId &&
+        line.episodes.some(episode => episode.id === resumeBanner.episode.id))
+        ?? fetched.find(line => line.episodes.some(episode => episode.id === resumeBanner.episode.id))
+        ?? fetched.find(line => line.id === resumeBanner.lineId)
+        ?? fetched[0]
       const targetEp =
         targetLine.episodes.find((e) => e.id === resumeBanner.episode.id) ??
         (resumeBanner.episode.number != null
@@ -566,6 +640,8 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
       streamTicket.rawUrl.toLowerCase().includes('.m3u8')
 
     const seekAndPlay = () => {
+      if (activePlaybackRef.current?.token !== streamTicket.token) return
+      readyPlaybackTokenRef.current = streamTicket.token
       video.playbackRate = playbackRate
       if (pendingSeekSecRef.current && pendingSeekSecRef.current > 3) {
         try {
@@ -623,54 +699,31 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
     }
   }, [playbackRate])
 
-  // 播放器快捷键（Space 播放/暂停, ←/→ 快进快退 5s, F 全屏）
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
-        return
-      }
-      const video = videoRef.current
-      if (!video || !streamTicket) return
-      if (e.code === 'Space') {
-        e.preventDefault()
-        if (video.paused) video.play().catch(() => {})
-        else video.pause()
-      } else if (e.key === 'ArrowRight') {
-        e.preventDefault()
-        video.currentTime = Math.min(video.duration || Infinity, video.currentTime + 5)
-      } else if (e.key === 'ArrowLeft') {
-        e.preventDefault()
-        video.currentTime = Math.max(0, video.currentTime - 5)
-      } else if (e.key === 'f' || e.key === 'F') {
-        e.preventDefault()
-        if (document.fullscreenElement) {
-          document.exitFullscreen().catch(() => {})
-        } else {
-          video.requestFullscreen().catch(() => {})
-        }
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [streamTicket])
-
-  const activeEpIndex = useMemo(() => {
-    if (!currentLine || !activeEpisode) return -1
-    return currentLine.episodes.findIndex((e) => e.id === activeEpisode.id)
-  }, [currentLine, activeEpisode])
+  const playingCheckpoint = activePlaybackRef.current?.checkpoint
+  const playingEpisode = playingCheckpoint?.episode
+  const observeEpisode = useAutoMarkEpisode({
+    mediaKey: streamTicket?.token,
+    target: activePlaybackRef.current?.key === 'anime:' + targetAnime?.id ? targetAnime : null,
+    episode: playingEpisode?.number, enabled: autoMark, record: onSyncAnimeEpisodeWithUndo
+  })
+  const activeEpIndex = currentLine && playingCheckpoint?.lineId === currentLine.id &&
+    playingCheckpoint.sourceId === selectedSourceId && playingCheckpoint.work.id === selectedWork?.id
+    ? currentLine.episodes.findIndex(episode => episode.id === playingEpisode?.id)
+    : -1
+  const openMiniWindow = useOpenMiniPlayback(videoRef, streamTicket ? {
+    src: streamTicket.proxyUrl, title: playingCheckpoint?.work.title ?? '在线放映',
+    hls: streamTicket.mimeType.toLowerCase().includes('mpegurl') || streamTicket.rawUrl.toLowerCase().includes('.m3u8')
+  } : undefined, setErrorMsg)
+  const previousEpisode = currentLine && activeEpIndex > 0 ? currentLine.episodes[activeEpIndex - 1] : undefined
+  const nextEpisode = currentLine && activeEpIndex >= 0 ? currentLine.episodes[activeEpIndex + 1] : undefined
+  const getTime = () => videoRef.current?.currentTime ?? 0
 
   const handleSyncWatched = async () => {
     if (!targetAnime) return
+    const episodeNumber = activePlaybackRef.current?.checkpoint.episode.number
     const nextEp =
-      activeEpisode?.number != null && activeEpisode.number > 0
-        ? activeEpisode.number
+      episodeNumber != null && episodeNumber > 0
+        ? episodeNumber
         : targetAnime.progressPrimary + 1
     await onSyncAnimeEpisodeWithUndo(targetAnime.id, nextEp)
     setStatusMsg(`已同步《${targetAnime.title}》进度至第 ${nextEp} 集`)
@@ -683,30 +736,22 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
       return
     }
     if (!targetAnime) {
-      setErrorMsg('请先在下方「关联进度藏品」中选中对应动画，再将分镜截帧归档到该作品')
+      setErrorMsg('请先在顶部关联一部动画，再将截帧存入漫评')
       return
     }
     try {
-      const glCanvas = upscaleCanvasRef.current
-      const useUpscaled =
-        upscaleMode !== 'off' && glCanvas && glCanvas.width > 0 && glCanvas.height > 0
-      const canvas = document.createElement('canvas')
-      canvas.width = useUpscaled ? glCanvas.width : video.videoWidth
-      canvas.height = useUpscaled ? glCanvas.height : video.videoHeight
-      const ctx = canvas.getContext('2d')
-      if (!ctx) return
-      ctx.drawImage(useUpscaled ? glCanvas : video, 0, 0, canvas.width, canvas.height)
-      const dataUrl = canvas.toDataURL('image/png')
-      const stamp = formatClock(video.currentTime)
+      const dataUrl = capturePlaybackFrame(video, upscaleCanvasRef.current)
+      const stamp = formatPlaybackTime(video.currentTime)
       await studioApi.saveCapture({
         workKind: 'anime',
         workId: targetAnime.id,
         workTitle: targetAnime.title,
-        note: `${selectedWork?.title ?? targetAnime.title} ${activeEpisode?.label ?? ''} (${stamp})`.trim(),
-        episodeHint: activeEpisode?.number ?? null,
+        note: `${playingCheckpoint?.work.title ?? targetAnime.title} ${playingEpisode?.label ?? ''} (${stamp})`.trim(),
+        episodeHint: playingEpisode?.number ?? null,
         imageBase64: dataUrl,
         appendToMemo: false
       })
+      setCaptureStamp(performance.now())
       setStatusMsg('已截取当前画面并存入分镜截帧夹，可在漫评室左栏一键引用')
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err))
@@ -734,258 +779,38 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
     [searchGroups]
   )
 
+  const headerEpisode = activePlaybackRef.current?.checkpoint.episode ?? activeEpisode
+  const discussionSubject = Number(episodeInfo.subjectId)
+  const discussionEpisode = playingEpisode?.number != null ? episodeInfo.episodes?.get(playingEpisode.number)?.id : undefined
+  const headerEpisodeInfo = headerEpisode?.number != null ? episodeInfo.episodes?.get(headerEpisode.number) : undefined
+  const watchedItems = animeItems.filter(item => item.status === '在看')
+  const resolvingBar = resolving && (
+    <div className="screening-playback-notice" role="status">
+      <LoadingSpinner size="sm" inline />
+      <span>{resolvingHint || '正在准备播放…'}</span>
+      <button className="btn" onClick={() => void handleTryNextLineOrSource()}>换下一线路</button>
+      <button className="btn" onClick={cancelResolve}>取消</button>
+    </div>
+  )
+  const errorBar = errorMsg && (
+    <div className="screening-playback-notice is-error" role="alert">
+      <span>{errorMsg}</span>
+      {activeEpisode && <button className="btn" onClick={() => handlePlayEpisode(activeEpisode)}>重试本集</button>}
+      {(selectedWork || totalHitCount > 0) && <button className="btn"
+        onClick={() => void handleTryNextLineOrSource()}>切换下一线路或来源</button>}
+    </div>
+  )
+
   return (
-    <div className="online-player-layout">
-      {/* 左侧：视频主舞台 + 控制栏 */}
-      <div className="online-player-stage">
-        {resumeBanner && !streamTicket && (
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 10,
-              padding: '7px 12px',
-              borderRadius: 'var(--radius-sm)',
-              background: 'var(--accent-soft)',
-              border: '1px solid var(--accent)',
-              fontSize: '0.9231rem'
-            }}
-          >
-            <span>
-              上次看到：<strong>{resumeBanner.work.title}</strong> · {resumeBanner.episode.label}（
-              {resumeBanner.sourceName} · {formatClock(resumeBanner.currentTime)}）
-            </span>
-            <button className="btn btn-primary" style={{ padding: '4px 10px', fontSize: '0.8846rem' }} onClick={() => void handleResumeSaved()}>
-              继续上次观看
-            </button>
-          </div>
-        )}
-
-        <div className="online-video-frame" style={{ position: 'relative' }}>
-          {streamTicket ? (
-            <UpscaledVideoStage
-              videoRef={videoRef}
-              canvasRef={upscaleCanvasRef}
-              mode={upscaleMode}
-              active={Boolean(streamTicket)}
-              onStatusChange={setUpscaleStatus}
-              onRenderActiveChange={setUpscaleCanvasActive}
-              style={{ width: '100%', height: '100%', borderRadius: 8 }}
-            >
-              <video
-                ref={videoRef}
-                controls={upscaleMode === 'off' || !upscaleCanvasActive}
-                crossOrigin="anonymous"
-                style={{ width: '100%', height: '100%', background: '#000', borderRadius: 8 }}
-                onTimeUpdate={(e) => {
-                  const nowSec = e.currentTarget.currentTime
-                  if (
-                    resumeKey &&
-                    selectedWork &&
-                    activeEpisode &&
-                    Math.abs(nowSec - lastSavedClockRef.current) >= 5
-                  ) {
-                    lastSavedClockRef.current = nowSec
-                    saveResumeEntry(resumeKey, {
-                      sourceId: selectedSourceId,
-                      sourceName: selectedSourceName,
-                      work: selectedWork,
-                      lineId: selectedLineId,
-                      episode: activeEpisode,
-                      currentTime: nowSec,
-                      updatedAt: Date.now()
-                    })
-                  }
-                }}
-                onError={() => {
-                  setErrorMsg(
-                    '当前播放线路连接中断或无法解码，请点击下方「切换下一线路/来源」'
-                  )
-                }}
-                onEnded={() => {
-                  if (
-                    autoNextEpisode &&
-                    currentLine &&
-                    activeEpIndex >= 0 &&
-                    activeEpIndex < currentLine.episodes.length - 1
-                  ) {
-                    handlePlayEpisode(currentLine.episodes[activeEpIndex + 1])
-                  }
-                }}
-              />
-            </UpscaledVideoStage>
-          ) : (
-            <div className="online-video-placeholder">
-              <div className="heading-font" style={{ fontSize: '1.1923rem', fontWeight: 700, marginBottom: 8, color: '#f5f6fa' }}>
-                全源并发在线追番放映厅
-              </div>
-              <div className="online-video-placeholder-sub">
-                右侧输入番剧名将<strong>同时检索全部播放源</strong>；解析期间随时可自由切换任意集数、线路或来源，无需等待。
-              </div>
-            </div>
-          )}
-
-          {/* 非阻塞解析浮层：随时可取消或换线 */}
-          {resolving && (
-            <div
-              style={{
-                position: 'absolute',
-                left: 12,
-                right: 12,
-                bottom: 14,
-                padding: '9px 12px',
-                borderRadius: 8,
-                background: 'rgba(18, 19, 24, 0.88)',
-                color: '#f5f6fa',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 10,
-                fontSize: '0.9231rem',
-                backdropFilter: 'blur(6px)',
-                border: '1px solid rgba(255,255,255,0.14)'
-              }}
-            >
-              <LoadingSpinner size="sm" inline />
-              <span style={{ flex: 1 }}>{resolvingHint || '正在解析视频地址...'}</span>
-              <button
-                className="btn"
-                style={{ padding: '3px 9px', fontSize: '0.8846rem' }}
-                onClick={() => void handleTryNextLineOrSource()}
-              >
-                换下一线路
-              </button>
-              <button
-                className="btn"
-                style={{ padding: '3px 9px', fontSize: '0.8846rem' }}
-                onClick={cancelResolve}
-              >
-                取消解析
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* 下方控制条：选集步进 + 倍速 + 换线 + 截帧 + 同步进度 */}
-        <div className="online-control-bar card-box">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <button
-              className="btn"
-              disabled={!currentLine || activeEpIndex <= 0}
-              onClick={() => {
-                if (currentLine && activeEpIndex > 0) {
-                  handlePlayEpisode(currentLine.episodes[activeEpIndex - 1])
-                }
-              }}
-            >
-              上一集
-            </button>
-            <button
-              className="btn"
-              disabled={
-                !currentLine ||
-                activeEpIndex < 0 ||
-                activeEpIndex >= currentLine.episodes.length - 1
-              }
-              onClick={() => {
-                if (currentLine && activeEpIndex >= 0 && activeEpIndex < currentLine.episodes.length - 1) {
-                  handlePlayEpisode(currentLine.episodes[activeEpIndex + 1])
-                }
-              }}
-            >
-              下一集
-            </button>
-
-            {(streamTicket || resolving) && (
-              <button
-                className="btn"
-                style={{
-                  color: 'var(--danger)',
-                  borderColor: 'color-mix(in srgb, var(--danger) 48%, var(--border-strong))'
-                }}
-                onClick={handleExitPlayback}
-                title="停止播放并释放当前视频流，已保留续播进度"
-              >
-                退出播放
-              </button>
-            )}
-
-            <button
-              className="btn"
-              disabled={!selectedWork && totalHitCount === 0}
-              onClick={() => void handleTryNextLineOrSource()}
-              title="当前线路卡顿或报错时，一键切至下一条线路或下一个可用来源"
-            >
-              切换下一线路/来源
-            </button>
-
-            <StudioSelect
-              className="studio-select-inline tabular"
-              value={String(playbackRate)}
-              onChange={(val) => setPlaybackRate(Number(val))}
-              title="倍速播放"
-              ariaLabel="在线播放倍速"
-              minMenuWidth={112}
-              maxMenuWidth={150}
-              options={[0.75, 1, 1.25, 1.5, 2].map((r) => ({
-                value: String(r),
-                label: `${r}x 倍速`
-              }))}
-            />
-
-            <StudioSelect
-              className="studio-select-inline"
-              value={upscaleMode}
-              onChange={(val) => {
-                const next = val as VideoUpscaleMode
-                setUpscaleMode(next)
-                const updated = { ...loadLocalDesktopSettings(), upscaleMode: next }
-                persistLocalDesktopSettings(updated)
-                void studioApi
-                  .saveDesktopSettings(updated as unknown as Record<string, unknown>)
-                  .catch(() => {})
-              }}
-              triggerLabel={`画质：${VIDEO_UPSCALE_OPTIONS.find((o) => o.value === upscaleMode)?.shortLabel ?? '原画'}`}
-              title={
-                upscaleStatus
-                  ? `画质增强：${upscaleStatus}`
-                  : '实时 GPU 视频超分与锐化（WebGL2 + Anime4K）'
-              }
-              ariaLabel="在线播放画质增强"
-              minMenuWidth={270}
-              maxMenuWidth={350}
-              options={VIDEO_UPSCALE_OPTIONS.map((opt) => ({
-                value: opt.value,
-                label: opt.label,
-                sublabel: opt.description
-              }))}
-            />
-
-            <button className="btn" disabled={!streamTicket} onClick={handleCaptureFrame}>
-              截帧存至漫评
-            </button>
-
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: '0.8846rem', color: 'var(--text-secondary)', cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={autoFallbackLine}
-                onChange={(e) => setAutoFallbackLine(e.target.checked)}
-              />
-              失败自动换线
-            </label>
-
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: '0.8846rem', color: 'var(--text-secondary)', cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={autoNextEpisode}
-                onChange={(e) => setAutoNextEpisode(e.target.checked)}
-              />
-              自动连播
-            </label>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span style={{ fontSize: '0.9231rem', color: 'var(--text-muted)' }}>关联藏品：</span>
+    <>
+    <header className="screening-header">
+      {modeTabs}
+      <span className="screening-title" title={headerEpisodeInfo?.description || selectedWork?.title}>
+        {selectedWork ? [selectedWork.title, headerEpisode?.label, headerEpisodeInfo?.name].filter(Boolean).join(' · ') : '私人放映厅'}
+      </span>
+      <details className="screening-popover">
+        <summary title={targetAnime?.title}>{targetAnime?.title ?? '关联藏品'}</summary>
+        <div>
             <StudioSelect
               className="studio-select-inline"
               value={targetAnime?.id != null ? String(targetAnime.id) : ''}
@@ -998,7 +823,7 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
               minMenuWidth={220}
               maxMenuWidth={320}
               options={[
-                { value: '', label: '不关联（纯在线观看）' },
+                { value: '', label: '不关联' },
                 ...animeItems.map((a) => ({
                   value: String(a.id),
                   label: a.title,
@@ -1015,39 +840,134 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
               </button>
             )}
 
-            {statusMsg && (
-              <span style={{ fontSize: '0.9231rem', color: 'var(--positive)', marginLeft: 'auto' }}>
-                {statusMsg}
-              </span>
-            )}
-          </div>
-
-          {errorMsg && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: '0.9231rem', color: 'var(--danger)' }}>
-              <span style={{ flex: 1 }}>{errorMsg}</span>
-              {activeEpisode && (
-                <button
-                  className="btn"
-                  style={{ padding: '2px 8px', fontSize: '0.8846rem' }}
-                  onClick={() => handlePlayEpisode(activeEpisode)}
-                >
-                  重试本集
-                </button>
-              )}
-              <button
-                className="btn"
-                style={{ padding: '2px 8px', fontSize: '0.8846rem' }}
-                onClick={() => void handleTryNextLineOrSource()}
-              >
-                切下一线路/来源
-              </button>
-            </div>
-          )}
         </div>
+      </details>
+      <div className="screening-actions">
+        <IconButton icon="sidebar" label={panelOpen ? '收起选集与来源' : '展开选集与来源'}
+          aria-expanded={panelOpen} onClick={() => setPanelOpen(value => !value)} />
+        {theaterToggle}
+        {(streamTicket || resolving) && <IconButton icon="close" label="退出播放" onClick={handleExitPlayback} />}
+      </div>
+    </header>
+    {statusMsg && <div className="screening-feedback" role="status">{statusMsg}</div>}
+    <div className={panelOpen ? 'online-player-layout' : 'online-player-layout is-panel-closed'}>
+
+      {/* 左侧：视频主舞台 + 控制栏 */}
+      <div className="online-player-stage">
+        {streamTicket ? (
+          <div className="online-video-frame">
+            <UpscaledVideoStage
+              videoRef={videoRef}
+              onMiniWindow={openMiniWindow}
+              canvasRef={upscaleCanvasRef}
+              mode={upscaleMode}
+              active
+              mediaKey={streamTicket.token}
+              onPlaybackTime={video => { if (readyPlaybackTokenRef.current === streamTicket.token) observeEpisode(video) }}
+              skipWorkKey={activePlaybackRef.current?.key}
+              playbackRate={playbackRate}
+              onPlaybackRateChange={setPlaybackRate}
+              onModeChange={(mode) => {
+                setUpscaleMode(mode)
+                const updated = { ...loadLocalDesktopSettings(), upscaleMode: mode }
+                persistLocalDesktopSettings(updated)
+                void studioApi.saveDesktopSettings(updated as unknown as Record<string, unknown>)
+                  .catch(error => console.warn('保存播放画质失败', error))
+              }}
+              episodes={{
+                previous: previousEpisode ? () => handlePlayEpisode(previousEpisode) : undefined,
+                next: nextEpisode ? () => handlePlayEpisode(nextEpisode) : undefined
+              }}
+              onEnded={() => { if (autoNextEpisode && nextEpisode) handlePlayEpisode(nextEpisode) }}
+              renderEnding={(clock, remaining) => (
+                <PlaybackFinishCard key={streamTicket.token} work={targetAnime} episode={playingEpisode?.number}
+                  clock={clock} remaining={remaining} autoNext={autoNextEpisode}
+                  nextTitle={nextEpisode ? (
+                    (nextEpisode.number != null && episodeInfo.episodes?.get(nextEpisode.number)?.name) || nextEpisode.label
+                  ) : undefined}
+                  onNext={nextEpisode ? () => handlePlayEpisode(nextEpisode) : undefined}
+                  onCheckIn={targetAnime && playingEpisode?.number != null && playingEpisode.number > targetAnime.progressPrimary
+                    ? handleSyncWatched : undefined} onUpdateCell={onUpdateCell} />
+              )}
+              onCapture={() => void handleCaptureFrame()}
+              overlay={<>
+                {discussionSubject > 0 && discussionEpisode && <PlaybackCommunity
+                  key={discussionSubject + ':' + discussionEpisode}
+                  subjectId={discussionSubject} episodeId={discussionEpisode} videoRef={videoRef} />}
+                <div className="screening-stage-notices">{resolvingBar}{errorBar}</div>
+                {captureStamp > 0 && <>
+                  <div key={captureStamp} className="screening-capture-flash" aria-hidden="true" />
+                  <div className="screening-capture-toast" role="status">已存入漫评</div>
+                </>}
+              </>}
+              settings={<>
+                <label><input type="checkbox" checked={autoMark} onChange={event => onAutoMarkChange(event.target.checked)} />播放达到 90% 自动记集</label>
+                {targetAnime && <>
+                  <PlaybackCharacterCards key={targetAnime.id} animeId={targetAnime.id} />
+                  {playingEpisode && <PlaybackNotes key={targetAnime.id + ':' + playingEpisode.id}
+                    work={targetAnime} episode={playingEpisode.number}
+                    keySuffix={playingEpisode.number != null ? String(playingEpisode.number) : playingEpisode.id} getTime={getTime} />}
+                </>}
+                <button type="button" onClick={() => void handleTryNextLineOrSource()}>切换下一线路或来源</button>
+                <label><input type="checkbox" checked={autoFallbackLine} onChange={event => setAutoFallbackLine(event.target.checked)} />失败自动换线</label>
+                <label><input type="checkbox" checked={autoNextEpisode} onChange={event => setAutoNextEpisode(event.target.checked)} />自动连播</label>
+              </>}
+              style={{ width: '100%', height: '100%', borderRadius: 8 }}
+            >
+              <video
+                ref={videoRef}
+                crossOrigin="anonymous"
+                style={{ width: '100%', height: '100%', background: '#000', borderRadius: 8 }}
+                onTimeUpdate={() => saveActivePlayback(false)}
+                onError={() => {
+                  setErrorMsg(
+                    '这条线路暂时播不了，请重试本集或换一条线路'
+                  )
+                }}
+              />
+            </UpscaledVideoStage>
+          </div>
+        ) : (
+          <section className="screening-lobby">
+            {resolvingBar}
+            {errorBar}
+            {resumeBanner && (
+              <article className="screening-resume card-box">
+                <CoverImage coverUrl={resumeBanner.work.coverUrl ?? ''} alt="" className="screening-resume-cover"
+                  fallback={<div className="screening-resume-cover screening-cover-placeholder" aria-hidden="true"><PlayerIcon name="play" /></div>} />
+                <div className="screening-resume-body">
+                  <span>继续上次放映</span>
+                  <strong>{resumeBanner.work.title}</strong>
+                  <span>{resumeBanner.episode.label} · 上次看到 {formatPlaybackTime(resumeBanner.currentTime)}</span>
+                  {!!resumeBanner.duration && <progress value={resumeBanner.currentTime} max={resumeBanner.duration} aria-label="上次放映进度" />}
+                </div>
+                <button className="btn btn-primary" disabled={resolving || loadingLines}
+                  onClick={() => void handleResumeSaved()}>立即续播</button>
+              </article>
+            )}
+            <h2>本库正在追的动画</h2>
+            {!watchedItems.length && <p>把动画标记为「在看」后，就能在这里快速找片。</p>}
+            <div className="screening-posters">
+              {watchedItems.map(item => (
+                <button type="button" className="screening-poster" key={item.id} title={item.title}
+                  onClick={() => {
+                    setPanelOpen(true)
+                    setQuery(item.title)
+                    if (targetAnime?.id === item.id) void runMultiSourceSearch(item.title)
+                    else onSelectTargetAnime(item)
+                  }}>
+                  <CoverImage coverUrl={item.coverUrl} alt="" className="screening-poster-cover"
+                    fallback={<span className="screening-poster-cover screening-cover-placeholder" aria-hidden="true">{item.title}</span>} />
+                  <strong>{item.title}</strong>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
       </div>
 
       {/* 右侧：全源并发检索 + 多来源结果切换 + 线路分集抽屉 */}
-      <aside className="online-player-panel card-box">
+      <aside className="online-player-panel card-box" hidden={!panelOpen}>
         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
           <input
             className="inline-input"
@@ -1124,7 +1044,13 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
         )}
 
         {/* 聚合匹配结果（带来源徽标，点一下立即切换来源与线路） */}
-        {flattenedMatches.length > 0 && (
+        {selectedWork && !matchesExpanded && lines.length > 0 && flattenedMatches.length > 0 && (
+          <div className="screening-match-summary">
+            <span title={selectedWork.title}>{selectedSourceName} · {selectedWork.title}</span>
+            <button className="btn" onClick={() => setMatchesExpanded(true)}>换匹配</button>
+          </div>
+        )}
+        {flattenedMatches.length > 0 && (matchesExpanded || !lines.length) && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
             <div style={{ fontSize: '0.8846rem', color: 'var(--text-muted)', fontWeight: 600 }}>
               多源搜索匹配（{flattenedMatches.length}）
@@ -1211,19 +1137,36 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
                   </button>
                 ))}
               </div>
-              <div className="online-episode-grid">
+              <div className="playback-episode-view">
+                <span>选集</span>
+                {episodeInfo.loading && <LoadingSpinner size="sm" inline label="正在读取分集资料" />}
+                {episodeInfo.failed && <button className="btn" onClick={episodeInfo.retry}>重试分集资料</button>}
+                <button className="btn" aria-pressed={detailedEpisodes}
+                  onClick={() => setDetailedEpisodes(value => !value)}>{detailedEpisodes ? '切到网格' : '查看分集详情'}</button>
+              </div>
+              <div className={detailedEpisodes ? 'online-episode-grid is-detailed' : 'online-episode-grid'}>
                 {(currentLine?.episodes ?? []).map((ep) => {
                   const isPlaying =
                     activeEpisode?.id === ep.id &&
                     selectedLineId === (currentLine?.id ?? '')
+                  const info = ep.number != null ? episodeInfo.episodes?.get(ep.number) : undefined
+                  const isWatched = targetAnime && ep.number != null && ep.number <= targetAnime.progressPrimary
+                  const checkpoint = resumeKey ? resumeMap[resumeKey] : undefined
+                  const hasResume = checkpoint && checkpoint.sourceId === selectedSourceId && checkpoint.lineId === currentLine?.id &&
+                    checkpoint.episode.id === ep.id && checkpoint.currentTime > 0
                   return (
                     <button
                       key={`${currentLine?.id}:${ep.id}`}
-                      className={`online-ep-btn ${isPlaying ? 'active' : ''}`}
+                      className={['online-ep-btn', isPlaying && 'is-playing', isWatched && 'is-watched'].filter(Boolean).join(' ')}
+                      aria-current={isPlaying ? 'true' : undefined}
                       onClick={() => handlePlayEpisode(ep)}
-                      title={`点击立即解析播放 ${ep.label}（解析中也可随时切换）`}
+                      title={info?.name ? ep.label + ' · ' + info.name : ep.label}
                     >
                       {ep.label || `第 ${ep.number ?? '?'} 集`}
+                      {detailedEpisodes && info?.name && <strong>{info.name}</strong>}
+                      {detailedEpisodes && info?.description && <span className="playback-episode-description">{info.description}</span>}
+                      {hasResume && <span className="online-ep-resume" aria-hidden="true"
+                        style={{ width: checkpoint.duration ? `${Math.min(100, checkpoint.currentTime / checkpoint.duration * 100)}%` : '100%' }} />}
                     </button>
                   )
                 })}
@@ -1239,5 +1182,6 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
         </div>
       </aside>
     </div>
+    </>
   )
 }

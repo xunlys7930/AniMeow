@@ -25,6 +25,8 @@ import com.animeow.app.ui.theme.CardInfoField
 import com.animeow.app.ui.theme.SwipeAction
 import com.animeow.app.ui.theme.parseNavigationOrder
 import com.animeow.app.ui.theme.normalizedNavigationVisibility
+import com.animeow.app.ui.theme.DEFAULT_SHOW_COMMUNITY_ACTIVITY_IN_PROFILE
+import com.animeow.app.ui.theme.DEFAULT_SHOW_COMMUNITY_TAB
 import com.animeow.app.ui.theme.withNavigationDestinationVisible
 import com.animeow.app.ui.theme.StatisticsModule
 import com.animeow.app.ui.theme.StatisticsPreset
@@ -122,8 +124,12 @@ class AppearancePreferences(context: Context) {
                 profileSearchStyle = ProfileSearchStyle.fromStorage(preferences[Keys.PROFILE_SEARCH_STYLE]),
                 showDiscovery = preferences[Keys.SHOW_DISCOVERY] ?: true,
                 showCalendar = preferences[Keys.SHOW_CALENDAR] ?: true,
-                showCommunity = preferences[Keys.SHOW_COMMUNITY] ?: true,
+                showCommunity = preferences[Keys.SHOW_COMMUNITY] ?: DEFAULT_SHOW_COMMUNITY_TAB,
                 showStatistics = preferences[Keys.SHOW_STATISTICS] ?: false,
+                showAssistant = preferences[Keys.SHOW_ASSISTANT] ?: false,
+                showAgentEntryInHome = preferences[Keys.SHOW_AGENT_ENTRY_IN_HOME] ?: true,
+                showAgentEntryInProfile = preferences[Keys.SHOW_AGENT_ENTRY_IN_PROFILE] ?: true,
+                showAgentEntryInDetail = preferences[Keys.SHOW_AGENT_ENTRY_IN_DETAIL] ?: true,
                 detailModuleOrder = DetailModule.parseOrder(preferences[Keys.DETAIL_MODULE_ORDER]),
                 hiddenDetailModules = DetailModule.parseSet(preferences[Keys.HIDDEN_DETAIL_MODULES]),
                 cardSwipeActionsEnabled = preferences[Keys.CARD_SWIPE_ACTIONS_ENABLED] ?: false,
@@ -197,7 +203,8 @@ class AppearancePreferences(context: Context) {
                 clipboardShareDetection = preferences[Keys.CLIPBOARD_SHARE_DETECTION] ?: false,
                 statusChipFilled = preferences[Keys.STATUS_CHIP_FILLED] ?: true,
                 showVersionInProfile = preferences[Keys.SHOW_VERSION_IN_PROFILE] ?: true,
-                showCommunityActivityInProfile = preferences[Keys.SHOW_COMMUNITY_ACTIVITY_IN_PROFILE] ?: true,
+                showCommunityActivityInProfile = preferences[Keys.SHOW_COMMUNITY_ACTIVITY_IN_PROFILE]
+                    ?: DEFAULT_SHOW_COMMUNITY_ACTIVITY_IN_PROFILE,
                 glassQuality = com.animeow.app.ui.theme.GlassQuality.fromStorage(preferences[Keys.GLASS_QUALITY]),
                 highContrast = preferences[Keys.HIGH_CONTRAST] ?: false,
                 pageDensities = com.animeow.app.ui.theme.pageDensitiesFromJson(runCatching { org.json.JSONObject(preferences[Keys.PAGE_DENSITIES] ?: "{}") }.getOrNull()),
@@ -391,13 +398,30 @@ class AppearancePreferences(context: Context) {
         setNavigationDestinationVisible("statistics", show)
     }
 
+    suspend fun setShowAssistant(show: Boolean) {
+        setNavigationDestinationVisible("assistant", show)
+    }
+
+    suspend fun setShowAgentEntryInHome(show: Boolean) {
+        dataStore.edit { preferences -> preferences[Keys.SHOW_AGENT_ENTRY_IN_HOME] = show }
+    }
+
+    suspend fun setShowAgentEntryInProfile(show: Boolean) {
+        dataStore.edit { preferences -> preferences[Keys.SHOW_AGENT_ENTRY_IN_PROFILE] = show }
+    }
+
+    suspend fun setShowAgentEntryInDetail(show: Boolean) {
+        dataStore.edit { preferences -> preferences[Keys.SHOW_AGENT_ENTRY_IN_DETAIL] = show }
+    }
+
     private suspend fun setNavigationDestinationVisible(route: String, show: Boolean) {
         dataStore.edit { preferences ->
             val current = AppearanceSettings(
                 showDiscovery = preferences[Keys.SHOW_DISCOVERY] ?: true,
                 showCalendar = preferences[Keys.SHOW_CALENDAR] ?: true,
-                showCommunity = preferences[Keys.SHOW_COMMUNITY] ?: true,
+                showCommunity = preferences[Keys.SHOW_COMMUNITY] ?: DEFAULT_SHOW_COMMUNITY_TAB,
                 showStatistics = preferences[Keys.SHOW_STATISTICS] ?: false,
+                showAssistant = preferences[Keys.SHOW_ASSISTANT] ?: false,
                 navigationOrder = parseNavigationOrder(preferences[Keys.NAVIGATION_ORDER]),
                 startDestination = preferences[Keys.START_DESTINATION] ?: "tracker",
             ).normalizedNavigationVisibility()
@@ -406,6 +430,7 @@ class AppearancePreferences(context: Context) {
             preferences[Keys.SHOW_CALENDAR] = updated.showCalendar
             preferences[Keys.SHOW_COMMUNITY] = updated.showCommunity
             preferences[Keys.SHOW_STATISTICS] = updated.showStatistics
+            preferences[Keys.SHOW_ASSISTANT] = updated.showAssistant
             preferences[Keys.START_DESTINATION] = updated.startDestination
         }
     }
@@ -488,6 +513,10 @@ class AppearancePreferences(context: Context) {
 
     suspend fun setStartDestination(route: String) {
         dataStore.edit { preferences -> preferences[Keys.START_DESTINATION] = route }
+    }
+
+    suspend fun setNavigationLabelMode(mode: NavigationLabelMode) {
+        dataStore.edit { preferences -> preferences[Keys.NAVIGATION_LABEL_MODE] = mode.storageKey }
     }
 
     suspend fun setStatisticsModuleOrder(order: List<StatisticsModule>) {
@@ -674,6 +703,10 @@ class AppearancePreferences(context: Context) {
         dataStore.edit { preferences -> preferences[Keys.SHOW_COMMUNITY_ACTIVITY_IN_PROFILE] = show }
     }
 
+    suspend fun setHighContrast(enabled: Boolean) {
+        dataStore.edit { preferences -> preferences[Keys.HIGH_CONTRAST] = enabled }
+    }
+
     suspend fun snapshot(): AppearanceSettings = settings.first()
 
     suspend fun restore(rawSnapshot: AppearanceSettings) {
@@ -722,6 +755,10 @@ class AppearancePreferences(context: Context) {
             preferences[Keys.SHOW_CALENDAR] = snapshot.showCalendar
             preferences[Keys.SHOW_COMMUNITY] = snapshot.showCommunity
             preferences[Keys.SHOW_STATISTICS] = snapshot.showStatistics
+            preferences[Keys.SHOW_ASSISTANT] = snapshot.showAssistant
+            preferences[Keys.SHOW_AGENT_ENTRY_IN_HOME] = snapshot.showAgentEntryInHome
+            preferences[Keys.SHOW_AGENT_ENTRY_IN_PROFILE] = snapshot.showAgentEntryInProfile
+            preferences[Keys.SHOW_AGENT_ENTRY_IN_DETAIL] = snapshot.showAgentEntryInDetail
             preferences[Keys.DETAIL_MODULE_ORDER] = snapshot.detailModuleOrder.joinToString(",") { it.storageKey }
             preferences[Keys.HIDDEN_DETAIL_MODULES] = snapshot.hiddenDetailModules.joinToString(",") { it.storageKey }
             preferences[Keys.CARD_SWIPE_ACTIONS_ENABLED] = snapshot.cardSwipeActionsEnabled
@@ -841,6 +878,10 @@ class AppearancePreferences(context: Context) {
         val SHOW_CALENDAR = booleanPreferencesKey("show_calendar")
         val SHOW_COMMUNITY = booleanPreferencesKey("show_community")
         val SHOW_STATISTICS = booleanPreferencesKey("show_statistics")
+        val SHOW_ASSISTANT = booleanPreferencesKey("show_assistant")
+        val SHOW_AGENT_ENTRY_IN_HOME = booleanPreferencesKey("show_agent_entry_in_home")
+        val SHOW_AGENT_ENTRY_IN_PROFILE = booleanPreferencesKey("show_agent_entry_in_profile")
+        val SHOW_AGENT_ENTRY_IN_DETAIL = booleanPreferencesKey("show_agent_entry_in_detail")
         val DETAIL_MODULE_ORDER = stringPreferencesKey("detail_module_order")
         val HIDDEN_DETAIL_MODULES = stringPreferencesKey("hidden_detail_modules")
         val CARD_SWIPE_ACTIONS_ENABLED = booleanPreferencesKey("card_swipe_actions_enabled")

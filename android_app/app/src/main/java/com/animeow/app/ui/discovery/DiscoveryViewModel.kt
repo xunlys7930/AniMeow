@@ -72,6 +72,7 @@ data class DiscoveryUiState(
     val totalCount: Int = 0,
     val totalCountExact: Boolean = false,
     val resultScope: String? = null,
+    val skippedOwnedCount: Int = 0,
 )
 
 class DiscoveryViewModel(application: Application, private val savedState: SavedStateHandle = SavedStateHandle()) : AndroidViewModel(application) {
@@ -89,6 +90,7 @@ class DiscoveryViewModel(application: Application, private val savedState: Saved
     private var seasonalFilters = seasonalDiscoveryFilters()
     private var batchJob: Job? = null
     private var seriesJob: Job? = null
+    private val featuredPageStartMap = mutableMapOf<Int, Int>()
     private suspend fun recommendationProfile(type: String) = kotlinx.coroutines.flow.combine(
         libraryRepository.observeAnimes(), libraryRepository.observeTags(), libraryRepository.observeAnimeTags(),
     ) { works, tags, links -> com.animeow.app.data.remote.discoveryPreferenceProfile(works, tags, links, type) }.first()
@@ -240,16 +242,23 @@ class DiscoveryViewModel(application: Application, private val savedState: Saved
                         list.flatMap { it.allTitles() }.map(::normalizedDiscoveryTitle).filter(String::isNotEmpty).toSet()
                     }
                 _state.update { current ->
-                    val filteredFeatured = if (current.feedMode == DiscoveryFeedMode.FEATURED && current.filters.sort == DiscoverySort.TRENDING) {
+                    if (current.feedMode == DiscoveryFeedMode.FEATURED && current.filters.sort == DiscoverySort.TRENDING) {
                         val ownedTitles = titlesByType[normalizeSubjectType(current.subjectType)].orEmpty()
-                        current.featured.filterNot { item ->
-                            item.discoverySourceKeys().any { it in keys } ||
+                        var newlySkipped = 0
+                        val filteredFeatured = current.featured.filterNot { item ->
+                            val owned = item.discoverySourceKeys().any { it in keys } ||
                                 item.discoveryTitleKeys().any { it in ownedTitles }
+                            if (owned) newlySkipped += 1
+                            owned
                         }
+                        current.copy(
+                            localIdsByIdentity = keys,
+                            featured = filteredFeatured,
+                            skippedOwnedCount = current.skippedOwnedCount + newlySkipped,
+                        )
                     } else {
-                        current.featured
+                        current.copy(localIdsByIdentity = keys)
                     }
-                    current.copy(localIdsByIdentity = keys, featured = filteredFeatured)
                 }
             }
         }
@@ -395,20 +404,26 @@ class DiscoveryViewModel(application: Application, private val savedState: Saved
         if (state.value.subjectType == "game") return
         searchJob?.cancel()
         val snapshot = state.value
+        val startUpstreamPage = if (page == 1 || forceRefresh) {
+            if (page == 1) featuredPageStartMap.clear()
+            page
+        } else {
+            featuredPageStartMap[page] ?: page
+        }
         val key = "${snapshot.sourceFilter}:${snapshot.subjectType}:${snapshot.filters}:${snapshot.feedMode}:p$page"
         _state.update { it.copy(isLoading = true, error = null, warnings = emptyList(),
-            totalCount = 0, totalCountExact = false, resultScope = null,
+            totalCount = 0, totalCountExact = false, resultScope = null, skippedOwnedCount = 0,
             loadingMessage = loadingMessage(snapshot), featured = if (loadedFeedKey == key) it.featured else emptyList()) }
         loadedFeedKey = key
         searchJob = viewModelScope.launch {
             runCatchingCancellable {
-                discoveryRepository.cachedFeed(snapshot.sourceFilter, snapshot.subjectType, snapshot.filters, snapshot.feedMode, page = page)?.takeUnless {
+                discoveryRepository.cachedFeed(snapshot.sourceFilter, snapshot.subjectType, snapshot.filters, snapshot.feedMode, page = startUpstreamPage)?.takeUnless {
                     snapshot.feedMode == DiscoveryFeedMode.FEATURED && snapshot.filters.sort == DiscoverySort.TRENDING
                 }?.let { cached ->
-                    _state.update { it.copy(featured = cached.items, currentPage = cached.page, totalPages = cached.totalPages, hasNextPage = cached.hasMore, totalCount = cached.totalCount, totalCountExact = cached.totalCountExact, resultScope = cached.resultScope) }
+                    _state.update { it.copy(featured = cached.items, currentPage = page, totalPages = cached.totalPages, hasNextPage = cached.hasMore, totalCount = cached.totalCount, totalCountExact = cached.totalCountExact, resultScope = cached.resultScope, skippedOwnedCount = cached.skippedOwnedCount) }
                 }
                 val progress: suspend (com.animeow.app.data.remote.RemoteFetchResult, String) -> Unit = { result, message ->
-                    _state.update { it.copy(featured = result.items.ifEmpty { it.featured }, warnings = result.warnings, loadingMessage = message, resultScope = result.resultScope) }
+                    _state.update { it.copy(featured = result.items.ifEmpty { it.featured }, warnings = result.warnings, loadingMessage = message, resultScope = result.resultScope, skippedOwnedCount = result.skippedOwnedCount) }
                 }
                 if (snapshot.feedMode == DiscoveryFeedMode.SEASONAL) {
                     discoveryRepository.seasonal(snapshot.sourceFilter, snapshot.filters, page, forceRefresh, progress)
@@ -423,10 +438,12 @@ class DiscoveryViewModel(application: Application, private val savedState: Saved
                         forceRefresh = forceRefresh,
                         onProgress = progress,
                         preference = recommendationProfile(snapshot.subjectType),
+                        startUpstreamPage = startUpstreamPage,
                     )
                 }
             }
                 .onSuccess { result ->
+                    featuredPageStartMap[page + 1] = result.consumedUntilPage + 1
                     _state.update {
                         it.copy(
                             featured = result.items,
@@ -438,6 +455,7 @@ class DiscoveryViewModel(application: Application, private val savedState: Saved
                             totalCount = result.totalCount,
                             totalCountExact = result.totalCountExact,
                             resultScope = result.resultScope,
+                            skippedOwnedCount = result.skippedOwnedCount,
                         )
                     }
                     // 后台触发缺失封面的刷新（不阻塞UI）
@@ -453,7 +471,7 @@ class DiscoveryViewModel(application: Application, private val savedState: Saved
 
     private fun loadingMessage(snapshot: DiscoveryUiState): String = if (snapshot.feedMode == DiscoveryFeedMode.SEASONAL || snapshot.sourceFilter == DiscoverySourceFilter.SERVER ||
         (snapshot.sourceFilter == DiscoverySourceFilter.ALL && snapshot.networkSettings.showServerSource && snapshot.networkSettings.includeServerInAllSources)) {
-        "正在连接资料库服务器"
+        "正在加载在线资料…"
     } else "正在查询${snapshot.sourceFilter.displayName}"
 
     fun retry() {

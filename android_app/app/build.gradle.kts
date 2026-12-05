@@ -84,8 +84,8 @@ android {
         applicationId = "com.animeow.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 50
-        versionName = "2.2.5"
+        versionCode = 54
+        versionName = "2.3.3"
 
         buildConfigField("String", "CLOUD_API_BASE", quotedBuildConfig(cloudApiBase))
         buildConfigField("String", "API_TOKEN", quotedBuildConfig(clientApiToken))
@@ -183,6 +183,7 @@ dependencies {
     ksp(libs.androidx.room.compiler)
     implementation(libs.androidx.exifinterface)
     implementation(libs.androidx.work.runtime.ktx)
+    implementation(libs.androidx.profileinstaller)
     implementation(libs.coil.compose)
 
     implementation(platform(libs.androidx.compose.bom))

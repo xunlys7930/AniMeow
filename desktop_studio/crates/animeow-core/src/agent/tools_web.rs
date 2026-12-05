@@ -154,7 +154,7 @@ pub async fn exec_deepseek_web_search(
             let url = it.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
             let title = it.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(url);
             let site = it.get("site").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-            let published_date = it.get("date").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let published_date = it.get("publishedAt").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             Some(WebSourceCitation {
                 title: title.to_string(),
                 url: url.to_string(),

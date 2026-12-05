@@ -3,6 +3,7 @@ package com.animeow.app.data.backup
 import android.content.Context
 import androidx.core.net.toUri
 import androidx.room.Room
+import com.animeow.app.data.diagnostics.OperationLogService
 import com.animeow.app.data.local.AniMeowDatabase
 import com.animeow.app.data.local.AnimeEntity
 import com.animeow.app.data.preferences.AppearancePreferences
@@ -64,6 +65,32 @@ class NativeRestoreFailureTest {
                 expectFailure { service.restore(prepared) }
                 assertEquals(2, copies); assertOld(old); assertFalse(prepared.recoveryRequired)
             }
+        }
+    }
+
+    @Test fun restoreDiagnosticsReflectCommittedOrRolledBackData() = runBlocking {
+        diagnostics.clear()
+        diagnostics.setEnabled(true)
+        try {
+            fixture { prepared, old ->
+                service.restoreCheckpoint = {
+                    if (it == NativeRestoreStage.APPEARANCE_WRITTEN) throw java.io.IOException("private synthetic restore detail")
+                }
+                expectFailure { service.restore(prepared) }
+                assertOld(old)
+                service.restoreCheckpoint = {}
+                service.restore(prepared)
+                assertIncoming()
+                val (report, _) = diagnostics.report()
+                assertTrue(report.contains("恢复资料 · 失败"))
+                assertTrue(report.contains("撤回恢复 · 已撤回"))
+                assertTrue(report.contains("恢复资料 · 已应用"))
+                assertTrue(report.contains("错误编号=IOException"))
+                assertFalse(report.contains("private synthetic restore detail"))
+            }
+        } finally {
+            diagnostics.setEnabled(false)
+            diagnostics.clear()
         }
     }
 
@@ -211,7 +238,8 @@ class NativeRestoreFailureTest {
     companion object {
         private val context: Context by lazy { RuntimeEnvironment.getApplication() }
         private val database by lazy { Room.inMemoryDatabaseBuilder(context, AniMeowDatabase::class.java).allowMainThreadQueries().build() }
-        private val service by lazy { NativeBackupService(context, database) }
+        private val diagnostics by lazy { OperationLogService(context) }
+        private val service by lazy { NativeBackupService(context, database, operationLog = diagnostics) }
         private val appearance by lazy { AppearancePreferences(context) }
         @JvmStatic @AfterClass fun closeDatabase() { database.close() }
     }

@@ -51,10 +51,40 @@ pub fn exec_navigate_ui(args: &Value) -> Result<(Value, UiActionCommand)> {
         }
     }
 
+    if target == "maintenance" {
+        if let Some(sec) = section {
+            let valid_sections = [
+                "title_align",
+                "duplicates",
+                "series",
+                "series_manage",
+                "tags_manage",
+                "characters_manage",
+                "trash",
+                "csv",
+            ];
+            if !valid_sections.contains(&sec) {
+                return Err(StudioError::InvalidInput(format!(
+                    "无效的整理与管理分区 `{sec}`，可选：{}",
+                    valid_sections.join(", ")
+                )));
+            }
+        }
+    }
+
     let label = match target {
         "settings" => format!("打开偏好设置{}", section.map(|s| format!(" ({s})")).unwrap_or_default()),
         "manual" => "打开动态使用手册".into(),
-        "maintenance" => "打开查重整理面板".into(),
+        "maintenance" => match section {
+            Some("title_align") => "打开标题对齐工具".into(),
+            Some("series") => "打开智能归类面板".into(),
+            Some("series_manage") => "打开系列管理".into(),
+            Some("tags_manage") => "打开标签管理".into(),
+            Some("characters_manage") => "打开角色管理".into(),
+            Some("trash") => "打开回收站".into(),
+            Some("csv") => "打开 CSV 导入".into(),
+            _ => "打开查重整理面板".into(),
+        },
         "series_mgr" => "打开系列管理".into(),
         "tag_mgr" => "打开标签管理".into(),
         "character_mgr" => "打开角色管理".into(),
@@ -96,7 +126,11 @@ pub fn exec_apply_library_filter(args: &Value) -> Result<(Value, UiActionCommand
     let label = if clear {
         "清空藏品库筛选条件".into()
     } else if let Some(wid) = select_work_id {
-        format!("在藏品库中定位并打开作品 #{wid}")
+        if open_inspector {
+            format!("在藏品库中定位并打开作品 #{wid}")
+        } else {
+            format!("在藏品库中定位作品 #{wid}")
+        }
     } else {
         format!(
             "应用藏品库筛选{}",

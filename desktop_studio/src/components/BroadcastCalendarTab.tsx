@@ -1,8 +1,17 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { studioApi } from '../api'
+import { useSlidingIndicator } from '../hooks/useSlidingIndicator'
 import { CoverImage } from './CoverImage'
-import { LoadingSpinner, SkeletonCards } from './LoadingIndicator'
+import { LoadingSpinner, SkeletonCards, WaitingBanner } from './LoadingIndicator'
 import { StudioSelect } from './StudioSelect'
+import {
+  buildDiscoveryFeedCacheKey,
+  buildDiscoveryLoadingCopy,
+  resolveCalendarDisplay,
+  resolveDiscoveryFeedDisplay,
+  type DiscoveryFeedTab,
+  type DiscoveryKind
+} from '../utils/discoveryFeedState'
 import { matchLocalWorkWithSuspicion } from '../utils/titleMatch'
 import type {
   BangumiCalendarDay,
@@ -18,9 +27,6 @@ interface BroadcastCalendarTabProps {
   onOpenOnlinePlay: (work: CuratorItem | null, titleFallback?: string) => void
   onSelectWork: (kind: string, id: number) => void
 }
-
-type DiscoveryKind = 'anime' | 'book' | 'game'
-type DiscoveryFeedTab = 'calendar' | 'recommended' | 'ranking' | 'seasonal'
 
 interface DiscoveryMetaInfo {
   sourceLabel: string
@@ -115,13 +121,13 @@ const SEASON_MONTHS: [number, string][] = [
  * 统一「发现」工作区（合并每日放送与作品探索）：
  * 全量优先经追番喵服务器公共资料网关与新番/游戏快照拉取，国内免梯子并由服务端自动刷新缓存。
  */
-export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
+export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = memo(function BroadcastCalendarTab({
   items,
   mediaBaseUrl = '',
   onDataChanged,
   onOpenOnlinePlay,
   onSelectWork
-}) => {
+}) {
   const todayId = useMemo(() => getTodayWeekdayId(), [])
   const currentSeason = useMemo(() => getCurrentSeasonDefaults(), [])
   const yearChoices = useMemo(() => {
@@ -149,6 +155,7 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
   const [feedLoading, setFeedLoading] = useState<boolean>(false)
   const [loadingMore, setLoadingMore] = useState<boolean>(false)
   const [feedMeta, setFeedMeta] = useState<DiscoveryMetaInfo | null>(null)
+  const [loadedFeedKey, setLoadedFeedKey] = useState<string | null>(null)
 
   // 筛选与排序
   const [searchInput, setSearchInput] = useState<string>('')
@@ -162,7 +169,7 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
   const [hideCollected, setHideCollected] = useState<boolean>(false)
   const [hideTargetCount, setHideTargetCount] = useState<number>(18)
 
-  const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [errorState, setErrorState] = useState<{ scopeKey: string; message: string } | null>(null)
   const [addingKey, setAddingKey] = useState<string | null>(null)
   const [addingStatus, setAddingStatus] = useState<string | null>(null)
   const [justAddedMap, setJustAddedMap] = useState<Record<string, { status: string; leaving?: boolean }>>({})
@@ -171,6 +178,8 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
     loadIgnoredSuspectedSet()
   )
   const requestSeqRef = useRef<number>(0)
+  const loadedFeedKeyRef = useRef<string | null>(null)
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const autoFetchStreakRef = useRef<number>(0)
   const noticeTimerRef = useRef<number | null>(null)
 
@@ -188,21 +197,27 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
     lastDiscoveryFeed = feed
   }, [kind, feed])
 
-  const buildFeedCacheKey = useCallback((): string => {
-    const effectiveFeed = feed === 'calendar' ? 'recommended' : feed
-    const sort =
-      kind === 'game'
-        ? gameSort
-        : effectiveFeed === 'ranking'
-          ? rankSort
-          : effectiveFeed === 'seasonal'
-            ? seasonSort
-            : 'heat'
-    const y = effectiveFeed === 'seasonal' ? seasonYear : ''
-    const m = effectiveFeed === 'seasonal' ? seasonMonth : ''
-    const bt = kind === 'book' ? bookTag : ''
-    return `${kind}|${effectiveFeed}|${sort}|${y}|${m}|${bt}|${submittedQuery}`
-  }, [kind, feed, gameSort, rankSort, seasonSort, submittedQuery, seasonYear, seasonMonth, bookTag])
+  const buildFeedCacheKey = useCallback(
+    (): string =>
+      buildDiscoveryFeedCacheKey({
+        kind,
+        feed,
+        gameSort,
+        rankSort,
+        seasonSort,
+        seasonYear,
+        seasonMonth,
+        bookTag,
+        submittedQuery
+      }),
+    [kind, feed, gameSort, rankSort, seasonSort, submittedQuery, seasonYear, seasonMonth, bookTag]
+  )
+
+  const isCalendarView = kind === 'anime' && feed === 'calendar' && !submittedQuery
+  const activeFeedKey = useMemo(() => buildFeedCacheKey(), [buildFeedCacheKey])
+  const currentScopeKey = isCalendarView ? '__calendar__' : activeFeedKey
+  const activeErrorMsg =
+    errorState && errorState.scopeKey === currentScopeKey ? errorState.message : null
 
   const matchLocalStatus = useCallback(
     (itemKind: DiscoveryKind, subjectId: number, title: string, originalTitle: string) =>
@@ -214,10 +229,11 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
     if (!force && cachedCalendarData && cachedCalendarData.days.length > 0) {
       setDays(cachedCalendarData.days)
       setCalendarMeta(cachedCalendarData.meta)
+      setErrorState((prev) => (prev?.scopeKey === '__calendar__' ? null : prev))
       return
     }
     setCalendarLoading(true)
-    setErrorMsg(null)
+    setErrorState((prev) => (prev?.scopeKey === '__calendar__' ? null : prev))
     try {
       const resp = await studioApi.fetchBangumiCalendar()
       const meta: DiscoveryMetaInfo = {
@@ -229,7 +245,10 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
       setDays(resp.days)
       setCalendarMeta(meta)
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err))
+      setErrorState({
+        scopeKey: '__calendar__',
+        message: err instanceof Error ? err.message : String(err)
+      })
     } finally {
       setCalendarLoading(false)
     }
@@ -242,13 +261,15 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
         const cached = discoveryFeedCache.get(cacheKey)
         if (cached) {
           requestSeqRef.current += 1
+          loadedFeedKeyRef.current = cacheKey
+          setLoadedFeedKey(cacheKey)
           setFeedItems(cached.items)
           setFeedPage(cached.page)
           setFeedHasMore(cached.hasMore)
           setFeedTotal(cached.total)
           setFeedMeta(cached.meta)
           setFeedLoading(false)
-          setErrorMsg(null)
+          setErrorState((prev) => (prev?.scopeKey === cacheKey ? null : prev))
           return
         }
       }
@@ -257,8 +278,17 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
       if (append) {
         setLoadingMore(true)
       } else {
+        if (loadedFeedKeyRef.current !== cacheKey) {
+          loadedFeedKeyRef.current = null
+          setLoadedFeedKey(null)
+          setFeedItems([])
+          setFeedPage(1)
+          setFeedHasMore(false)
+          setFeedTotal(0)
+          setFeedMeta(null)
+        }
         setFeedLoading(true)
-        setErrorMsg(null)
+        setErrorState((prev) => (prev?.scopeKey === cacheKey ? null : prev))
       }
       try {
         const effectiveFeed = feed === 'calendar' ? 'recommended' : feed
@@ -286,6 +316,8 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
           updatedAt: resp.updatedAt,
           stale: resp.stale
         }
+        loadedFeedKeyRef.current = cacheKey
+        setLoadedFeedKey(cacheKey)
         setFeedPage(resp.page)
         setFeedHasMore(resp.hasMore)
         setFeedTotal(resp.total)
@@ -316,7 +348,10 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
         }
       } catch (err) {
         if (seq !== requestSeqRef.current) return
-        setErrorMsg(err instanceof Error ? err.message : String(err))
+        setErrorState({
+          scopeKey: cacheKey,
+          message: err instanceof Error ? err.message : String(err)
+        })
       } finally {
         if (seq === requestSeqRef.current) {
           setFeedLoading(false)
@@ -351,13 +386,19 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
     setKind(nextKind)
     setSearchInput('')
     setSubmittedQuery('')
-    setErrorMsg(null)
+    setErrorState(null)
     if (nextKind === 'book' && (feed === 'calendar' || feed === 'seasonal')) {
       setFeed('recommended')
     } else if (nextKind === 'game') {
       setFeed('recommended')
     }
   }
+
+  useEffect(() => {
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0
+    }
+  }, [activeFeedKey, isCalendarView])
 
   useEffect(() => {
     if (kind === 'anime' && feed === 'calendar' && !submittedQuery) {
@@ -425,9 +466,10 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
 
   const handleQuickAddDiscovery = async (item: DiscoveryItem, status: string) => {
     const key = `${item.externalSource}:${item.externalId}`
+    const scopeKey = currentScopeKey
     setAddingKey(key)
     setAddingStatus(status)
-    setErrorMsg(null)
+    setErrorState(null)
     try {
       const inferredBookFormat =
         item.kind === 'book'
@@ -457,7 +499,10 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
       await onDataChanged()
       flashNotice(`已将《${item.title}》加入「${status}」`)
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err))
+      setErrorState({
+        scopeKey,
+        message: err instanceof Error ? err.message : String(err)
+      })
     } finally {
       setAddingKey(null)
       setAddingStatus(null)
@@ -468,7 +513,7 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
     const key = `cal:${cal.id}`
     setAddingKey(key)
     setAddingStatus(status)
-    setErrorMsg(null)
+    setErrorState(null)
     try {
       await studioApi.createItem({
         kind: 'anime',
@@ -486,14 +531,46 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
       await onDataChanged()
       flashNotice(`已将《${cal.title}》加入「${status}」`)
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err))
+      setErrorState({
+        scopeKey: '__calendar__',
+        message: err instanceof Error ? err.message : String(err)
+      })
     } finally {
       setAddingKey(null)
       setAddingStatus(null)
     }
   }
 
-  const isCalendarView = kind === 'anime' && feed === 'calendar' && !submittedQuery
+  const cachedFeedEntry = !isCalendarView ? discoveryFeedCache.get(activeFeedKey) : undefined
+  const feedDisplay = resolveDiscoveryFeedDisplay({
+    activeKey: activeFeedKey,
+    loadedKey: loadedFeedKey,
+    stateItems: feedItems,
+    statePage: feedPage,
+    stateHasMore: feedHasMore,
+    stateTotal: feedTotal,
+    stateMeta: feedMeta,
+    cachedEntry: cachedFeedEntry,
+    feedLoading,
+    hasErrorForActiveKey: errorState?.scopeKey === activeFeedKey
+  })
+  const calendarDisplay = resolveCalendarDisplay({
+    itemCount: days.length,
+    hasCachedCalendar: Boolean(cachedCalendarData && cachedCalendarData.days.length > 0),
+    calendarLoading,
+    hasError: errorState?.scopeKey === '__calendar__'
+  })
+  const loadingCopy = useMemo(
+    () =>
+      buildDiscoveryLoadingCopy({
+        isCalendarView,
+        kind,
+        feed,
+        bookTag,
+        submittedQuery
+      }),
+    [isCalendarView, kind, feed, bookTag, submittedQuery]
+  )
 
   const visibleDays = useMemo(() => {
     const kw = searchInput.trim().toLowerCase()
@@ -518,45 +595,52 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
   )
 
   const visibleFeedItems = useMemo(() => {
-    if (!hideCollected) return feedItems
-    return feedItems.filter((it) => {
+    if (!hideCollected) return feedDisplay.items
+    return feedDisplay.items.filter((it) => {
       const key = `${it.externalSource}:${it.externalId}`
       // 刚入库的卡片先短暂保留展示成功反馈，再自动淡出移走
       if (justAddedMap[key]) return true
       const numId = Number(it.externalId) || 0
       return !matchLocalStatus(it.kind, numId, it.title, it.originalTitle).exact
     })
-  }, [feedItems, hideCollected, justAddedMap, matchLocalStatus])
+  }, [feedDisplay.items, hideCollected, justAddedMap, matchLocalStatus])
 
-  const skippedCollectedCount = Math.max(0, feedItems.length - visibleFeedItems.length)
+  const skippedCollectedCount = Math.max(0, feedDisplay.items.length - visibleFeedItems.length)
 
   // 开启「隐藏已收录」时，若当前未收录作品不足一批（18 部）且仍有更多页，自动向后补页（单轮最多连翻 5 页）
   useEffect(() => {
     if (!hideCollected || isCalendarView) return
-    if (feedLoading || loadingMore || !feedHasMore) return
-    if (feedItems.length === 0) return
+    if (!feedDisplay.isKeyMatched || feedDisplay.showFullSkeleton) return
+    if (feedLoading || loadingMore || !feedDisplay.hasMore) return
+    if (feedDisplay.items.length === 0) return
     if (visibleFeedItems.length >= hideTargetCount) {
       autoFetchStreakRef.current = 0
       return
     }
     if (autoFetchStreakRef.current >= 5) return
     autoFetchStreakRef.current += 1
-    void loadDiscoveryPage(feedPage + 1, true)
+    void loadDiscoveryPage(feedDisplay.page + 1, true)
   }, [
     hideCollected,
     isCalendarView,
+    feedDisplay.isKeyMatched,
+    feedDisplay.showFullSkeleton,
+    feedDisplay.hasMore,
+    feedDisplay.items.length,
+    feedDisplay.page,
     feedLoading,
     loadingMore,
-    feedHasMore,
-    feedItems.length,
     visibleFeedItems.length,
     hideTargetCount,
-    feedPage,
     loadDiscoveryPage
   ])
 
-  const activeMeta = isCalendarView ? calendarMeta : feedMeta
-  const isRefreshing = isCalendarView ? calendarLoading : feedLoading
+  const activeMeta = isCalendarView ? calendarMeta : feedDisplay.meta
+  const isFullLoading = isCalendarView ? calendarDisplay.showFullSkeleton : feedDisplay.showFullSkeleton
+  const isInlineRefreshing = isCalendarView
+    ? calendarDisplay.showInlineRefreshing
+    : feedDisplay.showInlineRefreshing
+  const isRefreshing = isFullLoading || isInlineRefreshing
   const addStatuses = getCarrierAddStatuses(kind)
   const animeStatuses = getCarrierAddStatuses('anime')
 
@@ -568,6 +652,14 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
       setFeed('recommended')
     }
   }
+
+  const kindSegRef = useRef<HTMLDivElement | null>(null)
+  const kindIndicator = useSlidingIndicator(
+    kindSegRef,
+    '.view-seg-btn.active',
+    [kind],
+    { axis: 'x', stretchOnMove: true }
+  )
 
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
@@ -583,7 +675,24 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
           flexWrap: 'wrap'
         }}
       >
-        <div className="view-seg" role="group" aria-label="发现分类">
+        <div
+          ref={kindSegRef}
+          className={`view-seg ${kindIndicator.box ? 'has-sliding-pill' : ''}`}
+          role="group"
+          aria-label="发现分类"
+        >
+          {kindIndicator.box && (
+            <span
+              ref={kindIndicator.indicatorRef}
+              className="sliding-pill view-seg-sliding-pill"
+              aria-hidden="true"
+              style={{
+                width: kindIndicator.box.width,
+                height: kindIndicator.box.height,
+                transform: `translate3d(${kindIndicator.box.left}px, ${kindIndicator.box.top}px, 0)`
+              }}
+            />
+          )}
           {(
             [
               ['anime', '动画'],
@@ -866,7 +975,10 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
             )}
 
             {submittedQuery && (
-              <span className="badge badge-accent">搜索「{submittedQuery}」· 共 {feedTotal} 条</span>
+              <span className="badge badge-accent">
+                搜索「{submittedQuery}」
+                {!feedDisplay.showFullSkeleton ? ` · 共 ${feedDisplay.total} 条` : ''}
+              </span>
             )}
 
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.9231rem', cursor: 'pointer' }}>
@@ -905,6 +1017,8 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
         >
           {notice ? (
             <span style={{ fontWeight: 600 }}>{notice}</span>
+          ) : isFullLoading ? (
+            <span>正在加载...</span>
           ) : (
             <>
               {activeMeta?.updatedAt && (
@@ -916,8 +1030,8 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
                 {isCalendarView
                   ? `展示 ${totalCalendarVisible} 部`
                   : hideCollected
-                    ? `展示 ${visibleFeedItems.length} 部未收录（已跳过 ${skippedCollectedCount} 部${feedTotal > 0 ? ` · 共 ${feedTotal} 部` : ''}）`
-                    : `已加载 ${visibleFeedItems.length}${feedTotal > 0 ? ` / ${feedTotal}` : ''} 部`}
+                    ? `展示 ${visibleFeedItems.length} 部未收录（已跳过 ${skippedCollectedCount} 部${feedDisplay.total > 0 ? ` · 共 ${feedDisplay.total} 部` : ''}）`
+                    : `已加载 ${visibleFeedItems.length}${feedDisplay.total > 0 ? ` / ${feedDisplay.total}` : ''} 部`}
               </span>
             </>
           )}
@@ -925,8 +1039,20 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
       </div>
 
       {/* 主体展示区 */}
-      <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
-        {errorMsg && (
+      <div ref={scrollContainerRef} style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
+        <div
+          key={
+            isCalendarView
+              ? calendarDisplay.showFullSkeleton
+                ? 'calendar:loading'
+                : 'calendar:ready'
+              : feedDisplay.showFullSkeleton
+                ? `${activeFeedKey}:loading`
+                : `${activeFeedKey}:ready`
+          }
+          className="broadcast-stage"
+        >
+        {activeErrorMsg && (
           <div
             className="card-box"
             style={{
@@ -938,7 +1064,7 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
               gap: 10
             }}
           >
-            <span>{errorMsg}</span>
+            <span>{activeErrorMsg}</span>
             <button
               className="btn"
               onClick={() => {
@@ -952,17 +1078,28 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
         )}
 
         {isCalendarView ? (
-          calendarLoading && days.length === 0 ? (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              <LoadingSpinner size="md" label="正在加载数据..." />
-              <SkeletonCards count={8} minWidth={250} />
+          calendarDisplay.showFullSkeleton ? (
+            <div className="discovery-loading-state">
+              <WaitingBanner message={loadingCopy.message} subtext={loadingCopy.subtext} />
+              <SkeletonCards count={8} minWidth={270} />
             </div>
           ) : totalCalendarVisible === 0 ? (
-            <div style={{ padding: 48, textAlign: 'center', color: 'var(--text-muted)' }}>
-              当前筛选条件下暂无放送番剧。
-            </div>
+            activeErrorMsg ? null : (
+              <div style={{ padding: 48, textAlign: 'center', color: 'var(--text-muted)' }}>
+                当前筛选条件下暂无放送番剧。
+              </div>
+            )
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+            <div className={`discovery-grid-wrap ${calendarDisplay.showInlineRefreshing ? 'is-refreshing' : ''}`}>
+              {calendarDisplay.showInlineRefreshing && (
+                <div className="discovery-refresh-strip" role="status" aria-live="polite">
+                  <div className="studio-progress-track" aria-hidden="true">
+                    <div className="studio-progress-bar" />
+                  </div>
+                  <span className="discovery-refresh-strip-label">正在刷新当前列表...</span>
+                </div>
+              )}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
               {visibleDays
                 .filter((d) => d.items.length > 0)
                 .map((d) => (
@@ -1215,19 +1352,31 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
                     </div>
                   </section>
                 ))}
+              </div>
             </div>
           )
-        ) : feedLoading && feedItems.length === 0 ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <LoadingSpinner size="md" label="正在加载数据..." />
-            <SkeletonCards count={10} minWidth={260} />
+        ) : feedDisplay.showFullSkeleton ? (
+          <div className="discovery-loading-state">
+            <WaitingBanner message={loadingCopy.message} subtext={loadingCopy.subtext} />
+            <SkeletonCards count={10} minWidth={280} />
           </div>
         ) : visibleFeedItems.length === 0 ? (
-          <div style={{ padding: 48, textAlign: 'center', color: 'var(--text-muted)' }}>
-            当前筛选条件下暂无发现结果，可尝试更换关键词或季度。
-          </div>
+          activeErrorMsg ? null : (
+            <div style={{ padding: 48, textAlign: 'center', color: 'var(--text-muted)' }}>
+              当前筛选条件下暂无发现结果，可尝试更换关键词或季度。
+            </div>
+          )
         ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div className={`discovery-grid-wrap ${feedDisplay.showInlineRefreshing ? 'is-refreshing' : ''}`}>
+            {feedDisplay.showInlineRefreshing && (
+              <div className="discovery-refresh-strip" role="status" aria-live="polite">
+                <div className="studio-progress-track" aria-hidden="true">
+                  <div className="studio-progress-bar" />
+                </div>
+                <span className="discovery-refresh-strip-label">正在刷新当前列表...</span>
+              </div>
+            )}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <div
               style={{
                 display: 'grid',
@@ -1506,7 +1655,7 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
               })}
             </div>
 
-            {feedHasMore && (
+            {feedDisplay.hasMore && (
               <div style={{ display: 'flex', justifyContent: 'center', paddingBottom: 12 }}>
                 <button
                   type="button"
@@ -1517,7 +1666,7 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
                       autoFetchStreakRef.current = 0
                       setHideTargetCount(visibleFeedItems.length + 18)
                     }
-                    void loadDiscoveryPage(feedPage + 1, true)
+                    void loadDiscoveryPage(feedDisplay.page + 1, true)
                   }}
                 >
                   {loadingMore ? (
@@ -1532,8 +1681,10 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
                 </button>
               </div>
             )}
+            </div>
           </div>
         )}
+        </div>
       </div>
 
       {notice && (
@@ -1561,4 +1712,4 @@ export const BroadcastCalendarTab: React.FC<BroadcastCalendarTabProps> = ({
       )}
     </div>
   )
-}
+})

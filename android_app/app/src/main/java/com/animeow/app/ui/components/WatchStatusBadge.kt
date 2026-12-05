@@ -1,6 +1,7 @@
 package com.animeow.app.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -15,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.animeow.app.data.preferences.StatusBadgeBackground
@@ -40,16 +42,27 @@ fun WatchStatusBadge(
         background.luminance() > 0.179f -> Color(0xFF151917)
         else -> Color.White
     }
+    val badgeShape = RoundedCornerShape(settings.infoCornerDp.dp)
+    val surfaceBorder = filled && settings.statusBadgeBackground == StatusBadgeBackground.SURFACE
+    val outlineColor = MaterialTheme.colorScheme.outlineVariant
     Text(
         status,
         modifier = modifier.then(
-            if (filled) Modifier.background(
-                background.copy(alpha = settings.infoLightBackgroundOpacity),
-                RoundedCornerShape(settings.infoCornerDp.dp),
-            ).padding(horizontal = (7 * settings.infoScale).dp, vertical = (3 * settings.infoScale).dp)
+            if (filled) Modifier
+                .background(
+                    background.copy(alpha = settings.infoLightBackgroundOpacity),
+                    badgeShape,
+                )
+                .then(
+                    if (surfaceBorder) Modifier.border(0.6.dp, outlineColor.copy(alpha = 0.85f), badgeShape) else Modifier,
+                )
+                .padding(horizontal = (7 * settings.infoScale).dp, vertical = (3 * settings.infoScale).dp)
             else Modifier,
         ),
-        style = style.copy(fontSize = style.fontSize * settings.infoScale),
+        style = style.copy(
+            fontSize = style.fontSize * settings.infoScale,
+            fontWeight = FontWeight.SemiBold,
+        ),
         color = foreground.copy(alpha = settings.infoTextOpacity),
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,

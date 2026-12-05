@@ -23,12 +23,22 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -246,6 +256,7 @@ fun LegacyTrackerScreen(
     }
 
     if (showFilter) {
+        val tagOptions = remember(tags) { tags.map { it.id to it.name } }
         LegacyLibraryFilterSheet(
             statusOptions = statusOptions,
             selectedStatus = selectedStatus,
@@ -253,7 +264,7 @@ fun LegacyTrackerScreen(
             sortAscending = sortAscending,
             advanced = advanced,
             years = years,
-            tags = tags.map { it.id to it.name },
+            tags = tagOptions,
             onStatus = viewModel::setStatus,
             onSort = viewModel::setSort,
             onToggleSort = viewModel::toggleSortDirection,
@@ -606,7 +617,7 @@ private fun LibraryDisplayItem.primaryAnime(): AnimeEntity? = when (this) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun LegacyLibraryFilterSheet(
+internal fun LegacyLibraryFilterSheet(
     statusOptions: List<String>,
     selectedStatus: String,
     selectedSort: LibrarySort,
@@ -623,65 +634,86 @@ private fun LegacyLibraryFilterSheet(
     onReset: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    var tagQuery by remember { mutableStateOf("") }
+    val shownTags = remember(tags, tagQuery) {
+        tags.filter { (_, name) -> name.contains(tagQuery.trim(), ignoreCase = true) }
+    }
+    val focus = LocalFocusManager.current
     StableModalBottomSheet(onDismissRequest = onDismiss, sheetGesturesEnabled = false) {
-        LazyColumn(
-            contentPadding = PaddingValues(start = 24.dp, end = 24.dp, bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
-        ) {
-            item {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("筛选追番", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
-                    TextButton(onClick = onReset) { Text("重置") }
-                }
-            }
-            item {
-                LegacyFilterGroup("状态") {
-                    statusOptions.forEach { status ->
-                        FilterChip(
-                            selected = selectedStatus == status,
-                            onClick = { onStatus(status) },
-                            label = { Text(status) },
-                        )
+        Column(Modifier.fillMaxWidth().heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.82f).dp)) {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(132.dp),
+                modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                contentPadding = PaddingValues(start = 24.dp, end = 24.dp, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("筛选追番", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+                        TextButton(onClick = onReset) { Text("重置") }
                     }
                 }
-            }
-            item {
-                LegacyFilterGroup("作品类型") {
-                    listOf("all" to "全部", "anime" to "番剧", "book" to "小说 / 漫画").forEach { (key, label) ->
-                        FilterChip(
-                            selected = advanced.subjectType == key,
-                            onClick = { onSubjectType(key) },
-                            label = { Text(label) },
-                        )
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    LegacyFilterGroup("状态") {
+                        statusOptions.forEach { status ->
+                            FilterChip(
+                                selected = selectedStatus == status,
+                                onClick = { onStatus(status) },
+                                label = { Text(status) },
+                            )
+                        }
                     }
                 }
-            }
-            item {
-                LegacyFilterGroup("排序") {
-                    LibrarySort.entries.forEach { sort ->
-                        FilterChip(
-                            selected = selectedSort == sort,
-                            onClick = { onSort(sort) },
-                            label = { Text(sort.displayName) },
-                        )
-                    }
-                    AssistChip(onClick = onToggleSort, label = { Text(if (sortAscending) "升序" else "降序") })
-                }
-            }
-            if (years.isNotEmpty()) item {
-                LegacyFilterGroup("年份") {
-                    years.take(16).forEach { year ->
-                        FilterChip(
-                            selected = year in advanced.years,
-                            onClick = { onToggleYear(year) },
-                            label = { Text(year) },
-                        )
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    LegacyFilterGroup("作品类型") {
+                        listOf("all" to "全部", "anime" to "番剧", "book" to "小说 / 漫画").forEach { (key, label) ->
+                            FilterChip(
+                                selected = advanced.subjectType == key,
+                                onClick = { onSubjectType(key) },
+                                label = { Text(label) },
+                            )
+                        }
                     }
                 }
-            }
-            if (tags.isNotEmpty()) item {
-                LegacyFilterGroup("标签") {
-                    tags.take(24).forEach { (id, name) ->
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    LegacyFilterGroup("排序") {
+                        LibrarySort.entries.forEach { sort ->
+                            FilterChip(
+                                selected = selectedSort == sort,
+                                onClick = { onSort(sort) },
+                                label = { Text(sort.displayName) },
+                            )
+                        }
+                        AssistChip(onClick = onToggleSort, label = { Text(if (sortAscending) "升序" else "降序") })
+                    }
+                }
+                if (years.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("年份", style = MaterialTheme.typography.titleLarge)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(years, key = { it }) { year ->
+                                FilterChip(
+                                    selected = year in advanced.years,
+                                    onClick = { onToggleYear(year) },
+                                    label = { Text(year) },
+                                )
+                            }
+                        }
+                    }
+                }
+                if (tags.isNotEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("标签", style = MaterialTheme.typography.titleLarge)
+                            OutlinedTextField(tagQuery, { tagQuery = it }, Modifier.fillMaxWidth(),
+                                label = { Text("搜索标签") }, singleLine = true,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }))
+                            if (shownTags.isEmpty()) Text("没有匹配的标签")
+                        }
+                    }
+                    items(shownTags, key = { it.first }) { (id, name) ->
                         FilterChip(
                             selected = id in advanced.tagIds,
                             onClick = { onToggleTag(id) },
@@ -690,11 +722,10 @@ private fun LegacyLibraryFilterSheet(
                     }
                 }
             }
-            item {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    OutlinedButton(onClick = onReset, modifier = Modifier.weight(1f)) { Text("清空条件") }
-                    Button(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("查看结果") }
-                }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedButton(onClick = onReset, modifier = Modifier.weight(1f)) { Text("清空条件") }
+                Button(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("查看结果") }
             }
         }
     }

@@ -76,7 +76,12 @@ class ConfigurationBundleCodecTest {
                 showDiscovery = false,
                 showCalendar = false,
                 showCommunity = true,
+                showCommunityActivityInProfile = true,
                 showStatistics = true,
+                showAssistant = false,
+                showAgentEntryInHome = false,
+                showAgentEntryInProfile = false,
+                showAgentEntryInDetail = false,
                 detailModuleOrder = DetailModule.entries.reversed(),
                 cardInfoOrder = CardInfoField.entries.reversed(),
                 hiddenDetailModules = setOf(DetailModule.REMINDER, DetailModule.SERIES),
@@ -89,7 +94,7 @@ class ConfigurationBundleCodecTest {
                 completionStatus = "归档",
                 accentColor = 0xFF00A6A6L,
                 randomAccentOnLaunch = true,
-                navigationOrder = listOf("profile", "community", "statistics", "calendar", "discovery", "tracker"),
+                navigationOrder = listOf("profile", "community", "statistics", "calendar", "discovery", "tracker", "assistant"),
                 startDestination = "profile",
                 statisticsModuleOrder = StatisticsModule.entries.reversed(),
                 hiddenStatisticsModules = setOf(StatisticsModule.ANALYSIS),
@@ -222,5 +227,16 @@ class ConfigurationBundleCodecTest {
             MetadataLookupStep.fromStorage("anilist,unknown,anilist,server"))
         assertEquals(MetadataLookupStep.entries.toList(), MetadataLookupStep.fromStorage("server,bangumi,anilist,proxy"))
         assertEquals(MetadataLookupStep.PROXY, MetadataLookupStep.fromStorage("proxy,bangumi,server,anilist").first())
+    }
+
+    @Test
+    fun legacyAppearanceKeepsAssistantTabHiddenAndNativeEntriesVisibleByDefault() {
+        val restored = AppearanceSettingsCodec.fromJson(JSONObject())
+        assertFalse(restored.showCommunity)
+        assertFalse(restored.showCommunityActivityInProfile)
+        assertFalse(restored.showAssistant)
+        assertTrue(restored.showAgentEntryInHome)
+        assertTrue(restored.showAgentEntryInProfile)
+        assertTrue(restored.showAgentEntryInDetail)
     }
 }

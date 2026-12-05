@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react'
 import {
   formatArchiveCode,
   formatItemCarrierLabel,
@@ -9,13 +9,35 @@ import { CoverImage } from './CoverImage'
 import { StudioSelect } from './StudioSelect'
 import { WorkExternalBindingCard } from './WorkExternalBindingModal'
 import { WorkReferencesPanel } from './WorkReferencesPanel'
+import {
+  computeBoundedOriginOffset,
+  computeCoverMorphDuration,
+  computeFlipDelta,
+  isReducedMotionPreferred,
+  launchCoverMorphOverlay,
+  measureRect,
+  MOTION_EASING,
+  type CoverMorphHandle,
+  type InspectorMorphOrigin
+} from '../utils/continuityMotion'
 import { useDraggablePanel, useFloatingLayer } from '../utils/floatingLayer'
-import type { CellPatch, CuratorItem, VaultFileRow, WorkCharacterBrief } from '../types'
+import { argbIntToHex, buildColorPillStyle } from '../utils/taxonomy'
+import type {
+  CellPatch,
+  CuratorItem,
+  TagManageItem,
+  VaultFileRow,
+  WatchStatusItem,
+  WorkCharacterBrief
+} from '../types'
 
 interface InspectorDrawerProps {
   item: CuratorItem | null
+  morphOriginRef?: RefObject<InspectorMorphOrigin | null>
   mediaBaseUrl: string
   vaultRevision: number
+  watchStatuses?: WatchStatusItem[]
+  tagMetaMap?: Map<string, TagManageItem>
   onClose: () => void
   onUpdateCell: (patch: CellPatch) => Promise<void>
   onOpenEditor?: (item: CuratorItem) => void
@@ -31,8 +53,11 @@ interface InspectorDrawerProps {
 
 export function InspectorDrawer({
   item,
+  morphOriginRef,
   mediaBaseUrl,
   vaultRevision,
+  watchStatuses,
+  tagMetaMap,
   onClose,
   onUpdateCell,
   onOpenEditor,
@@ -68,6 +93,19 @@ export function InspectorDrawer({
   const [coverUrlInput, setCoverUrlInput] = useState<string>('')
   const [feedback, setFeedback] = useState<string | null>(null)
 
+  const asideRef = useRef<HTMLElement | null>(null)
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null)
+  const coverBoxRef = useRef<HTMLDivElement | null>(null)
+  const previousFocusRef = useRef<HTMLElement | null>(null)
+  const activeCoverGhostRef = useRef<CoverMorphHandle | null>(null)
+  const activePanelAnimRef = useRef<Animation | null>(null)
+  const mountOriginRef = useRef<InspectorMorphOrigin | null | undefined>(undefined)
+  const [useFallbackEnter, setUseFallbackEnter] = useState<boolean>(() => !morphOriginRef?.current)
+  const [isCoverMorphReveal, setIsCoverMorphReveal] = useState<boolean>(() =>
+    Boolean(morphOriginRef?.current?.kind === 'cover' && !isReducedMotionPreferred())
+  )
+  const [coverSwitchAnimKey, setCoverSwitchAnimKey] = useState(0)
+
   // 悬浮窗层级与自由拖拽（复用统一 Hook，支持双击归位与视口防拖丢边界钳制）
   const { zIndex: panelZ, bringToFront } = useFloatingLayer(true, 'panel')
   const {
@@ -76,6 +114,223 @@ export function InspectorDrawer({
     resetOffset,
     dragHandlers: panelDragHandlers
   } = useDraggablePanel({ open: true, minY: -8 })
+
+  // 记录打开前触发元素并在销毁时恢复焦点（未切入其他弹窗时），同时确保任何在途替身被清理
+  useEffect(() => {
+    if (document.activeElement instanceof HTMLElement) {
+      previousFocusRef.current = document.activeElement
+    }
+    return () => {
+      activeCoverGhostRef.current?.cancel()
+      activeCoverGhostRef.current = null
+      if (activePanelAnimRef.current) {
+        try {
+          activePanelAnimRef.current.cancel()
+        } catch (err) {
+          console.warn('[InspectorDrawer] cancel panel animation on unmount failed:', err)
+        }
+        activePanelAnimRef.current = null
+      }
+      const target = previousFocusRef.current
+      previousFocusRef.current = null
+      if (target && target.isConnected && !document.querySelector('.modal-backdrop, .studio-dialog-backdrop')) {
+        target.focus({ preventScroll: true })
+      }
+    }
+  }, [])
+
+  // 首次挂载：画册封面触发时执行面板+封面双层连续生长，卡片/表格走克制方向引导，其余走默认滑入
+  useLayoutEffect(() => {
+    if (mountOriginRef.current === undefined) {
+      mountOriginRef.current = morphOriginRef?.current ?? null
+      if (morphOriginRef) {
+        morphOriginRef.current = null
+      }
+    }
+    const origin = mountOriginRef.current
+    const el = asideRef.current
+    if (!origin || !el || isReducedMotionPreferred()) {
+      setUseFallbackEnter(true)
+      setIsCoverMorphReveal(false)
+      return
+    }
+
+    const toRect = measureRect(el)
+    if (!toRect) {
+      setUseFallbackEnter(true)
+      setIsCoverMorphReveal(false)
+      return
+    }
+    const toCoverRect = measureRect(coverBoxRef.current)
+
+    const baseX = isMoved ? offset.x : 0
+    const baseY = isMoved ? offset.y : 0
+
+    if (origin.kind === 'cover') {
+      const delta = computeFlipDelta(origin.rect, toRect, {
+        anchor: 'center',
+        minScaleX: 0.15,
+        maxScaleX: 1,
+        minScaleY: 0.12,
+        maxScaleY: 1
+      })
+      const duration = computeCoverMorphDuration(origin.rect, toCoverRect ?? toRect, 'open')
+      if (delta && typeof el.animate === 'function') {
+        setUseFallbackEnter(false)
+        setIsCoverMorphReveal(true)
+        if (activePanelAnimRef.current) {
+          try {
+            activePanelAnimRef.current.cancel()
+          } catch (err) {
+            console.warn('[InspectorDrawer] cancel previous panel animation failed:', err)
+          }
+        }
+        try {
+          activePanelAnimRef.current = el.animate(
+            [
+              {
+                transform: `translate(${baseX + delta.dx}px, ${baseY + delta.dy}px) scale(${delta.sx}, ${delta.sy})`,
+                opacity: 0.2,
+                offset: 0
+              },
+              {
+                opacity: 0.96,
+                offset: 0.28
+              },
+              {
+                transform: `translate(${baseX}px, ${baseY}px) scale(1, 1)`,
+                opacity: 1,
+                offset: 1
+              }
+            ],
+            {
+              duration,
+              easing: MOTION_EASING.morph,
+              fill: 'backwards'
+            }
+          )
+        } catch (err) {
+          console.warn('[InspectorDrawer] cover open animate fallback:', err)
+        }
+
+        activeCoverGhostRef.current?.cancel()
+        activeCoverGhostRef.current = launchCoverMorphOverlay(origin, toCoverRect, {
+          targetEl: coverBoxRef.current,
+          zIndex: Math.max(panelZ + 10, 490),
+          duration,
+          easing: MOTION_EASING.morph
+        })
+
+        return () => {
+          if (activePanelAnimRef.current) {
+            try {
+              activePanelAnimRef.current.cancel()
+            } catch (err) {
+              console.warn('[InspectorDrawer] cleanup panel animation failed:', err)
+            }
+            activePanelAnimRef.current = null
+          }
+          activeCoverGhostRef.current?.cancel()
+          activeCoverGhostRef.current = null
+        }
+      }
+    }
+
+    if (typeof el.animate === 'function') {
+      setUseFallbackEnter(false)
+      setIsCoverMorphReveal(false)
+      const { dx, dy } = computeBoundedOriginOffset(origin.rect, toRect)
+      if (activePanelAnimRef.current) {
+        try {
+          activePanelAnimRef.current.cancel()
+        } catch (err) {
+          console.warn('[InspectorDrawer] cancel previous panel animation failed:', err)
+        }
+      }
+      try {
+        activePanelAnimRef.current = el.animate(
+          [
+            {
+              transform: `translate(${baseX + dx}px, ${baseY + dy}px) scale(0.95)`,
+              opacity: 0
+            },
+            {
+              transform: `translate(${baseX}px, ${baseY}px) scale(1)`,
+              opacity: 1
+            }
+          ],
+          {
+            duration: 260,
+            easing: MOTION_EASING.snappy,
+            fill: 'backwards'
+          }
+        )
+      } catch (err) {
+        console.warn('[InspectorDrawer] open animate fallback:', err)
+      }
+      return () => {
+        if (activePanelAnimRef.current) {
+          try {
+            activePanelAnimRef.current.cancel()
+          } catch (err) {
+            console.warn('[InspectorDrawer] cleanup panel animation failed:', err)
+          }
+          activePanelAnimRef.current = null
+        }
+      }
+    }
+
+    setUseFallbackEnter(true)
+    setIsCoverMorphReveal(false)
+    // 仅在首次挂载时运行入场
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // 已打开状态下切换作品：来自画册封面则先回顶再从原封面直飞入头图，其余走局部柔和放大淡入
+  const prevItemKeyRef = useRef<string | null>(item ? `${item.kind}:${item.id}` : null)
+  useLayoutEffect(() => {
+    const nextKey = item ? `${item.kind}:${item.id}` : null
+    if (prevItemKeyRef.current === nextKey) return
+    prevItemKeyRef.current = nextKey
+
+    const origin = morphOriginRef?.current ?? null
+    if (morphOriginRef) {
+      morphOriginRef.current = null
+    }
+
+    if (activePanelAnimRef.current) {
+      try {
+        activePanelAnimRef.current.cancel()
+      } catch (err) {
+        console.warn('[InspectorDrawer] cancel panel animation on switch failed:', err)
+      }
+      activePanelAnimRef.current = null
+    }
+    activeCoverGhostRef.current?.cancel()
+    activeCoverGhostRef.current = null
+    setIsCoverMorphReveal(false)
+
+    if (nextKey && scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0
+    }
+
+    if (nextKey && origin?.kind === 'cover' && coverBoxRef.current && !isReducedMotionPreferred()) {
+      const toCoverRect = measureRect(coverBoxRef.current)
+      const duration = computeCoverMorphDuration(origin.rect, toCoverRect, 'switch')
+      setCoverSwitchAnimKey(0)
+      activeCoverGhostRef.current = launchCoverMorphOverlay(origin, toCoverRect, {
+        targetEl: coverBoxRef.current,
+        zIndex: Math.max(panelZ + 10, 490),
+        duration,
+        easing: MOTION_EASING.morph
+      })
+      return
+    }
+
+    if (nextKey && !isReducedMotionPreferred()) {
+      setCoverSwitchAnimKey((k) => k + 1)
+    }
+  }, [item?.kind, item?.id, morphOriginRef, panelZ])
 
   useEffect(() => {
     if (item) {
@@ -155,12 +410,16 @@ export function InspectorDrawer({
   if (!item) {
     return (
       <aside
-        className="studio-inspector"
+        ref={asideRef}
+        className={`studio-inspector ${useFallbackEnter ? 'is-fallback-enter' : ''}`}
         onPointerDownCapture={bringToFront}
-        style={{
-          zIndex: panelZ,
-          transform: isMoved ? `translate(${offset.x}px, ${offset.y}px)` : undefined
-        }}
+        style={
+          {
+            zIndex: panelZ,
+            '--inspector-x': `${isMoved ? offset.x : 0}px`,
+            '--inspector-y': `${isMoved ? offset.y : 0}px`
+          } as CSSProperties
+        }
       >
         <div
           className="inspector-drag-bar"
@@ -235,6 +494,12 @@ export function InspectorDrawer({
     await commitTags(next)
   }
 
+  const showLegacyBookProgress =
+    item.kind === 'book' &&
+    item.bookVolumes == null &&
+    item.bookChapters == null &&
+    item.progressPrimary > 0
+
   const saveQuickFields = async () => {
     const parsedRating = ratingInput.trim() === '' ? 0 : Number.parseInt(ratingInput, 10)
     const parsedProgress = Number.parseInt(progressInput, 10)
@@ -243,8 +508,14 @@ export function InspectorDrawer({
       kind: item.kind,
       id: item.id,
       rawRating: Number.isNaN(parsedRating) ? undefined : Math.max(0, Math.min(100, parsedRating)),
-      progressPrimary: Number.isNaN(parsedProgress) ? undefined : Math.max(0, parsedProgress),
       tags: tagsDraft,
+    }
+    if (
+      (item.kind !== 'book' ||
+        (showLegacyBookProgress && progressInput.trim() !== String(item.progressPrimary))) &&
+      !Number.isNaN(parsedProgress)
+    ) {
+      patch.progressPrimary = Math.max(0, parsedProgress)
     }
     if (item.kind !== 'game' && !Number.isNaN(parsedTotal)) {
       patch.progressTotal = Math.max(0, parsedTotal)
@@ -313,12 +584,16 @@ export function InspectorDrawer({
 
   return (
     <aside
-      className="studio-inspector"
+      ref={asideRef}
+      className={`studio-inspector ${useFallbackEnter ? 'is-fallback-enter' : ''}`}
       onPointerDownCapture={bringToFront}
-      style={{
-        zIndex: panelZ,
-        transform: isMoved ? `translate(${offset.x}px, ${offset.y}px)` : undefined
-      }}
+      style={
+        {
+          zIndex: panelZ,
+          '--inspector-x': `${isMoved ? offset.x : 0}px`,
+          '--inspector-y': `${isMoved ? offset.y : 0}px`
+        } as CSSProperties
+      }
     >
       {/* 顶部拖拽握把栏：可任意拖动位置防遮挡，双击归位 */}
       <div
@@ -364,13 +639,18 @@ export function InspectorDrawer({
         </div>
       </div>
 
-      <div className="inspector-scroll">
-        <div style={{ padding: 14, borderBottom: '1px solid var(--border-subtle)', display: 'flex', gap: 12 }}>
+      <div ref={scrollContainerRef} className="inspector-scroll">
+        <div
+          className="inspector-hero"
+          style={{ padding: 14, borderBottom: '1px solid var(--border-subtle)', display: 'flex', gap: 12 }}
+        >
           <div
+            key={coverSwitchAnimKey > 0 ? `cover-${coverSwitchAnimKey}` : 'cover-init'}
+            ref={coverBoxRef}
+            className={`inspector-hero-cover ${coverSwitchAnimKey > 0 ? 'is-item-switch' : ''}`}
             style={{
               width: 68,
               height: 94,
-              borderRadius: 'var(--radius-sm)',
               background: 'var(--bg-panel)',
               border: '1px solid var(--border-strong)',
               overflow: 'hidden',
@@ -386,12 +666,17 @@ export function InspectorDrawer({
               coverUrl={item.coverUrl}
               mediaBaseUrl={mediaBaseUrl}
               alt={item.title}
+              eager
+              thumbWidth={360}
               style={{ width: '100%', height: '100%', objectFit: 'cover' }}
               fallback={<span>无封面</span>}
             />
           </div>
 
-          <div style={{ minWidth: 0, flex: 1 }}>
+          <div
+            className={isCoverMorphReveal ? 'inspector-hero-meta is-morph-reveal' : 'inspector-hero-meta'}
+            style={{ minWidth: 0, flex: 1 }}
+          >
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 4 }}>
               <span className="badge">{formatItemCarrierLabel(item)}</span>
               {item.seriesRole && <span className="badge badge-accent">{item.seriesRole}</span>}
@@ -413,7 +698,11 @@ export function InspectorDrawer({
           </div>
         </div>
 
-        <div style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div
+          key={`${item.kind}:${item.id}`}
+          className={`inspector-body-stage ${isCoverMorphReveal ? 'is-morph-reveal' : ''}`}
+          style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}
+        >
           <div style={{ display: 'flex', gap: 8 }}>
             {item.kind === 'anime' && onWatchAnimeOnline && (
               <button
@@ -612,11 +901,19 @@ export function InspectorDrawer({
               {tagsDraft.length === 0 ? (
                 <span style={{ fontSize: '0.8846rem', color: 'var(--text-muted)' }}>暂无标签，在下方输入即可添加</span>
               ) : (
-                tagsDraft.map((tag) => (
+                tagsDraft.map((tag) => {
+                  const tagPillStyle = buildColorPillStyle(tagMetaMap?.get(tag)?.color)
+                  return (
                   <span
                     key={tag}
                     className="badge"
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 4, paddingRight: 4 }}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 4,
+                      paddingRight: 4,
+                      ...(tagPillStyle ?? {})
+                    }}
                   >
                     #{tag}
                     <button
@@ -637,7 +934,8 @@ export function InspectorDrawer({
                       ×
                     </button>
                   </span>
-                ))
+                  )
+                })
               )}
             </div>
             <div style={{ display: 'flex', gap: 6 }}>
@@ -669,12 +967,17 @@ export function InspectorDrawer({
                   className="studio-select-inline studio-select-full"
                   value={item.status}
                   onChange={(val) => onUpdateCell({ kind: item.kind, id: item.id, status: val })}
-                  options={[
-                    ...(!statusOptionsFor(item.kind).includes(item.status)
-                      ? [{ value: item.status, label: item.status }]
-                      : []),
-                    ...statusOptionsFor(item.kind).map((st) => ({ value: st, label: st }))
-                  ]}
+                  options={statusOptionsFor(item.kind, item.status, watchStatuses).map((st) => {
+                    const ws =
+                      item.kind === 'anime' || item.kind === 'book'
+                        ? watchStatuses?.find((w) => w.name === st)
+                        : undefined
+                    return {
+                      value: st,
+                      label: st,
+                      dotColor: ws ? argbIntToHex(ws.color) ?? undefined : undefined
+                    }
+                  })}
                   ariaLabel="作品状态"
                   minMenuWidth={140}
                   maxMenuWidth={220}
@@ -696,27 +999,35 @@ export function InspectorDrawer({
                 />
               </label>
 
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <span style={{ color: 'var(--text-secondary)', fontSize: '0.8846rem' }}>
-                  {item.kind === 'game'
-                    ? '游玩分钟数'
-                    : item.kind === 'audio'
-                      ? '已收听秒数'
-                      : '当前进度 (集/章)'}
-                </span>
-                <input
-                  className="inline-input tabular"
-                  type="number"
-                  min={0}
-                  value={progressInput}
-                  onChange={(e) => setProgressInput(e.target.value)}
-                />
-              </label>
+              {(item.kind !== 'book' || showLegacyBookProgress) && (
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <span style={{ color: 'var(--text-secondary)', fontSize: '0.8846rem' }}>
+                    {item.kind === 'game'
+                      ? '游玩分钟数'
+                      : item.kind === 'audio'
+                        ? '已收听秒数'
+                        : item.kind === 'book'
+                          ? '旧版阅读进度'
+                          : '当前进度 (集)'}
+                  </span>
+                  <input
+                    className="inline-input tabular"
+                    type="number"
+                    min={0}
+                    value={progressInput}
+                    onChange={(e) => setProgressInput(e.target.value)}
+                  />
+                </label>
+              )}
 
               {item.kind !== 'game' ? (
                 <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                   <span style={{ color: 'var(--text-secondary)', fontSize: '0.8846rem' }}>
-                    {item.kind === 'audio' ? '总时长 (秒)' : '总集数 / 总话数'}
+                    {item.kind === 'audio'
+                      ? '总时长 (秒)'
+                      : item.kind === 'book'
+                        ? '总卷数 / 总话数'
+                        : '总集数'}
                   </span>
                   <input
                     className="inline-input tabular"

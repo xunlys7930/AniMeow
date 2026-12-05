@@ -127,4 +127,4 @@ private fun valueLabel(key: String, value: Any?): String = when {
     else -> value.toString().take(90)
 }
 
-private val destinationLabels = mapOf("tracker" to "首页", "discovery" to "发现", "calendar" to "日历", "community" to "社区", "statistics" to "统计", "profile" to "我的", "personal" to "我的", "settings" to "设置")
+private val destinationLabels = mapOf("tracker" to "首页", "discovery" to "发现", "calendar" to "日历", "community" to "社区", "statistics" to "统计", "assistant" to "助手", "profile" to "我的", "personal" to "我的", "settings" to "设置")

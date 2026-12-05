@@ -9,7 +9,7 @@ internal class GameCatalogService(private val client: JsonHttpClient = JsonHttpC
     private val base = BuildConfig.CLOUD_API_BASE.trimEnd('/')
     suspend fun search(query: String, offset: Int): GameSearchPage {
         require(query.trim().length in 1..80) { "请输入 1–80 字的游戏名称" }
-        val root = JSONObject(client.get("$base/api/games/search?q=${URLEncoder.encode(query.trim(), "UTF-8")}&offset=$offset&includeVndb=1"))
+        val root = JSONObject(client.get("$base/api/games/search?q=${URLEncoder.encode(query.trim(), "UTF-8")}&offset=$offset&includeVndb=1", respectRateLimit = true))
         val rows = root.getJSONArray("data")
         return GameSearchPage(List(rows.length()) { parseGameMetadata(rows.getJSONObject(it)) }, root.optInt("total"),
             root.optInt("nextOffset", offset + rows.length()), root.optBoolean("hasMore", offset + rows.length() < root.optInt("total")), root.optBoolean("partial"))

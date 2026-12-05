@@ -93,6 +93,24 @@ class ExpandableTagsUiTest {
         }
     }
 
+    @Test fun largeTagLibraryKeepsTheLastTagReachableThroughSearch() {
+        val largeTags = (1L..1500L).map { TagEntity(id = it, name = "合成标签${it.toString().padStart(4, '0')}") }
+        Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
+            var selected by mutableStateOf(emptySet<Long>())
+            controller.get().setContent { MaterialTheme {
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+                    ExpandableTags(largeTags, { id -> selected = selected + id }, selected)
+                }
+            } }
+            controller.visible()
+            compose.onNodeWithText("展开全部标签（1500）").performClick()
+            compose.onNodeWithText("合成标签1500").assertDoesNotExist()
+            compose.onNodeWithText("搜索标签").performTextInput("1500")
+            compose.onNodeWithText("合成标签1500").assertIsDisplayed().performClick()
+            assertEquals(setOf(1500L), selected)
+        }
+    }
+
     @Test fun emptyCardKeepsEditingAndChangingWorksResetsExpansion() {
         Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
             var id by mutableLongStateOf(1L)

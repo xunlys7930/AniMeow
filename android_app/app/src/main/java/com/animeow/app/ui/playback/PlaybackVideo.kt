@@ -5,13 +5,14 @@ import android.content.Context
 import android.view.WindowManager
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
-import com.animeow.app.ui.icons.AppIcons
-import com.animeow.app.ui.icons.IconGlyph
-import androidx.media3.ui.R as MediaR
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -20,10 +21,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -56,7 +58,9 @@ internal fun playbackTime(ms: Long): String {
 @Composable
 internal fun PlaybackVideo(session: PlaybackSession, model: PlaybackViewModel, fullScreen: Boolean, locked: Boolean,
     toggleFullScreen: () -> Unit, toggleLock: () -> Unit, back: () -> Unit, episodes: () -> Unit,
-    sources: () -> Unit, settings: () -> Unit, modifier: Modifier = Modifier, controlsBlocked: Boolean = false, unlockSignal: Int = 0, watch: WatchViewModel? = null, interaction: () -> Unit = {}) {
+    sources: () -> Unit, settings: () -> Unit, modifier: Modifier = Modifier, controlsBlocked: Boolean = false, unlockSignal: Int = 0, watch: WatchViewModel? = null, interaction: () -> Unit = {},
+    danmakuSettings: () -> Unit = interaction, quickDanmaku: () -> Unit = interaction, speedSettings: () -> Unit = settings,
+) {
     val activity = LocalActivity.current
     val context = androidx.compose.ui.platform.LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -73,27 +77,33 @@ internal fun PlaybackVideo(session: PlaybackSession, model: PlaybackViewModel, f
         }
     }
     var error by remember { mutableStateOf<String?>(null) }
+    var diagnostic by remember { mutableStateOf<String?>(null) }
     var visible by remember { mutableStateOf(true) }
     var playing by remember { mutableStateOf(false) }
     var buffering by remember { mutableStateOf(true) }
     var position by remember { mutableLongStateOf(0) }
     var duration by remember { mutableLongStateOf(0) }
     var dragging by remember { mutableStateOf<Float?>(null) }
+    var sliderDrag by remember(session.id) { mutableStateOf<Float?>(null) }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
     var ended by remember { mutableStateOf(false) }
     var seekCancelled by remember { mutableStateOf(false) }
     var preview by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     var previewTarget by remember { mutableLongStateOf(0) }
-    var previewLoading by remember { mutableStateOf(false) }
     val previewReader = remember(session.id) { PlaybackPreview(context.applicationContext, session) }
     DisposableEffect(previewReader) { onDispose { previewReader.close() } }
     var feedback by remember { mutableStateOf<String?>(null) }
+    var feedbackLevel by remember { mutableStateOf<Pair<Boolean, Float>?>(null) }
+    var holdingSpeed by remember { mutableStateOf(false) }
+    var buffered by remember { mutableLongStateOf(0) }
+    var videoSize by remember { mutableStateOf(IntSize.Zero) }
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
     var playerSession by remember { mutableLongStateOf(0) }
     var upscaleFallback by remember { mutableStateOf<String?>(null) }
     fun sample() { if (playerSession == latestSession.id) model.sample(latestSession.id, player.currentPosition, player.duration.takeIf { it != C.TIME_UNSET } ?: 0,
         player.isPlaying, player.playbackParameters.speed) }
     LaunchedEffect(session.id) {
-        error = null; visible = true; buffering = true; ended = false; dragging = null
+        error = null; diagnostic = null; visible = true; buffering = true; ended = false; dragging = null
         model.status("正在准备")
         player.stop()
         playerSession = session.id
@@ -112,6 +122,7 @@ internal fun PlaybackVideo(session: PlaybackSession, model: PlaybackViewModel, f
         model.seekPlayback = { time -> player.pause(); player.seekTo(time.coerceIn(0, player.duration.takeIf { it > 0 } ?: 86400000)); visible = true }
         val listener = object : Player.Listener {
             override fun onPlayerError(failure: PlaybackException) {
+                model.recordPlayerFailure(latestSession.id, failure.errorCode)
                 if (latestSettings.upscale != com.animeow.app.data.playback.PlaybackUpscale.OFF &&
                     failure.errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED) {
                     val causes = generateSequence<Throwable>(failure) { it.cause }.take(8).toList()
@@ -123,10 +134,12 @@ internal fun PlaybackVideo(session: PlaybackSession, model: PlaybackViewModel, f
                     }
                     upscaleFallback = "$reason，已自动切回原画播放"
                     model.settings(latestSettings.copy(upscale = com.animeow.app.data.playback.PlaybackUpscale.OFF))
+                    model.recordPlayerFallback(latestSession.id)
                     player.setVideoEffects(emptyList()); player.prepare()
                     feedback = upscaleFallback
                     return
                 }
+                diagnostic = "播放错误编号：${failure.errorCode}"
                 error = when (failure.errorCode) {
                     PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "视频连接失败，请检查网络后重试"
                     PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> "视频地址失效或来源拒绝连接，请重新解析或换线路"
@@ -139,13 +152,17 @@ internal fun PlaybackVideo(session: PlaybackSession, model: PlaybackViewModel, f
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 playing = isPlaying
-                if (isPlaying) model.status("播放中") else if (!buffering && !ended && error == null) model.status("已暂停")
+                if (isPlaying) {
+                    model.recordPlayerReady(latestSession.id)
+                    model.status("播放中")
+                } else if (!buffering && !ended && error == null) model.status("已暂停")
                 if (isPlaying) activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 else activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 sample()
             }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 buffering = playbackState == Player.STATE_BUFFERING
+                if (ended && playbackState != Player.STATE_ENDED) model.cancelAutoNext()
                 ended = playbackState == Player.STATE_ENDED
                 if (buffering) model.status("正在缓冲")
                 if (playbackState == Player.STATE_ENDED) {
@@ -156,11 +173,15 @@ internal fun PlaybackVideo(session: PlaybackSession, model: PlaybackViewModel, f
             }
         }
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) { dragging = null; seekCancelled = false; sample(); model.flush(); player.pause() }
+            if (event == Lifecycle.Event.ON_STOP) {
+                model.cancelAutoNext()
+                dragging = null; seekCancelled = false; sample(); model.flush(); player.pause()
+            }
         }
         player.addListener(listener); lifecycle.addObserver(observer)
         val originalBrightness = activity?.window?.attributes?.screenBrightness
         onDispose {
+            model.cancelAutoNext()
             model.stopPlayback = null
             model.pausePlayback = null
             model.seekPlayback = null
@@ -196,45 +217,47 @@ internal fun PlaybackVideo(session: PlaybackSession, model: PlaybackViewModel, f
         }
     }
     LaunchedEffect(locked, fullScreen, session.id, controlsBlocked, unlockSignal) { dragging = null; seekCancelled = false; visible = true }
-    // A paused player keeps a black surface after its view is resized; re-seek so the frame is drawn again.
-    LaunchedEffect(locked, fullScreen) {
+    // Redraw the paused frame after the video view has actually resized during rotation.
+    LaunchedEffect(videoSize) {
         delay(150)
-        if (duration > 0 && !player.isPlaying) player.seekTo(player.currentPosition)
+        if (duration > 0 && !player.playWhenReady) player.seekTo(player.currentPosition)
     }
     LaunchedEffect(dragging != null, session.id) {
         preview = null
         previewTarget = 0
         if (dragging == null) return@LaunchedEffect
-        try {
-            var attempts = 0
-            previewLoading = true; delay(250)
-            while (dragging != null) {
-                // Read the newest target after each extraction instead of queuing every pointer move.
-                val target = (dragging!! * duration).toLong()
-                // Two misses per drag settle on "unavailable" instead of looping on a stuck extractor.
-                if (attempts >= 2) { previewLoading = false; delay(350); continue }
-                attempts++; previewLoading = true
-                val frame = previewReader.frame(target)
-                previewTarget = target; preview = frame; previewLoading = false
-                delay(350)
-            }
-        } finally { previewLoading = false }
+        var attempts = 0
+        delay(250)
+        while (dragging != null) {
+            // Read the newest target after each extraction instead of queuing every pointer move.
+            val target = (dragging!! * duration).toLong()
+            // Two misses per drag settle on "unavailable" instead of looping on a stuck extractor.
+            if (attempts >= 2) { delay(350); continue }
+            attempts++
+            val frame = previewReader.frame(target)
+            previewTarget = target; preview = frame
+            delay(350)
+        }
     }
     LaunchedEffect(player) { while (true) {
-        position = player.currentPosition.coerceAtLeast(0); duration = player.duration.takeIf { it > 0 } ?: 0
+        position = player.currentPosition.coerceAtLeast(0)
+        duration = player.duration.takeIf { it > 0 } ?: 0
+        buffered = player.bufferedPosition.coerceAtLeast(0)
         sample(); watch?.sample(position); delay(500)
     } }
-    LaunchedEffect(visible, playing, dragging, error, locked) {
-        if (visible && (playing || locked) && dragging == null && error == null) { delay(3500); visible = false }
+    LaunchedEffect(visible, playing, dragging, sliderDrag, error, locked) {
+        if (visible && (playing || locked) && dragging == null && sliderDrag == null && error == null) { delay(3500); visible = false }
     }
     LaunchedEffect(feedback) { if (feedback != null) { delay(1200); feedback = null } }
+    LaunchedEffect(feedbackLevel) { if (feedbackLevel != null) { delay(1200); feedbackLevel = null } }
     fun seek(delta: Long) {
         player.seekTo(playbackSeekPosition(player.currentPosition, player.duration, delta))
         feedback = if (delta > 0) "快进 ${delta / 1000} 秒" else "后退 ${-delta / 1000} 秒"
     }
     Box(modifier.background(Color.Black)) {
         AndroidView(factory = { PlayerView(it).apply { this.player = player; useController = false } },
-            update = { it.resizeMode = resizeMode }, modifier = Modifier.fillMaxSize(), onRelease = { it.player = null })
+            update = { it.resizeMode = resizeMode }, modifier = Modifier.fillMaxSize().onSizeChanged { videoSize = it },
+            onRelease = { it.player = null })
         if (state.openingTarget == null) WatchDanmakuOverlay(watchState.danmaku, watchState.settings, position, playing, { player.currentPosition }, Modifier.fillMaxSize())
         if (state.openingTarget != null) {
             PlaybackOpeningVideo(state, model, sources, Modifier.fillMaxSize())
@@ -248,8 +271,12 @@ internal fun PlaybackVideo(session: PlaybackSession, model: PlaybackViewModel, f
             if (!locked && !controlsBlocked) awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 if (awaitLongPressOrCancellation(down.id) != null) {
-                    player.setPlaybackSpeed(2f); feedback = "临时 2×"
-                    try { waitForUpOrCancellation() } finally { player.setPlaybackSpeed(state.settings.speed); feedback = null }
+                    player.setPlaybackSpeed(2f)
+                    holdingSpeed = true
+                    try { waitForUpOrCancellation() } finally {
+                        player.setPlaybackSpeed(latestSettings.speed)
+                        holdingSpeed = false
+                    }
                 }
             }
         }.pointerInput(locked, fullScreen, duration, session.id, controlsBlocked) {
@@ -272,28 +299,33 @@ internal fun PlaybackVideo(session: PlaybackSession, model: PlaybackViewModel, f
                     if (axis == 1 && duration > 0) {
                         change.consume()
                         dragging = playbackDragTarget(startPosition, dx, size.width, duration).toFloat() / duration
-                        seekCancelled = startY + dy < size.height * 0.24f
+                        val cancelled = startY + dy < size.height * 0.24f
+                        if (cancelled && !seekCancelled) haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                        seekCancelled = cancelled
                     } else if (axis == 2 && fullScreen) {
                         change.consume(); total -= amount.y / size.height
                         val value = (starting + total * 2).coerceIn(0f, 1f)
                         if (left) activity?.window?.let { window -> window.attributes = window.attributes.apply { screenBrightness = value.coerceAtLeast(0.01f) } }
                         else audio.setStreamVolume(AudioManager.STREAM_MUSIC, (value * maximum).toInt(), 0)
-                        feedback = "${if (left) "亮度" else "音量"} ${(value * 100).toInt()}%"
+                        feedbackLevel = left to value
                     }
                 }
             }
         })
-        if (buffering && error == null) CircularProgressIndicator(Modifier.align(Alignment.Center).size(40.dp), color = Color.White)
-        if (feedback != null) Surface(
-            shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
-            color = Color.Black.copy(alpha = 0.72f),
-            contentColor = Color.White,
-            modifier = Modifier.align(Alignment.Center),
-        ) {
-            Text(feedback!!, Modifier.padding(horizontal = 16.dp, vertical = 10.dp), style = MaterialTheme.typography.labelLarge)
+        if (!locked && buffering && error == null && !fullScreen) {
+            Surface(Modifier.align(Alignment.Center).padding(top = 58.dp), color = playbackTokens().drawer,
+                shape = playbackTokens().capsule, contentColor = Color.White) {
+                Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    PlaybackStageProgress()
+                    Text("画面准备中", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        } else if (buffering && error == null && !locked) {
+            CircularProgressIndicator(Modifier.align(Alignment.Center).size(32.dp), color = Color.White)
         }
         if (!controlsBlocked && (visible || !locked && (error != null || !playing)) && dragging == null && (error == null || locked) && (!ended || locked)) {
-            PlaybackOverlay("${state.anime?.title ?: session.work.title} · ${session.episode.label}", position, duration, playing, locked, fullScreen, dragging,
+            PlaybackOverlay("${state.anime?.title ?: session.work.title} · ${session.episode.label}", position, duration, playing, locked, fullScreen, sliderDrag,
                 togglePlay = { if (player.isPlaying) player.pause() else { if (player.playbackState == Player.STATE_ENDED) player.seekTo(0); player.play() } },
                 seekBack = { seek(-state.settings.skipSeconds * 1000L) }, seekForward = { seek(state.settings.skipSeconds * 1000L) },
                 toggleFullScreen = toggleFullScreen, toggleLock = toggleLock, back = back, episodes = episodes,
@@ -301,15 +333,28 @@ internal fun PlaybackVideo(session: PlaybackSession, model: PlaybackViewModel, f
                 hasNext = !state.busy && session.source == state.source && session.work.id == state.work?.id && com.animeow.app.data.playback.nextPlaybackEpisode(session.episode, state.lines) != null,
                 ratio = { model.settings(state.settings.copy(crop = !state.settings.crop)); resizeMode = if (resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
                     feedback = if (resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT) "适应画面" else "裁剪填充" },
-                drag = { dragging = it }, dragFinished = { dragging?.let { player.seekTo((it * duration).toLong()) }; dragging = null }, speed = state.settings.speed, interaction = interaction)
+                drag = { sliderDrag = it }, dragFinished = {
+                    sliderDrag?.let { player.seekTo((it * duration).toLong()); model.discontinuity(session.id) }
+                    sliderDrag = null
+                }, speed = state.settings.speed,
+                interaction = interaction, buffered = buffered,
+                danmakuEnabled = watchState.settings.enabled,
+                toggleDanmaku = { watch?.let { it.settings(it.state.value.settings.let { value -> value.copy(enabled = !value.enabled) }) } },
+                danmakuSettings = danmakuSettings, quickDanmaku = quickDanmaku, speedSettings = speedSettings,
+            )
         }
+        if (!locked && dragging == null && !controlsBlocked) PlaybackFeedback(
+            if (holdingSpeed) "››  2.0× 倍速播放中" else feedback, feedbackLevel,
+            Modifier.align(Alignment.TopCenter).displayCutoutPadding().padding(top = 10.dp),
+            temporarySpeed = holdingSpeed,
+        )
         if (!locked && dragging != null) {
             val target = (dragging!! * duration).toLong()
             Surface(
                 shape = androidx.compose.foundation.shape.RoundedCornerShape(50),
-                color = if (seekCancelled) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.72f),
+                color = if (seekCancelled) Color(0xEE982F31) else playbackTokens().drawer,
                 contentColor = Color.White,
-                modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp),
+                modifier = Modifier.align(Alignment.TopCenter).displayCutoutPadding().padding(top = 12.dp),
             ) {
                 Text(if (seekCancelled) "松手取消" else "取消跳转", Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.labelMedium)
             }
@@ -324,145 +369,79 @@ internal fun PlaybackVideo(session: PlaybackSession, model: PlaybackViewModel, f
                     preview?.takeIf { kotlin.math.abs(previewTarget - target) < 5000 }?.let {
                         Image(it.asImageBitmap(), "近似目标画面", Modifier.width(160.dp).heightIn(max = 100.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(8.dp)), contentScale = androidx.compose.ui.layout.ContentScale.Fit)
                         Text("近似画面", color = Color.White.copy(alpha = 0.8f), style = MaterialTheme.typography.labelSmall)
-                    } ?: Text(if (previewLoading) "正在读取预览…" else "当前片段暂未取得预览", color = Color.White.copy(alpha = 0.8f), style = MaterialTheme.typography.labelSmall)
-                    Text("${playbackTime(target)} / ${playbackTime(duration)}", color = Color.White, style = MaterialTheme.typography.titleSmall)
+                    }
+                    Text("${playbackTime(target)} / ${playbackTime(duration)}", color = Color.White,
+                        style = MaterialTheme.typography.titleLarge.copy(fontFeatureSettings = PlaybackTabularNumbers))
                     val delta = target - position
                     Text("${if (delta >= 0) "前进" else "后退"} ${playbackTime(kotlin.math.abs(delta))}", color = Color.White)
                     Text(if (seekCancelled) "松手取消" else "松手跳转 · 上滑取消", color = Color.White.copy(alpha = 0.8f), style = MaterialTheme.typography.labelSmall)
                 }
             }
         }
-        if (!locked && ended && error == null) Surface(
-            shape = androidx.compose.foundation.shape.RoundedCornerShape(18.dp),
-            color = Color(0xDD17191F),
-            contentColor = Color.White,
-            border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
-            modifier = Modifier.align(Alignment.Center).padding(16.dp),
-        ) {
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("本集播放结束", style = MaterialTheme.typography.titleSmall)
-                val hasNext = com.animeow.app.data.playback.nextPlaybackEpisode(session.episode, state.lines) != null
-                if (!hasNext) Text("当前线路暂无连续下一集", style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.75f))
-                Row {
-                    if (hasNext) TextButton(onClick = model::nextEpisode) { Text("下一集") }
-                    TextButton(onClick = { player.seekTo(0); player.play() }) { Text("重播") }
-                    TextButton(onClick = episodes) { Text("选集") }
-                    TextButton(onClick = back) { Text("返回") }
+        if (!locked && error != null) {
+            val cached = session.offline
+            PlaybackFailureCard(
+                message = error.orEmpty(), positionKept = (model.checkpointFor(session.id)?.positionMs ?: 0L) > 0L,
+                retryLabel = if (cached) "本地选集与下载" else "重新解析",
+                retry = if (cached) sources else model::retry,
+                switchLabel = if (cached || state.offlineOnly) null else "切换线路", switch = sources,
+                dismiss = back, dismissLabel = "返回", diagnostic = diagnostic,
+                modifier = Modifier.align(Alignment.Center), retryEnabled = !state.busy,
+            )
+        } else if (!locked && state.error != null) {
+            PlaybackFailureCard(
+                message = state.error.orEmpty(), positionKept = (model.checkpointFor(session.id)?.positionMs ?: 0L) > 0L,
+                retryLabel = "切换线路", retry = { model.dismissError(); sources() },
+                switchLabel = null, switch = {},
+                dismiss = model::dismissError, dismissLabel = "关闭", diagnostic = null,
+                modifier = Modifier.align(Alignment.Center),
+            )
+        } else if (!locked && ended) {
+            val next = availableNextEpisode(state, session)
+            PlaybackEndCard(state, next?.label, Modifier.align(Alignment.Center),
+                next = model::nextEpisode, cancelNext = model::cancelAutoNext, undo = model::undo,
+                replay = { model.cancelAutoNext(); player.seekTo(0); player.play() },
+                episodes = { model.cancelAutoNext(); episodes() },
+                back = { model.cancelAutoNext(); back() },
+            )
+        }
+        if (!locked && state.busy) LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PlaybackEndCard(
+    state: PlaybackUiState, nextLabel: String?, modifier: Modifier, next: () -> Unit, cancelNext: () -> Unit,
+    undo: () -> Unit, replay: () -> Unit, episodes: () -> Unit, back: () -> Unit,
+) {
+    val tokens = playbackTokens()
+    Surface(modifier.padding(8.dp).widthIn(max = 392.dp), shape = tokens.card, color = tokens.drawer,
+        contentColor = Color.White, border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f))) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 5.dp),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            if (state.undo != null) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(state.notice.orEmpty(), Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
+                TextButton(onClick = undo) { Text("撤销", color = Color.White) }
+            } else Text("本集播放结束", style = MaterialTheme.typography.titleSmall)
+            Text(nextLabel?.let { "下一集 · $it" } ?: "当前线路暂无连续下一集",
+                maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+            if (nextLabel != null) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)) {
+                Button(onClick = next, enabled = !state.busy, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(state.autoNextSeconds?.let { "立即播放 ($it)" } ?: "立即播放",
+                        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = PlaybackTabularNumbers))
+                }
+                if (state.autoNextSeconds != null) FilledTonalButton(onClick = cancelNext, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("取消连播")
+                }
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterHorizontally)) {
+                listOf("重播本集" to replay, "选集" to episodes, "返回" to back).forEach { (label, action) ->
+                    TextButton(onClick = action, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text(label, color = Color.White)
+                    }
                 }
             }
         }
-        if (!locked) error?.let { message -> Surface(
-            shape = androidx.compose.foundation.shape.RoundedCornerShape(18.dp),
-            color = Color(0xEE17191F),
-            contentColor = Color.White,
-            border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
-            modifier = Modifier.align(Alignment.Center).padding(24.dp),
-        ) {
-            Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(message)
-                Row {
-                    TextButton(onClick = if (session.offline) sources else model::retry, enabled = !state.busy) { Text(if (session.offline) "查看下载" else "重新解析") }
-                    if (!state.offlineOnly) TextButton(onClick = sources) { Text("换线路") }
-                    TextButton(onClick = back) { Text("返回") }
-                }
-            }
-        } }
-        if (!locked && error == null) state.error?.let { message -> Surface(
-            shape = androidx.compose.foundation.shape.RoundedCornerShape(18.dp),
-            color = Color(0xEE17191F),
-            contentColor = Color.White,
-            border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
-            modifier = Modifier.align(Alignment.Center).padding(24.dp),
-        ) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(message)
-                Text("当前播放已保留", style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.75f))
-                Row { TextButton(onClick = { model.dismissError(); sources() }) { Text("选择其他来源") }; TextButton(onClick = model::dismissError) { Text("关闭") } }
-            }
-        } }
-        if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter))
-    }
-}
-
-@Composable
-@OptIn(ExperimentalMaterial3Api::class)
-internal fun PlaybackOverlay(title: String, position: Long, duration: Long, playing: Boolean, locked: Boolean,
-    fullScreen: Boolean, dragging: Float?, togglePlay: () -> Unit, seekBack: () -> Unit, seekForward: () -> Unit,
-    toggleFullScreen: () -> Unit, toggleLock: () -> Unit, back: () -> Unit, episodes: () -> Unit,
-    sources: () -> Unit, settings: () -> Unit, next: () -> Unit, hasNext: Boolean, ratio: () -> Unit,
-    drag: (Float) -> Unit, dragFinished: () -> Unit, speed: Float = 1f, interaction: () -> Unit = {}) {
-    Box(Modifier.fillMaxSize().then(if (fullScreen) Modifier.displayCutoutPadding().navigationBarsPadding() else Modifier)) {
-        if (locked) {
-            Surface(
-                onClick = toggleLock,
-                shape = androidx.compose.foundation.shape.RoundedCornerShape(50),
-                color = Color.Black.copy(alpha = 0.58f),
-                contentColor = Color.White,
-                border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
-                modifier = Modifier.align(Alignment.CenterEnd).padding(12.dp).heightIn(min = 48.dp).semantics { contentDescription = "解锁触控" },
-            ) {
-                Row(
-                    Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    com.animeow.app.ui.icons.AppIcon(AppIcons.Unlock, null, tint = Color.White, modifier = Modifier.size(18.dp))
-                    Text("解锁触控", color = Color.White, style = MaterialTheme.typography.labelLarge)
-                }
-            }
-        } else {
-            Box(Modifier.fillMaxWidth().height(112.dp).align(Alignment.TopCenter)
-                .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.82f), Color.Transparent))))
-            Row(Modifier.fillMaxWidth().align(Alignment.TopCenter).padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                PlayerIcon(AppIcons.Back, if (fullScreen) "退出全屏" else "返回详情", back)
-                Text(title, Modifier.weight(1f), color = Color.White, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                TextButton(onClick = interaction) { Text("弹幕／评论", color = Color.White) }
-                PlayerIcon(AppIcons.Lock, "锁定触控", toggleLock)
-                PlayerIcon(MediaR.drawable.exo_ic_settings, "播放设置", settings)
-            }
-            Row(Modifier.align(Alignment.Center), horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
-                PlayerIcon(MediaR.drawable.exo_icon_rewind, "后退", seekBack)
-                PlayerIcon(if (playing) MediaR.drawable.exo_icon_pause else MediaR.drawable.exo_icon_play, if (playing) "暂停" else "播放", togglePlay, Modifier.size(64.dp))
-                PlayerIcon(MediaR.drawable.exo_icon_fastforward, "快进", seekForward)
-            }
-            Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.88f))))) {
-                Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(playbackTime(dragging?.let { (it * duration).toLong() } ?: position), color = Color.White, style = MaterialTheme.typography.labelSmall)
-                    Slider(value = dragging ?: if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f,
-                        onValueChange = drag, onValueChangeFinished = dragFinished, enabled = duration > 0,
-                        thumb = { Box(Modifier.size(10.dp).background(Color.White, androidx.compose.foundation.shape.CircleShape)) },
-                        track = { sliderState -> SliderDefaults.Track(sliderState, Modifier.height(3.dp),
-                            colors = SliderDefaults.colors(activeTrackColor = Color.White, inactiveTrackColor = Color.White.copy(alpha = 0.35f)),
-                            thumbTrackGapSize = 0.dp, drawStopIndicator = null) },
-                        colors = SliderDefaults.colors(activeTrackColor = Color.White, inactiveTrackColor = Color.White.copy(alpha = 0.35f)),
-                        modifier = Modifier.weight(1f).padding(horizontal = 8.dp).height(32.dp).semantics { contentDescription = "播放进度" })
-                    Text(playbackTime(duration), color = Color.White, style = MaterialTheme.typography.labelSmall)
-                }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    PlayerIcon(MediaR.drawable.exo_icon_next, "下一集", next, enabled = hasNext)
-                    TextButton(onClick = episodes) { Text("选集", color = Color.White) }
-                    TextButton(onClick = sources) { Text("线路", color = Color.White) }
-                    TextButton(onClick = settings) { Text("${speed}×", color = Color.White, maxLines = 1) }
-                    Spacer(Modifier.weight(1f))
-                    if (fullScreen) PlayerIcon(AppIcons.Crop, "切换画面比例", ratio)
-                    PlayerIcon(if (fullScreen) MediaR.drawable.exo_icon_fullscreen_exit else MediaR.drawable.exo_icon_fullscreen_enter, if (fullScreen) "退出全屏" else "全屏", toggleFullScreen)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun PlayerIcon(icon: Int, label: String, action: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
-    IconButton(onClick = action, enabled = enabled, modifier = modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
-        Icon(painterResource(icon), label, tint = if (enabled) Color.White else Color.Gray)
-    }
-}
-
-@Composable
-private fun PlayerIcon(icon: IconGlyph, label: String, action: () -> Unit, modifier: Modifier = Modifier) {
-    IconButton(onClick = action, modifier = modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
-        com.animeow.app.ui.icons.AppIcon(icon, label, tint = Color.White)
     }
 }

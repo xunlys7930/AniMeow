@@ -37,7 +37,8 @@ internal fun ProgressEditorCard(
                     modifier = Modifier.fillMaxWidth())
             }
             BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val stacked = maxWidth < 300.dp || LocalDensity.current.fontScale > 1.2f
+                val minimumFieldWidth = 132.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+                val stacked = maxWidth < minimumFieldWidth * 2 + 10.dp
                 if (stacked) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         EpisodeCountField(watchedEpisodes, "已看集数", onWatchedChanged, Modifier.fillMaxWidth())

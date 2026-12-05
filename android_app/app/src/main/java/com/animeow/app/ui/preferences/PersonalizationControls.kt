@@ -48,8 +48,9 @@ internal fun AppearanceSuitePicker(settings: AppearanceSettings, onSelect: (Appe
 
 @Composable
 private fun AppearanceSuiteMiniature(settings: AppearanceSettings) {
-    val dark = settings.themeMode == ThemeMode.DARK
-    val paper = if (dark) Color(0xFF182334) else Color(0xFFF5F4EF)
+    val customBg = settings.backgroundColor?.let { Color(it.toInt()) }
+    val dark = customBg?.let { it.red * 0.299f + it.green * 0.587f + it.blue * 0.114f < 0.5f } ?: (settings.themeMode == ThemeMode.DARK)
+    val paper = customBg ?: if (dark) Color(0xFF182334) else Color(0xFFF5F4EF)
     val foreground = if (dark) Color.White else Color(0xFF31453F)
     val palette = listOf(Color(settings.accentColor!!)) + settings.accentGradient.colors.map { Color(it) }
     val brush = if (settings.accentGradient.mode == AccentMode.SOLID) SolidColor(palette.first()) else Brush.linearGradient(palette)
@@ -180,7 +181,7 @@ internal fun SearchableSetting(
         shape = MaterialTheme.shapes.medium,
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (highlighted) Text("搜索定位 · $title", style = MaterialTheme.typography.labelLarge)
+            if (highlighted) Text("请在下方操作 · $title", style = MaterialTheme.typography.labelLarge)
             content()
         }
     }

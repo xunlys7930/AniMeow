@@ -101,4 +101,39 @@ class CustomModelConnectionTest {
         store.clear()
         assertTrue(preferences.all.isEmpty())
     }
+
+    @Test fun apiKeyValidationRejectsNonAsciiAndDoesNotEchoSecret() {
+        assertEquals("sk-abc123_XYZ-01", validateCustomModelApiKey("  sk-abc123_XYZ-01 \n"))
+        assertTrue(isValidCustomModelApiKeyInput(""))
+        assertTrue(isValidCustomModelApiKeyInput("sk-abc123_XYZ-01"))
+        assertFalse(isValidCustomModelApiKeyInput("你看到的这个界面是 Windows 恢复环境"))
+        assertFalse(isValidCustomModelApiKeyInput("sk-abc 123"))
+
+        val pastedChinese = "你看到的这个界面是 Windows 恢复环境"
+        val err = assertThrows(IllegalArgumentException::class.java) {
+            validateCustomModelApiKey(pastedChinese)
+        }
+        assertFalse(err.message.orEmpty().contains("Windows"))
+        assertFalse(err.message.orEmpty().contains("恢复环境"))
+
+        val bearerErr = assertThrows(IllegalArgumentException::class.java) {
+            validateCustomModelApiKey("Bearer sk-test123")
+        }
+        assertFalse(bearerErr.message.orEmpty().contains("sk-test123"))
+    }
+
+    @Test fun redactAndFetchModelsPreventHeaderLeakOnPastedText() = runBlocking {
+        val rawHeaderError = "Unexpected char 0x4f60 at 7 in Authorization value: Bearer 你看到的这个界面\n第二行"
+        val redacted = com.animeow.app.data.agent.llm.redactSensitiveText(rawHeaderError, emptyList())
+        assertFalse(redacted.contains("你看到的这个界面"))
+        assertTrue(redacted.contains("[已隐藏]"))
+
+        val context = RuntimeEnvironment.getApplication()
+        val prefs = com.animeow.app.data.agent.llm.AgentSettingsPreferences(context)
+        val failure = runCatching {
+            prefs.fetchModels("https://api.deepseek.com", "你看到的这个界面\n第二行")
+        }.exceptionOrNull()
+        assertTrue(failure is IllegalArgumentException)
+        assertFalse(failure?.message.orEmpty().contains("你看到的这个界面"))
+    }
 }

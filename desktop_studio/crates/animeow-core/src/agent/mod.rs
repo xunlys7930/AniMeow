@@ -1,11 +1,18 @@
+mod catalog_batch_search;
+mod catalog_ratings;
+mod catalog_relations;
+pub mod context_budget;
+pub mod file_import;
 pub mod knowledge;
 pub mod llm_client;
 pub mod mcp;
 pub mod orchestrator;
+pub mod personas;
 pub mod prompt;
 pub mod providers;
 pub mod registry;
 pub mod storage;
+pub mod tool_parallel;
 pub mod tools_read;
 pub mod tools_ui;
 pub mod tools_web;
@@ -18,6 +25,10 @@ pub use mcp::{
     wrap_untrusted_mcp_output,
 };
 pub use orchestrator::{compact_session_context, run_agent_turn, AgentRuntimeHandles};
+pub use personas::{
+    delete_persona, generate_persona_card_draft, get_persona, is_builtin_persona_id,
+    list_personas, resolve_effective_persona, save_persona, ResolvedPersona,
+};
 pub use providers::{list_provider_presets, normalize_base_url};
 pub use storage::{
     append_assistant_version, clear_session_messages, create_session, delete_mcp_server,

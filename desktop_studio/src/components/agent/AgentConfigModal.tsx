@@ -10,18 +10,23 @@ import {
   IconSpark,
   IconWarning
 } from './AgentIcons'
+import { AgentPersonaManager } from './AgentPersonaManager'
+import { AgentStarterPromptEditor } from './AgentStarterPromptEditor'
 import type {
   AgentDiagnosticError,
   AgentMcpServerConfig,
   AgentMcpTestResult,
   AgentMemory,
   AgentMemoryDraft,
+  AgentPersona,
+  AgentPersonaMode,
   AgentPolicyConfig,
   AgentProbeResult,
   AgentProfile,
   AgentProviderPreset,
   AgentRemoteModelInfo,
-  AgentSlashCommand
+  AgentSlashCommand,
+  AgentStarterPrompt
 } from '../../types'
 
 export type AgentConfigTab = 'models' | 'policy' | 'memory' | 'commands' | 'mcp'
@@ -29,6 +34,7 @@ export type AgentConfigTab = 'models' | 'policy' | 'memory' | 'commands' | 'mcp'
 interface AgentConfigModalProps {
   open: boolean
   initialTab?: AgentConfigTab
+  initialStarterMode?: AgentPersonaMode
   onClose: () => void
   onChanged: () => void
   onToast?: (msg: string) => void
@@ -110,6 +116,7 @@ const TOOL_SCOPE_OPTIONS: { id: string; label: string }[] = [
 export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   open,
   initialTab = 'models',
+  initialStarterMode = 'assistant_roleplay',
   onClose,
   onChanged,
   onToast
@@ -126,6 +133,7 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [providers, setProviders] = useState<AgentProviderPreset[]>([])
   const [profiles, setProfiles] = useState<AgentProfile[]>([])
   const [policy, setPolicy] = useState<AgentPolicyConfig | null>(null)
+  const [personas, setPersonas] = useState<AgentPersona[]>([])
   const [savedPolicyJson, setSavedPolicyJson] = useState<string>('')
   const [memories, setMemories] = useState<AgentMemory[]>([])
   const [commands, setCommands] = useState<AgentSlashCommand[]>([])
@@ -141,8 +149,8 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [savedKeyHint, setSavedKeyHint] = useState<string | null>(null)
   const [modelName, setModelName] = useState('deepseek-flash')
   const [temperature, setTemperature] = useState(0.4)
-  const [maxSteps, setMaxSteps] = useState(8)
-  const [maxTurnTokens, setMaxTurnTokens] = useState(60000)
+  const [maxSteps, setMaxSteps] = useState(16)
+  const [maxTurnTokens, setMaxTurnTokens] = useState(120000)
   const [supportsTools, setSupportsTools] = useState(true)
   const [supportsReasoning, setSupportsReasoning] = useState(false)
   const [enableWebSearch, setEnableWebSearch] = useState(false)
@@ -214,8 +222,8 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     setFetchedModels([])
     setIsDefault(existingProfiles.length === 0)
     setTemperature(0.4)
-    setMaxSteps(8)
-    setMaxTurnTokens(60000)
+    setMaxSteps(16)
+    setMaxTurnTokens(120000)
     setSupportsTools(true)
     setSupportsReasoning(false)
     setEnableWebSearch(false)
@@ -236,10 +244,11 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
 
   const loadAll = async (resetToNew = false) => {
     try {
-      const [prov, profs, pol, mems, cmds, mcps] = await Promise.all([
+      const [prov, profs, pol, pers, mems, cmds, mcps] = await Promise.all([
         studioApi.agentListProviders(),
         studioApi.agentListProfiles(),
         studioApi.agentGetPolicy(),
+        studioApi.agentListPersonas(),
         studioApi.agentListMemories(),
         studioApi.agentListCommands(),
         studioApi.agentMcpList()
@@ -247,6 +256,7 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       setProviders(prov)
       setProfiles(profs)
       setPolicy(pol)
+      setPersonas(pers)
       setSavedPolicyJson(JSON.stringify(pol))
       setMemories(mems)
       setCommands(cmds)
@@ -492,6 +502,82 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       onToast?.('智能体策略与人设已保存')
     } catch (e) {
       onToast?.(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  const handlePersistDefaultPersona = async (
+    personaId: string,
+    opts?: { toastMessage?: string }
+  ): Promise<boolean> => {
+    if (!policy) return false
+    const hasOtherUnsaved = Boolean(savedPolicyJson && JSON.stringify(policy) !== savedPolicyJson)
+    let baseToSave: AgentPolicyConfig = policy
+    if (hasOtherUnsaved && savedPolicyJson) {
+      try {
+        baseToSave = JSON.parse(savedPolicyJson) as AgentPolicyConfig
+      } catch (err) {
+        console.warn('[AgentConfigModal] 解析已保存策略快照失败，回退使用当前策略:', err)
+      }
+    }
+    try {
+      const saved = await studioApi.agentSavePolicy({ ...baseToSave, personaId })
+      setSavedPolicyJson(JSON.stringify(saved))
+      setPolicy((prev) => (!prev || !hasOtherUnsaved ? saved : { ...prev, personaId: saved.personaId }))
+      onChanged()
+      if (opts?.toastMessage) {
+        onToast?.(opts.toastMessage)
+      }
+      return true
+    } catch (e) {
+      onToast?.(e instanceof Error ? e.message : String(e))
+      return false
+    }
+  }
+
+  const handlePersistStarterPrompts = async (
+    mode: AgentPersonaMode,
+    items: AgentStarterPrompt[] | null,
+    toastMessage: string
+  ): Promise<boolean> => {
+    if (!policy) return false
+    const hasOtherUnsaved = Boolean(savedPolicyJson && JSON.stringify(policy) !== savedPolicyJson)
+    let baseToSave: AgentPolicyConfig = policy
+    if (hasOtherUnsaved && savedPolicyJson) {
+      try {
+        baseToSave = JSON.parse(savedPolicyJson) as AgentPolicyConfig
+      } catch (err) {
+        console.warn('[AgentConfigModal] 解析已保存策略快照失败，回退使用当前策略:', err)
+      }
+    }
+    const patch =
+      mode === 'pure_roleplay'
+        ? { roleplayStarterPrompts: items }
+        : { assistantStarterPrompts: items }
+    try {
+      const saved = await studioApi.agentSavePolicy({ ...baseToSave, ...patch })
+      setSavedPolicyJson(JSON.stringify(saved))
+      setPolicy((prev) => (!prev || !hasOtherUnsaved ? saved : { ...prev, ...patch }))
+      onChanged()
+      onToast?.(toastMessage)
+      return true
+    } catch (e) {
+      onToast?.(e instanceof Error ? e.message : String(e))
+      return false
+    }
+  }
+
+  const handleSyncDefaultPersonaAfterDelete = async (deletedId: string) => {
+    if (!policy) return
+    const hasOtherUnsaved = Boolean(savedPolicyJson && JSON.stringify(policy) !== savedPolicyJson)
+    try {
+      const freshPolicy = await studioApi.agentGetPolicy()
+      setSavedPolicyJson(JSON.stringify(freshPolicy))
+      setPolicy((prev) => {
+        if (!prev || !hasOtherUnsaved) return freshPolicy
+        return prev.personaId === deletedId ? { ...prev, personaId: freshPolicy.personaId } : prev
+      })
+    } catch (err) {
+      console.warn('[AgentConfigModal] 删除人设后同步默认人设失败:', err)
     }
   }
 
@@ -1191,9 +1277,9 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                     <input
                       type="number"
                       min={2}
-                      max={12}
+                      max={24}
                       value={maxSteps}
-                      onChange={(e) => setMaxSteps(Number(e.target.value) || 8)}
+                      onChange={(e) => setMaxSteps(Number(e.target.value) || 16)}
                     />
                   </label>
                   <label>
@@ -1204,7 +1290,7 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                       max={300000}
                       step={10000}
                       value={maxTurnTokens}
-                      onChange={(e) => setMaxTurnTokens(Number(e.target.value) || 60000)}
+                      onChange={(e) => setMaxTurnTokens(Number(e.target.value) || 120000)}
                     />
                   </label>
                 </div>
@@ -1348,54 +1434,70 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                 ))}
               </div>
 
-              <div className="agent-persona-custom-box">
-                <div className="agent-rail-head">
-                  <div className="agent-section-label" style={{ margin: 0 }}>
-                    {policy.personaId === 'custom'
-                      ? '编写你的专属人设（怎么称呼你、什么性格、怎么说话）'
-                      : '补充个人要求（选填 · 例如怎么称呼你、偏好的回答方式）'}
+              {policy.personaId === 'custom' && (
+                <div className="agent-persona-custom-box">
+                  <div className="agent-rail-head">
+                    <div className="agent-section-label" style={{ margin: 0 }}>
+                      编写你的专属人设（仅在选择「自定义人设」时生效，与预设人设和独立角色卡完全隔离）
+                    </div>
+                    {policy.customInstructions.trim() && (
+                      <button
+                        type="button"
+                        className="agent-link-btn"
+                        onClick={() => setPolicy({ ...policy, customInstructions: '' })}
+                      >
+                        清空内容
+                      </button>
+                    )}
                   </div>
-                  {policy.customInstructions.trim() && (
-                    <button
-                      type="button"
-                      className="agent-link-btn"
-                      onClick={() => setPolicy({ ...policy, customInstructions: '' })}
-                    >
-                      清空内容
-                    </button>
-                  )}
+                  <div className="agent-model-chips">
+                    <span className="agent-muted">快速套用模板：</span>
+                    {CUSTOM_PERSONA_TEMPLATES.map((tpl) => (
+                      <button
+                        key={tpl.label}
+                        type="button"
+                        className="agent-chip-btn"
+                        onClick={() =>
+                          setPolicy({
+                            ...policy,
+                            personaId: 'custom',
+                            customInstructions: tpl.text
+                          })
+                        }
+                      >
+                        {tpl.label}
+                      </button>
+                    ))}
+                  </div>
+                  <textarea
+                    className="agent-textarea"
+                    rows={4}
+                    value={policy.customInstructions}
+                    onChange={(e) => setPolicy({ ...policy, customInstructions: e.target.value })}
+                    placeholder="写下你想要的助手人设，例如：叫我阿喵；像多年一起追番的老友一样聊天，点评动画时重点聊分镜和配乐，说话自然简短，不要套话。"
+                  />
                 </div>
-                <div className="agent-model-chips">
-                  <span className="agent-muted">快速套用模板：</span>
-                  {CUSTOM_PERSONA_TEMPLATES.map((tpl) => (
-                    <button
-                      key={tpl.label}
-                      type="button"
-                      className="agent-chip-btn"
-                      onClick={() =>
-                        setPolicy({
-                          ...policy,
-                          personaId: 'custom',
-                          customInstructions: tpl.text
-                        })
-                      }
-                    >
-                      {tpl.label}
-                    </button>
-                  ))}
-                </div>
-                <textarea
-                  className="agent-textarea"
-                  rows={4}
-                  value={policy.customInstructions}
-                  onChange={(e) => setPolicy({ ...policy, customInstructions: e.target.value })}
-                  placeholder={
-                    policy.personaId === 'custom'
-                      ? '写下你想要的助手人设，例如：叫我阿喵；像多年一起追番的老友一样聊天，点评动画时重点聊分镜和配乐，说话自然简短，不要套话。'
-                      : '选填：想额外叮嘱助手什么？比如怎么称呼你、回答尽量简洁还是详细、点评时更关注剧情还是画风。'
-                  }
-                />
-              </div>
+              )}
+
+              <AgentPersonaManager
+                policy={policy}
+                setPolicy={setPolicy}
+                personas={personas}
+                onPersonasReloaded={(list) => {
+                  setPersonas(list)
+                  onChanged()
+                }}
+                onSetDefaultPersona={handlePersistDefaultPersona}
+                onSyncDefaultPersonaAfterDelete={handleSyncDefaultPersonaAfterDelete}
+                onToast={(m) => onToast?.(m)}
+              />
+
+              <AgentStarterPromptEditor
+                policy={policy}
+                initialMode={initialStarterMode}
+                onSaveStarterPrompts={handlePersistStarterPrompts}
+                onToast={(m) => onToast?.(m)}
+              />
 
               <div className="agent-section-label">2. 改动数据时的确认与自动审批方式</div>
               <div className="agent-trust-grid">
@@ -1592,15 +1694,15 @@ export const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
                 <summary>高级设置：长对话自动整理前文（聊很久也不会忘事或超额）</summary>
                 <div className="agent-form-grid" style={{ marginTop: 10 }}>
                   <label>
-                    <span>对话多长后自动整理前文（Token，默认 32000）</span>
+                    <span>对话多长后自动整理前文（Token，默认 80000）</span>
                     <input
                       type="number"
                       min={8000}
-                      max={200000}
+                      max={300000}
                       step={4000}
                       value={policy.autoCompactTokens}
                       onChange={(e) =>
-                        setPolicy({ ...policy, autoCompactTokens: Number(e.target.value) || 32000 })
+                        setPolicy({ ...policy, autoCompactTokens: Number(e.target.value) || 80000 })
                       }
                     />
                   </label>

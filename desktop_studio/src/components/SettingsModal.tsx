@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { formatBytes, STUDIO_DESKTOP_VERSION, studioApi } from '../api'
 import type { DesktopUpdaterController } from '../hooks/useDesktopUpdater'
+import { useModalFocusRestore } from '../hooks/useModalFocusRestore'
 import { DesktopUpdateCard } from './DesktopUpdateCard'
 import { FEEDBACK_QQ_GROUP_NAME, FEEDBACK_QQ_GROUP_NUMBER } from './FeedbackModal'
 import { LoadingSpinner } from './LoadingIndicator'
@@ -8,6 +9,7 @@ import { useStudioDialog } from './StudioDialog'
 import { StudioSelect } from './StudioSelect'
 import type {
   CoverBaselineStats,
+  CoverCacheStats,
   CoverStoragePolicy,
   CuratorSubView,
   DataDirInfo,
@@ -100,14 +102,42 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [section, setSection] = useState<SettingsSection>(initialSection ?? 'appearance')
   const [dataInfo, setDataInfo] = useState<DataDirInfo | null>(null)
   const [coverStats, setCoverStats] = useState<CoverBaselineStats | null>(null)
+  const [coverCacheStats, setCoverCacheStats] = useState<CoverCacheStats | null>(null)
   const [cleaningCovers, setCleaningCovers] = useState(false)
+  const [clearingCache, setClearingCache] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [autostartEnabled, setAutostartEnabled] = useState<boolean>(false)
+  const modalRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     if (!open) return
-    studioApi.getCoverBaselineStats().then(setCoverStats).catch(() => {})
+    studioApi
+      .getCoverBaselineStats()
+      .then(setCoverStats)
+      .catch((err) => console.warn('[SettingsModal] 读取封面基线统计失败:', err))
+    studioApi
+      .getCoverCacheStats()
+      .then(setCoverCacheStats)
+      .catch((err) => console.warn('[SettingsModal] 读取封面加载缓存统计失败:', err))
   }, [open, section])
+
+  const handleClearCoverCache = async () => {
+    if (clearingCache) return
+    setClearingCache(true)
+    try {
+      const res = await studioApi.clearCoverCache()
+      flashNotice(res.message)
+      const next = await studioApi.getCoverCacheStats().catch((err) => {
+        console.warn('[SettingsModal] 刷新封面加载缓存统计失败:', err)
+        return null
+      })
+      if (next) setCoverCacheStats(next)
+    } catch (e) {
+      flashNotice(`清空失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setClearingCache(false)
+    }
+  }
 
   const handleCleanupOrphanCovers = async () => {
     if (cleaningCovers) return
@@ -191,6 +221,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     return () => window.removeEventListener('keydown', handleRecord, true)
   }, [open, recordingAction, settings.shortcuts, onChange])
 
+  useModalFocusRestore(open, modalRef, {
+    onEscape: recordingAction ? undefined : onClose
+  })
+
   if (!open) return null
 
   const currentTheme = themes.find((t) => t.id === settings.theme) ?? themes[0]
@@ -221,6 +255,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onClick={onClose}
     >
       <div
+        ref={modalRef}
+        tabIndex={-1}
         className="settings-modal"
         style={{
           transform: modalMoved ? `translate(${modalOffset.x}px, ${modalOffset.y}px)` : undefined
@@ -895,8 +931,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             : ''}
                         </div>
                       )}
+                      {coverCacheStats && (
+                        <div className="settings-row-hint" style={{ marginTop: 4 }}>
+                          封面与头像加载缓存：{coverCacheStats.fileCount} 张（占用{' '}
+                          {formatBytes(coverCacheStats.totalBytes)}，上限{' '}
+                          {formatBytes(coverCacheStats.maxBytes)} · 清空不影响手传图片）
+                        </div>
+                      )}
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                      {coverCacheStats && coverCacheStats.fileCount > 0 && (
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={clearingCache}
+                          onClick={handleClearCoverCache}
+                        >
+                          {clearingCache ? '清空中…' : '清空加载缓存'}
+                        </button>
+                      )}
                       {coverStats && coverStats.orphanFileCount > 0 && (
                         <button
                           type="button"

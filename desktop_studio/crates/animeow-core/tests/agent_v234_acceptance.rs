@@ -679,7 +679,7 @@ async fn f_same_turn_allows_multiple_proposals_and_runtime_stats_works() {
             context_chip: None,
             current_settings: None,
             regenerate_message_id: None,
-            session_autopilot: false,
+            session_autopilot: false, attached_file: None,
         },
         CancellationToken::new(),
         |_| {},

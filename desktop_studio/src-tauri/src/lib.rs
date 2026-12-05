@@ -1,59 +1,69 @@
+mod agent_session_commands;
+mod taxonomy_commands;
+mod canvas_commands;
+mod playback_commands;
+mod duplicate_commands;
+mod series_commands;
+mod character_commands;
+mod agent_import_commands;
+mod agent_proposal_commands;
+#[cfg(windows)]
+mod local_cast;
 use animeow_core::agent::{
-    cleanup_orphan_native_covers, clear_session_messages as agent_clear_session_core,
-    collect_verify_job_bindable_entries, commit_mcp_call_proposal,
-    commit_proposal as agent_commit_proposal_core,
-    commit_proposals_batch as agent_commit_proposals_batch_core, compact_session_context,
+    cleanup_orphan_native_covers,
+    collect_verify_job_bindable_entries, compact_session_context,
     compute_cover_baseline_stats, create_bulk_bind_proposal,
-    create_session as agent_create_session_core, delete_mcp_server as agent_delete_mcp_core,
+     delete_mcp_server as agent_delete_mcp_core,
     delete_memory as agent_delete_memory_core, delete_profile as agent_delete_profile_core,
-    delete_session as agent_delete_session_core,
     delete_slash_command as agent_delete_slash_command_core, draft_memories_from_library,
-    export_session_feedback_diagnostics, export_session_markdown, export_session_trajectory,
-    fetch_provider_models, fork_session_from_message as agent_fork_session_core,
+    export_session_feedback_diagnostics,  export_session_trajectory,
+    fetch_provider_models,
     get_policy_config as agent_get_policy_core, get_verify_job_detail,
-    invalidate_pending_proposals_on_overwrite, list_mcp_servers as agent_list_mcp_core,
-    list_memories as agent_list_memories_core, list_profiles as agent_list_profiles_core,
-    list_provider_presets, list_session_verify_jobs, list_sessions as agent_list_sessions_core,
+    invalidate_pending_proposals_on_overwrite, is_verify_item_already_bound,
+    list_mcp_servers as agent_list_mcp_core,
+    list_memories as agent_list_memories_core, list_personas as agent_list_personas_core,
+    list_profiles as agent_list_profiles_core, save_persona as agent_save_persona_core,
+    delete_persona as agent_delete_persona_core, generate_persona_card_draft,
+    list_provider_presets, list_session_verify_jobs,
     list_slash_commands as agent_list_commands_core, load_mcp_auth_token,
-    load_proposal as agent_load_proposal_core, load_session_messages as agent_load_messages_core,
-    load_session_proposals as agent_load_proposals_core, load_session_trajectory,
+     load_session_trajectory,
     parse_mcp_servers_json_snippet, probe_agent_profile, read_tool_artifact,
-    recover_proposal_writes, rehydrate_single_work_direct, reject_proposal as agent_reject_proposal_core,
-    resolve_verify_job_item_decision, revert_proposal as agent_revert_proposal_core,
-    revert_proposals_batch as agent_revert_proposals_batch_core, run_agent_turn,
+     rehydrate_single_work_direct, resolve_verify_job_item_decision,
+    run_agent_turn,
     run_verify_job_batch, save_filter_snapshot, save_mcp_server as agent_save_mcp_core,
     save_policy_config as agent_save_policy_core, save_profile as agent_save_profile_core,
     save_slash_command as agent_save_command_core,
     storage::{load_library_result, load_profile_api_key, update_profile_probe},
     tools_read::library_item_summary,
-    switch_message_version as agent_switch_version_core, test_and_list_mcp_tools,
-    truncate_session_from_message, update_mcp_server_status, update_session_meta,
-    upsert_memory as agent_upsert_memory_core, AgentMemory, AgentMessage, AgentPolicyConfig,
-    AgentProfile, AgentProposal, AgentRuntimeHandles, AgentSession, AgentSlashCommand,
-    AgentTrajectorySummary, BatchProposalCommitResult, BatchProposalRevertResult,
+     test_and_list_mcp_tools,
+     update_mcp_server_status,
+    upsert_memory as agent_upsert_memory_core, AgentMemory,  AgentPolicyConfig,
+    AgentProfile,  AgentRuntimeHandles,  AgentSlashCommand,
+    AgentTrajectorySummary,
     CoverBaselineStats, FetchModelsResult, McpServerConfig, McpTestResult,
-    OrphanCoverCleanupResult, ProbeResult, ProposalApplyResult, ProviderPreset,
+    OrphanCoverCleanupResult, ProbeResult, ProviderPreset,
     SaveAgentProfileInput, SaveMcpServerInput, SendAgentMessageInput, VerifyJobDetail,
     VerifyJobSummary,
 };
 use animeow_core::backup::{
     export_native_backup, export_native_backup_with_options, inspect_native_backup,
-    load_desktop_settings, restore_native_backup, save_desktop_settings, BackupPaths,
-    BackupSummary, RestoreResult, RestoreSelection, RestoreStrategy,
+    load_desktop_settings, restore_native_backup_with_decisions, save_desktop_settings,
+    BackupPaths, BackupSummary, RestoreResult, RestoreSelection, RestoreStrategy,
 };
+use animeow_core::merger::MergeItemDecision;
 use animeow_core::cloud::{
     bangumi_apply_pull_to_local, bangumi_complete_oauth, bangumi_preview_diff,
     bangumi_push_local_anime, bangumi_start_authorize, bangumi_unbind_account,
     cloud_delete_backup, cloud_download_backup_to_staging,
     cloud_list_backups, cloud_login_device, cloud_login_password, cloud_publish_review_post,
     cloud_refresh_session_profile, cloud_register_account, cloud_upload_backup_file,
-    fetch_bangumi_calendar, fetch_discovery_feed, fetch_playback_episodes, fetch_playback_sources,
-    fetch_work_characters_via_server_first, load_cloud_endpoint_config, lookup_dlsite_audio_catalog,
-    resolve_playback_stream, save_cloud_endpoint_config, search_bangumi_via_server_first,
-    search_characters_via_server_first, search_playback_works, search_vndb_and_cloud_games,
+    fetch_bangumi_calendar, fetch_discovery_feed,
+    load_cloud_endpoint_config, lookup_dlsite_audio_catalog,
+    save_cloud_endpoint_config, search_bangumi_via_server_first,
+    search_vndb_and_cloud_games,
     BangumiAuthorizeStart, BangumiCalendarResponse, BangumiDiffRow, CloudBackupRow,
     CloudEndpointConfig, CommunityPublishResult, DiscoveryFeedRequest,
-    DiscoveryPage, PlaybackLine, PlaybackSource, PlaybackWork, RemoteCharacterHit,
+    DiscoveryPage,
 };
 use animeow_core::companion_ext::{
     bind_game_launcher, delete_local_capture, export_curator_csv, list_game_launchers,
@@ -61,6 +71,7 @@ use animeow_core::companion_ext::{
     save_tier_entry, scan_external_players, soft_delete_curator_item, ExternalPlayerDetection,
     LocalCaptureRow, TierListEntry, WorkReferenceBundle,
 };
+use animeow_core::cover_cache::{CoverCacheClearResult, CoverCacheStats};
 use animeow_core::dpapi::{
     clear_cloud_session, ensure_device_registration_id, load_cloud_session,
     PublicCloudSessionInfo,
@@ -68,7 +79,7 @@ use animeow_core::dpapi::{
 use animeow_core::legacy::{
     discover_legacy_electron_data, import_legacy_electron_copy, LegacyDiscovery, LegacyImportReport,
 };
-use animeow_core::media_server::{LocalMediaServer, LocalPlaybackTicket, RemoteStreamTicket};
+use animeow_core::media_server::{LocalMediaServer, LocalPlaybackTicket};
 use animeow_core::repository::external_binding::{
     normalize_external_id, update_work_external_binding, BindingMode, ExternalBindingRequest, ExternalSource,
 };
@@ -77,20 +88,22 @@ use animeow_core::repository::{
     query_curator_items, update_curator_cell, CellPatch, CuratorItem, VaultFileRow, VaultRootRow,
 };
 use animeow_core::schema::{init_local_db, init_sync_db};
+use animeow_core::watch_records::{
+    backfill_watch_records, change_watch_record_date, delete_watch_record, list_watch_records,
+    undo_backfill_watch_records, BackfillWatchRecordsInput, BackfillWatchRecordsResult,
+    ChangeWatchRecordDateInput, UndoBackfillWatchRecordsInput, WatchRecordRow,
+};
 use animeow_core::studio_features::{
-    batch_assign_series, batch_delete_characters, create_curator_item, delete_character,
-    delete_character_relation, delete_series, delete_tag, import_works_from_csv,
-    link_character_work, link_character_work_from_catalog, list_characters_manage, list_play_sessions, list_series_manage,
-    list_tags_manage, list_work_characters, load_canvas_custom_state, merge_duplicate_group,
-    merge_series, merge_tags, preview_backup_diff, purge_trash_items, purge_unused_tags,
-    query_duplicate_groups, query_series_suggestions, query_trash_items, query_universe_graph,
-    record_play_session, remove_member_from_series, rename_series, rename_tag, restore_trash_items,
-    save_canvas_custom_state, save_canvas_layout, save_png_data_url, set_character_tags,
-    toggle_tag_blocked, unlink_character_work, update_series_member_role, upsert_character,
-    upsert_character_relation, BackupDiffEntry, CanvasCustomState, CharacterManageItem,
-    CsvImportReport, DuplicateGroup, NewCuratorItemInput, PlaySessionRow, RemoteCatalogHit,
-    SeriesManageItem, SeriesSuggestionGroup, TagManageItem, TrashItem, UniverseGraph,
-    UpsertCharacterInput, UpsertCharacterRelationInput, WorkCharacterBrief,
+    create_curator_item,
+    import_works_from_csv,
+    list_play_sessions,
+    preview_backup_diff, purge_trash_items,
+    query_trash_items,
+    record_play_session, restore_trash_items,
+    save_png_data_url,
+    BackupDiffEntry,
+    CsvImportReport, NewCuratorItemInput, PlaySessionRow, RemoteCatalogHit,
+    TrashItem,
 };
 use chrono::Utc;
 use rusqlite::Connection;
@@ -103,7 +116,10 @@ use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewWindowBuilder};
+use tauri::{
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Position, RunEvent, Size, State,
+    WebviewWindowBuilder,
+};
 use tauri_plugin_updater::UpdaterExt;
 
 struct ActiveCompanionTracker {
@@ -159,6 +175,28 @@ struct DesktopUpdaterDownloadResult {
     total_bytes: u64,
 }
 
+#[derive(Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentPillSnapshot {
+    status: String,
+    title: String,
+    detail: String,
+    pending_proposal_count: usize,
+    can_stop: bool,
+}
+
+impl Default for AgentPillSnapshot {
+    fn default() -> Self {
+        Self {
+            status: "idle".to_string(),
+            title: "AI 助手".to_string(),
+            detail: String::new(),
+            pending_proposal_count: 0,
+            can_stop: false,
+        }
+    }
+}
+
 struct StudioState {
     studio_data_dir: PathBuf,
     appdata_roaming_dir: PathBuf,
@@ -170,6 +208,9 @@ struct StudioState {
     agent_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
     explicit_quit: AtomicBool,
     minimize_to_tray: AtomicBool,
+    agent_pill_snapshot: Mutex<AgentPillSnapshot>,
+    agent_pill_pos: Mutex<Option<(i32, i32)>>,
+    agent_is_floating: AtomicBool,
 }
 
 #[derive(Serialize)]
@@ -235,6 +276,20 @@ fn curator_create_item(
 }
 
 #[tauri::command]
+fn curator_update_anime_progress_guarded(
+    state: State<'_, StudioState>,
+    patch: CellPatch,
+    expected_progress: i64,
+    expected_status: String,
+    expected_title: String,
+) -> Result<bool, String> {
+    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
+    animeow_core::repository::update_anime_progress_guarded(
+        &mut sync_conn, &patch, expected_progress, &expected_status, &expected_title,
+    ).map_err(map_err)
+}
+
+#[tauri::command]
 fn curator_update_cell(state: State<'_, StudioState>, patch: CellPatch) -> Result<(), String> {
     {
         let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
@@ -285,18 +340,6 @@ fn curator_batch_status(
 }
 
 #[tauri::command]
-fn curator_batch_series(
-    state: State<'_, StudioState>,
-    targets: Vec<(String, i64)>,
-    series_name: String,
-    series_role: Option<String>,
-) -> Result<usize, String> {
-    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    batch_assign_series(&mut sync_conn, &targets, &series_name, series_role.as_deref())
-        .map_err(map_err)
-}
-
-#[tauri::command]
 async fn catalog_search_bangumi(
     state: State<'_, StudioState>,
     keyword: String,
@@ -335,6 +378,7 @@ async fn work_update_external_binding(
                     external_source: hit.external_source,
                     external_id: hit.external_id,
                     title: Some(hit.title),
+                    title_cn: None,
                     original_title: Some(hit.original_title),
                     cover_url: Some(hit.cover_url),
                     cover_thumb_url: None,
@@ -375,26 +419,6 @@ async fn work_update_external_binding(
 }
 
 #[tauri::command]
-fn universe_query_graph(
-    state: State<'_, StudioState>,
-    mode: String,
-) -> Result<UniverseGraph, String> {
-    let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    let local_conn = state.local_db.lock().map_err(|_| "本地扩展库锁获取失败")?;
-    query_universe_graph(&sync_conn, &local_conn, &mode).map_err(map_err)
-}
-
-#[tauri::command]
-fn universe_save_layout(
-    state: State<'_, StudioState>,
-    mode: String,
-    coords: HashMap<String, [f64; 2]>,
-) -> Result<(), String> {
-    let local_conn = state.local_db.lock().map_err(|_| "本地扩展库锁获取失败")?;
-    save_canvas_layout(&local_conn, &mode, &coords).map_err(map_err)
-}
-
-#[tauri::command]
 fn legacy_import_copy(state: State<'_, StudioState>) -> Result<LegacyImportReport, String> {
     let discovery = discover_legacy_electron_data(&state.appdata_roaming_dir);
     if !discovery.database_exists {
@@ -418,48 +442,75 @@ fn legacy_import_copy(state: State<'_, StudioState>) -> Result<LegacyImportRepor
 }
 
 #[tauri::command]
-fn backup_inspect(
+async fn backup_inspect(
     state: State<'_, StudioState>,
     zip_path: String,
 ) -> Result<BackupSummary, String> {
-    let paths = BackupPaths::from_studio_root(&state.studio_data_dir);
-    inspect_native_backup(Path::new(&zip_path), &paths).map_err(map_err)
+    let dir = state.studio_data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let paths = BackupPaths::from_studio_root(&dir);
+        inspect_native_backup(Path::new(&zip_path), &paths).map_err(map_err)
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败：{e}"))?
 }
 
 #[tauri::command]
-fn backup_preview_diff(
+async fn backup_preview_diff(
     state: State<'_, StudioState>,
     zip_path: String,
 ) -> Result<Vec<BackupDiffEntry>, String> {
-    let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    preview_backup_diff(&sync_conn, Path::new(&zip_path)).map_err(map_err)
+    let sync_db = Arc::clone(&state.sync_db);
+    tokio::task::spawn_blocking(move || {
+        let sync_conn = sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
+        preview_backup_diff(&sync_conn, Path::new(&zip_path)).map_err(map_err)
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败：{e}"))?
 }
 
 #[tauri::command]
-fn backup_restore(
+async fn backup_restore(
     state: State<'_, StudioState>,
     zip_path: String,
     strategy: RestoreStrategy,
+    item_decisions: Option<std::collections::HashMap<String, MergeItemDecision>>,
 ) -> Result<RestoreResult, String> {
-    let paths = BackupPaths::from_studio_root(&state.studio_data_dir);
-    let result = {
-        let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-        restore_native_backup(
-            &mut sync_conn,
-            Path::new(&zip_path),
-            &paths,
-            RestoreSelection::default(),
-            strategy,
-        )
-        .map_err(map_err)?
-    };
-    // 覆盖恢复会替换整份主库，立刻将尚未执行的 AI 提案标记为已过期，防止误点旧提案写错恢复后的条目
-    if matches!(strategy, RestoreStrategy::Replace) {
-        if let Ok(local) = state.local_db.lock() {
-            let _ = invalidate_pending_proposals_on_overwrite(&local);
+    let dir = state.studio_data_dir.clone();
+    let sync_db = Arc::clone(&state.sync_db);
+    let local_db = Arc::clone(&state.local_db);
+    let decisions = item_decisions.unwrap_or_default();
+    tokio::task::spawn_blocking(move || {
+        let paths = BackupPaths::from_studio_root(&dir);
+        let result = {
+            let mut sync_conn = sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
+            restore_native_backup_with_decisions(
+                &mut sync_conn,
+                Path::new(&zip_path),
+                &paths,
+                RestoreSelection::default(),
+                strategy,
+                &decisions,
+            )
+            .map_err(map_err)?
+        };
+        // 覆盖恢复会替换整份主库，立刻将尚未执行的 AI 提案标记为已过期，防止误点旧提案写错恢复后的条目
+        if matches!(strategy, RestoreStrategy::Replace) {
+            if let Ok(local) = local_db.lock() {
+                if let Err(err) = invalidate_pending_proposals_on_overwrite(&local) {
+                    eprintln!("[backup] 失效旧提案失败：{err}");
+                }
+                if let Err(err) =
+                    animeow_core::title_align::invalidate_title_align_batches_on_overwrite(&local)
+                {
+                    eprintln!("[backup] 失效旧标题对齐批次失败：{err}");
+                }
+            }
         }
-    }
-    Ok(result)
+        Ok(result)
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败：{e}"))?
 }
 
 #[tauri::command]
@@ -649,6 +700,51 @@ fn companion_list_sessions(state: State<'_, StudioState>) -> Result<Vec<PlaySess
     let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
     let local_conn = state.local_db.lock().map_err(|_| "本地扩展库锁获取失败")?;
     list_play_sessions(&sync_conn, &local_conn).map_err(map_err)
+}
+
+#[tauri::command]
+fn watch_records_list(
+    state: State<'_, StudioState>,
+    anime_id: Option<i64>,
+) -> Result<Vec<WatchRecordRow>, String> {
+    let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
+    list_watch_records(&sync_conn, anime_id).map_err(map_err)
+}
+
+#[tauri::command]
+fn watch_records_change_date(
+    state: State<'_, StudioState>,
+    input: ChangeWatchRecordDateInput,
+) -> Result<WatchRecordRow, String> {
+    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
+    change_watch_record_date(&mut sync_conn, &input).map_err(map_err)
+}
+
+#[tauri::command]
+fn watch_records_backfill(
+    state: State<'_, StudioState>,
+    input: BackfillWatchRecordsInput,
+) -> Result<BackfillWatchRecordsResult, String> {
+    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
+    backfill_watch_records(&mut sync_conn, &input).map_err(map_err)
+}
+
+#[tauri::command]
+fn watch_records_undo_backfill(
+    state: State<'_, StudioState>,
+    input: UndoBackfillWatchRecordsInput,
+) -> Result<bool, String> {
+    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
+    undo_backfill_watch_records(&mut sync_conn, &input).map_err(map_err)
+}
+
+#[tauri::command]
+fn watch_records_delete(
+    state: State<'_, StudioState>,
+    record_id: i64,
+) -> Result<bool, String> {
+    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
+    delete_watch_record(&mut sync_conn, record_id).map_err(map_err)
 }
 
 #[tauri::command]
@@ -849,6 +945,33 @@ fn cloud_set_config(
 }
 
 #[tauri::command]
+fn playback_portable_history(state: State<'_, StudioState>) -> Result<Vec<animeow_core::playback_history::PortablePlaybackRow>, String> {
+    let conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
+    animeow_core::playback_history::playback_history(&conn, &BackupPaths::from_studio_root(&state.studio_data_dir))
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn playback_save_portable_history(
+    state: State<'_, StudioState>,
+    input: animeow_core::playback_history::SavePortablePlayback,
+) -> Result<(), String> {
+    let conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
+    animeow_core::playback_history::save_playback_checkpoint(&conn, &BackupPaths::from_studio_root(&state.studio_data_dir), input)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn cloud_playback_discussion(
+    state: State<'_, StudioState>,
+    request: animeow_core::cloud::PlaybackDiscussionRequest,
+) -> Result<serde_json::Value, String> {
+    animeow_core::cloud::cloud_playback_discussion(&state.studio_data_dir, request)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
 fn cloud_session_status(state: State<'_, StudioState>) -> Result<PublicCloudSessionInfo, String> {
     match load_cloud_session(&state.studio_data_dir).map_err(map_err)? {
         Some(s) => Ok(PublicCloudSessionInfo::from_stored(&s)),
@@ -1040,53 +1163,6 @@ async fn cloud_publish_review(
 }
 
 #[tauri::command]
-async fn playback_sources(state: State<'_, StudioState>) -> Result<Vec<PlaybackSource>, String> {
-    let dir = state.studio_data_dir.clone();
-    fetch_playback_sources(&dir).await.map_err(map_err)
-}
-
-#[tauri::command]
-async fn playback_search(
-    state: State<'_, StudioState>,
-    source: String,
-    query: String,
-) -> Result<Vec<PlaybackWork>, String> {
-    let dir = state.studio_data_dir.clone();
-    search_playback_works(&dir, &source, &query)
-        .await
-        .map_err(map_err)
-}
-
-#[tauri::command]
-async fn playback_episodes(
-    state: State<'_, StudioState>,
-    source: String,
-    work_id: String,
-) -> Result<Vec<PlaybackLine>, String> {
-    let dir = state.studio_data_dir.clone();
-    fetch_playback_episodes(&dir, &source, &work_id)
-        .await
-        .map_err(map_err)
-}
-
-#[tauri::command]
-async fn playback_resolve(
-    state: State<'_, StudioState>,
-    source: String,
-    work_id: String,
-    episode_id: String,
-) -> Result<RemoteStreamTicket, String> {
-    let dir = state.studio_data_dir.clone();
-    let stream = resolve_playback_stream(&dir, &source, &work_id, &episode_id)
-        .await
-        .map_err(map_err)?;
-    state
-        .media_server
-        .register_remote_stream(stream.url, stream.mime_type, stream.headers)
-        .map_err(map_err)
-}
-
-#[tauri::command]
 async fn bangumi_oauth_start(
     state: State<'_, StudioState>,
 ) -> Result<BangumiAuthorizeStart, String> {
@@ -1216,31 +1292,6 @@ fn trash_purge(state: State<'_, StudioState>, items: Vec<(String, i64)>) -> Resu
 }
 
 #[tauri::command]
-fn duplicates_list(state: State<'_, StudioState>) -> Result<Vec<DuplicateGroup>, String> {
-    let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    query_duplicate_groups(&sync_conn).map_err(map_err)
-}
-
-#[tauri::command]
-fn duplicates_merge(
-    state: State<'_, StudioState>,
-    kind: String,
-    keep_id: i64,
-    drop_ids: Vec<i64>,
-) -> Result<usize, String> {
-    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    merge_duplicate_group(&mut sync_conn, &kind, keep_id, &drop_ids).map_err(map_err)
-}
-
-#[tauri::command]
-fn series_auto_suggestions(
-    state: State<'_, StudioState>,
-) -> Result<Vec<SeriesSuggestionGroup>, String> {
-    let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    query_series_suggestions(&sync_conn).map_err(map_err)
-}
-
-#[tauri::command]
 fn curator_import_csv(
     state: State<'_, StudioState>,
     csv_path: String,
@@ -1249,254 +1300,6 @@ fn curator_import_csv(
         .map_err(|e| format!("读取 CSV 文件失败：{e}"))?;
     let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
     import_works_from_csv(&mut sync_conn, &content).map_err(map_err)
-}
-
-#[tauri::command]
-fn universe_load_custom(
-    state: State<'_, StudioState>,
-    mode: String,
-) -> Result<CanvasCustomState, String> {
-    let local_conn = state.local_db.lock().map_err(|_| "本机库锁获取失败")?;
-    load_canvas_custom_state(&local_conn, &mode).map_err(map_err)
-}
-
-#[tauri::command]
-fn universe_save_custom(
-    state: State<'_, StudioState>,
-    mode: String,
-    custom: CanvasCustomState,
-) -> Result<(), String> {
-    let local_conn = state.local_db.lock().map_err(|_| "本机库锁获取失败")?;
-    save_canvas_custom_state(&local_conn, &mode, &custom).map_err(map_err)
-}
-
-#[tauri::command]
-fn series_manage_list(state: State<'_, StudioState>) -> Result<Vec<SeriesManageItem>, String> {
-    let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    list_series_manage(&sync_conn).map_err(map_err)
-}
-
-#[tauri::command]
-fn series_rename(
-    state: State<'_, StudioState>,
-    series_id: i64,
-    new_name: String,
-) -> Result<(), String> {
-    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    rename_series(&mut sync_conn, series_id, &new_name).map_err(map_err)
-}
-
-#[tauri::command]
-fn series_merge(
-    state: State<'_, StudioState>,
-    source_series_id: i64,
-    target_series_id: i64,
-) -> Result<usize, String> {
-    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    merge_series(&mut sync_conn, source_series_id, target_series_id).map_err(map_err)
-}
-
-#[tauri::command]
-fn series_delete(state: State<'_, StudioState>, series_id: i64) -> Result<(), String> {
-    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    delete_series(&mut sync_conn, series_id).map_err(map_err)
-}
-
-#[tauri::command]
-fn series_remove_member(
-    state: State<'_, StudioState>,
-    series_id: i64,
-    kind: String,
-    work_id: i64,
-) -> Result<(), String> {
-    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    remove_member_from_series(&mut sync_conn, series_id, &kind, work_id).map_err(map_err)
-}
-
-#[tauri::command]
-fn series_set_member_role(
-    state: State<'_, StudioState>,
-    series_id: i64,
-    kind: String,
-    work_id: i64,
-    role: String,
-) -> Result<(), String> {
-    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    update_series_member_role(&mut sync_conn, series_id, &kind, work_id, &role).map_err(map_err)
-}
-
-#[tauri::command]
-fn tags_manage_list(state: State<'_, StudioState>) -> Result<Vec<TagManageItem>, String> {
-    let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    list_tags_manage(&sync_conn).map_err(map_err)
-}
-
-#[tauri::command]
-fn tag_rename(
-    state: State<'_, StudioState>,
-    tag_id: i64,
-    new_name: String,
-) -> Result<(), String> {
-    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    rename_tag(&mut sync_conn, tag_id, &new_name).map_err(map_err)
-}
-
-#[tauri::command]
-fn tag_merge(
-    state: State<'_, StudioState>,
-    source_tag_id: i64,
-    target_tag_id: i64,
-) -> Result<usize, String> {
-    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    merge_tags(&mut sync_conn, source_tag_id, target_tag_id).map_err(map_err)
-}
-
-#[tauri::command]
-fn tag_delete(state: State<'_, StudioState>, tag_id: i64) -> Result<(), String> {
-    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    delete_tag(&mut sync_conn, tag_id).map_err(map_err)
-}
-
-#[tauri::command]
-fn tag_purge_unused(state: State<'_, StudioState>) -> Result<usize, String> {
-    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    purge_unused_tags(&mut sync_conn).map_err(map_err)
-}
-
-#[tauri::command]
-fn tag_toggle_blocked(
-    state: State<'_, StudioState>,
-    tag_id: i64,
-    blocked: bool,
-) -> Result<(), String> {
-    let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    toggle_tag_blocked(&sync_conn, tag_id, blocked).map_err(map_err)
-}
-
-#[tauri::command]
-fn characters_manage_list(
-    state: State<'_, StudioState>,
-) -> Result<Vec<CharacterManageItem>, String> {
-    let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    list_characters_manage(&sync_conn).map_err(map_err)
-}
-
-#[tauri::command]
-fn character_upsert(
-    state: State<'_, StudioState>,
-    input: UpsertCharacterInput,
-) -> Result<i64, String> {
-    let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    upsert_character(&sync_conn, &input).map_err(map_err)
-}
-
-#[tauri::command]
-async fn catalog_search_characters(
-    state: State<'_, StudioState>,
-    keyword: String,
-) -> Result<Vec<RemoteCharacterHit>, String> {
-    let dir = state.studio_data_dir.clone();
-    search_characters_via_server_first(&dir, &keyword)
-        .await
-        .map_err(map_err)
-}
-
-#[tauri::command]
-async fn catalog_fetch_work_characters(
-    state: State<'_, StudioState>,
-    subject_id: i64,
-) -> Result<Vec<RemoteCharacterHit>, String> {
-    let dir = state.studio_data_dir.clone();
-    fetch_work_characters_via_server_first(&dir, subject_id)
-        .await
-        .map_err(map_err)
-}
-
-#[tauri::command]
-fn character_delete(state: State<'_, StudioState>, character_id: i64) -> Result<(), String> {
-    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    delete_character(&mut sync_conn, character_id).map_err(map_err)
-}
-
-#[tauri::command]
-fn character_link_work(
-    state: State<'_, StudioState>,
-    character_id: i64,
-    anime_id: i64,
-    role_name: Option<String>,
-    voice_actor: Option<String>,
-    preserve_missing_voice_actor: Option<bool>,
-) -> Result<(), String> {
-    let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    let save = if preserve_missing_voice_actor.unwrap_or(false) {
-        link_character_work_from_catalog
-    } else {
-        link_character_work
-    };
-    save(
-        &sync_conn,
-        character_id,
-        anime_id,
-        role_name.as_deref(),
-        voice_actor.as_deref(),
-    )
-    .map_err(map_err)
-}
-
-#[tauri::command]
-fn character_unlink_work(
-    state: State<'_, StudioState>,
-    character_id: i64,
-    anime_id: i64,
-) -> Result<(), String> {
-    let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    unlink_character_work(&sync_conn, character_id, anime_id).map_err(map_err)
-}
-
-#[tauri::command]
-fn character_relation_upsert(
-    state: State<'_, StudioState>,
-    input: UpsertCharacterRelationInput,
-) -> Result<i64, String> {
-    let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    upsert_character_relation(&sync_conn, &input).map_err(map_err)
-}
-
-#[tauri::command]
-fn character_relation_delete(
-    state: State<'_, StudioState>,
-    relation_id: i64,
-) -> Result<(), String> {
-    let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    delete_character_relation(&sync_conn, relation_id).map_err(map_err)
-}
-
-#[tauri::command]
-fn work_list_characters(
-    state: State<'_, StudioState>,
-    anime_id: i64,
-) -> Result<Vec<WorkCharacterBrief>, String> {
-    let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    list_work_characters(&sync_conn, anime_id).map_err(map_err)
-}
-
-#[tauri::command]
-fn character_set_tags(
-    state: State<'_, StudioState>,
-    character_id: i64,
-    tags: Vec<String>,
-) -> Result<(), String> {
-    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    set_character_tags(&mut sync_conn, character_id, &tags).map_err(map_err)
-}
-
-#[tauri::command]
-fn character_batch_delete(
-    state: State<'_, StudioState>,
-    character_ids: Vec<i64>,
-) -> Result<usize, String> {
-    let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    batch_delete_characters(&mut sync_conn, &character_ids).map_err(map_err)
 }
 
 #[tauri::command]
@@ -1926,13 +1729,6 @@ async fn updater_install_and_restart(
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct AgentSessionDataPayload {
-    messages: Vec<AgentMessage>,
-    proposals: Vec<AgentProposal>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct MemoryDraftItem {
     category: String,
     content: String,
@@ -2042,106 +1838,6 @@ fn agent_save_policy(
 }
 
 #[tauri::command]
-fn agent_list_sessions(
-    state: State<'_, StudioState>,
-    include_archived: Option<bool>,
-    keyword: Option<String>,
-) -> Result<Vec<AgentSession>, String> {
-    let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
-    agent_list_sessions_core(&local, include_archived.unwrap_or(false), keyword.as_deref())
-        .map_err(map_err)
-}
-
-#[tauri::command]
-fn agent_create_session(
-    state: State<'_, StudioState>,
-    title: Option<String>,
-    profile_id: Option<String>,
-    persona_id: Option<String>,
-) -> Result<AgentSession, String> {
-    let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
-    agent_create_session_core(&local, title.as_deref(), profile_id.as_deref(), persona_id.as_deref())
-        .map_err(map_err)
-}
-
-#[tauri::command]
-fn agent_update_session(
-    state: State<'_, StudioState>,
-    session_id: String,
-    title: Option<String>,
-    pinned: Option<bool>,
-    archived: Option<bool>,
-    persona_id: Option<String>,
-    profile_id: Option<String>,
-    rolling_summary: Option<Option<String>>,
-) -> Result<AgentSession, String> {
-    let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
-    let summary_ref = rolling_summary
-        .as_ref()
-        .map(|opt| opt.as_deref());
-    update_session_meta(
-        &local,
-        &session_id,
-        title.as_deref(),
-        pinned,
-        archived,
-        persona_id.as_deref(),
-        profile_id.as_deref(),
-        summary_ref,
-    )
-    .map_err(map_err)
-}
-
-#[tauri::command]
-fn agent_clear_session(state: State<'_, StudioState>, session_id: String) -> Result<(), String> {
-    let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
-    agent_clear_session_core(&local, &session_id).map_err(map_err)
-}
-
-#[tauri::command]
-fn agent_truncate_session_from(
-    state: State<'_, StudioState>,
-    session_id: String,
-    message_id: String,
-) -> Result<usize, String> {
-    let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
-    truncate_session_from_message(&local, &session_id, &message_id).map_err(map_err)
-}
-
-#[tauri::command]
-fn agent_delete_session(state: State<'_, StudioState>, session_id: String) -> Result<(), String> {
-    let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
-    agent_delete_session_core(&local, &session_id).map_err(map_err)
-}
-
-#[tauri::command]
-fn agent_load_session_data(
-    state: State<'_, StudioState>,
-    session_id: String,
-) -> Result<AgentSessionDataPayload, String> {
-    let sync = state.sync_db.lock().map_err(|_| "藏品库暂不可用")?;
-    let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
-    recover_proposal_writes(&sync, &local).map_err(map_err)?;
-    let messages = agent_load_messages_core(&local, &session_id).map_err(map_err)?;
-    let proposals = agent_load_proposals_core(&local, &session_id).map_err(map_err)?;
-    Ok(AgentSessionDataPayload { messages, proposals })
-}
-
-#[tauri::command]
-fn agent_export_session_markdown(
-    state: State<'_, StudioState>,
-    session_id: String,
-    output_path: Option<String>,
-) -> Result<String, String> {
-    let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
-    let md = export_session_markdown(&local, &session_id).map_err(map_err)?;
-    if let Some(path) = output_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        std::fs::write(path, &md).map_err(map_err)?;
-    }
-    Ok(md)
-}
-
-#[tauri::command]
 async fn agent_compact_session(
     state: State<'_, StudioState>,
     session_id: String,
@@ -2222,101 +1918,6 @@ fn agent_cancel_run(state: State<'_, StudioState>, run_id: String) -> Result<boo
 }
 
 #[tauri::command]
-fn agent_fork_session(
-    state: State<'_, StudioState>,
-    source_session_id: String,
-    up_to_message_id: Option<String>,
-    title: Option<String>,
-) -> Result<AgentSession, String> {
-    let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
-    agent_fork_session_core(
-        &local,
-        &source_session_id,
-        up_to_message_id.as_deref(),
-        title.as_deref(),
-    )
-    .map_err(map_err)
-}
-
-#[tauri::command]
-fn agent_switch_message_version(
-    state: State<'_, StudioState>,
-    session_id: String,
-    message_id: String,
-    version_idx: usize,
-) -> Result<AgentMessage, String> {
-    let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
-    agent_switch_version_core(&local, &session_id, &message_id, version_idx).map_err(map_err)
-}
-
-#[tauri::command]
-async fn agent_commit_proposal(
-    state: State<'_, StudioState>,
-    proposal_id: String,
-    selected_indices: Option<Vec<usize>>,
-) -> Result<ProposalApplyResult, String> {
-    let is_mcp = {
-        let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
-        agent_load_proposal_core(&local, &proposal_id)
-            .map_err(map_err)?
-            .map(|(p, _)| p.kind == "mcp_call")
-            .unwrap_or(false)
-    };
-    if is_mcp {
-        return commit_mcp_call_proposal(&state.local_db, &state.studio_data_dir, &proposal_id)
-            .await
-            .map_err(map_err);
-    }
-    let mut sync = state.sync_db.lock().map_err(|_| "sync_db 锁获取失败".to_string())?;
-    let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
-    agent_commit_proposal_core(&mut sync, &local, &proposal_id, selected_indices.as_deref())
-        .map_err(map_err)
-}
-
-#[tauri::command]
-fn agent_reject_proposal(
-    state: State<'_, StudioState>,
-    proposal_id: String,
-) -> Result<AgentProposal, String> {
-    let sync = state.sync_db.lock().map_err(|_| "藏品库暂不可用")?;
-    let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
-    recover_proposal_writes(&sync, &local).map_err(map_err)?;
-    agent_reject_proposal_core(&local, &proposal_id).map_err(map_err)
-}
-
-#[tauri::command]
-fn agent_revert_proposal(
-    state: State<'_, StudioState>,
-    proposal_id: String,
-) -> Result<ProposalApplyResult, String> {
-    let mut sync = state.sync_db.lock().map_err(|_| "sync_db 锁获取失败".to_string())?;
-    let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
-    agent_revert_proposal_core(&mut sync, &local, &proposal_id).map_err(map_err)
-}
-
-#[tauri::command]
-fn agent_commit_proposals_batch(
-    state: State<'_, StudioState>,
-    proposal_ids: Vec<String>,
-    safe_only: Option<bool>,
-) -> Result<BatchProposalCommitResult, String> {
-    let mut sync = state.sync_db.lock().map_err(|_| "sync_db 锁获取失败".to_string())?;
-    let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
-    agent_commit_proposals_batch_core(&mut sync, &local, &proposal_ids, safe_only.unwrap_or(false))
-        .map_err(map_err)
-}
-
-#[tauri::command]
-fn agent_revert_proposals_batch(
-    state: State<'_, StudioState>,
-    batch_group_id: String,
-) -> Result<BatchProposalRevertResult, String> {
-    let mut sync = state.sync_db.lock().map_err(|_| "sync_db 锁获取失败".to_string())?;
-    let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
-    agent_revert_proposals_batch_core(&mut sync, &local, &batch_group_id).map_err(map_err)
-}
-
-#[tauri::command]
 fn get_cover_baseline_stats(state: State<'_, StudioState>) -> Result<CoverBaselineStats, String> {
     let sync = state.sync_db.lock().map_err(|_| "sync_db 锁获取失败".to_string())?;
     let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
@@ -2335,9 +1936,61 @@ fn cleanup_orphan_covers(
 }
 
 #[tauri::command]
+async fn get_cover_cache_stats(state: State<'_, StudioState>) -> Result<CoverCacheStats, String> {
+    let cache = state.media_server.cover_cache();
+    tokio::task::spawn_blocking(move || cache.stats().map_err(map_err))
+        .await
+        .map_err(|e| format!("读取封面缓存统计失败：{e}"))?
+}
+
+#[tauri::command]
+async fn clear_cover_cache(state: State<'_, StudioState>) -> Result<CoverCacheClearResult, String> {
+    let cache = state.media_server.cover_cache();
+    tokio::task::spawn_blocking(move || cache.clear().map_err(map_err))
+        .await
+        .map_err(|e| format!("清空封面缓存失败：{e}"))?
+}
+
+#[tauri::command]
 fn agent_list_memories(state: State<'_, StudioState>) -> Result<Vec<AgentMemory>, String> {
     let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
     agent_list_memories_core(&local).map_err(map_err)
+}
+
+#[tauri::command]
+fn agent_list_personas(state: State<'_, StudioState>) -> Result<Vec<animeow_core::agent::AgentPersona>, String> {
+    let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
+    agent_list_personas_core(&local).map_err(map_err)
+}
+
+#[tauri::command]
+fn agent_save_persona(
+    state: State<'_, StudioState>,
+    input: animeow_core::agent::SaveAgentPersonaInput,
+) -> Result<animeow_core::agent::AgentPersona, String> {
+    let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
+    agent_save_persona_core(&local, input).map_err(map_err)
+}
+
+#[tauri::command]
+fn agent_delete_persona(state: State<'_, StudioState>, id: String) -> Result<(), String> {
+    let local = state.local_db.lock().map_err(|_| "local_db 锁获取失败".to_string())?;
+    agent_delete_persona_core(&local, &id).map_err(map_err)
+}
+
+#[tauri::command]
+async fn agent_generate_persona_card(
+    state: State<'_, StudioState>,
+    input: animeow_core::agent::GeneratePersonaCardInput,
+) -> Result<animeow_core::agent::GeneratedPersonaCardDraft, String> {
+    let handles = AgentRuntimeHandles {
+        studio_data_dir: state.studio_data_dir.clone(),
+        sync_db: Arc::clone(&state.sync_db),
+        local_db: Arc::clone(&state.local_db),
+    };
+    generate_persona_card_draft(&handles, input)
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -2532,6 +2185,58 @@ async fn rehydrate_work_from_remote(
 }
 
 #[tauri::command]
+fn title_align_list_candidates(
+    state: State<'_, StudioState>,
+    kind_filter: String,
+) -> Result<animeow_core::title_align::TitleAlignCandidateList, String> {
+    let sync = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试".to_string())?;
+    let local = state.local_db.lock().map_err(|_| "本地扩展库锁获取失败".to_string())?;
+    animeow_core::title_align::list_bound_bangumi_candidates(&sync, &local, &kind_filter)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn title_align_fetch_batch(
+    state: State<'_, StudioState>,
+    targets: Vec<animeow_core::title_align::TitleAlignCandidate>,
+) -> Result<Vec<animeow_core::title_align::TitleAlignPreviewRow>, String> {
+    let dir = state.studio_data_dir.clone();
+    animeow_core::title_align::fetch_title_align_batch(&dir, &targets)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn title_align_apply(
+    state: State<'_, StudioState>,
+    request: animeow_core::title_align::ApplyTitleAlignRequest,
+) -> Result<animeow_core::title_align::TitleAlignBatchSummary, String> {
+    let mut sync = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试".to_string())?;
+    let mut local = state.local_db.lock().map_err(|_| "本地扩展库锁获取失败".to_string())?;
+    animeow_core::title_align::apply_title_align_batch(&mut sync, &mut local, &request)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn title_align_list_batches(
+    state: State<'_, StudioState>,
+) -> Result<Vec<animeow_core::title_align::TitleAlignBatchSummary>, String> {
+    let local = state.local_db.lock().map_err(|_| "本地扩展库锁获取失败".to_string())?;
+    animeow_core::title_align::list_title_align_batches(&local).map_err(map_err)
+}
+
+#[tauri::command]
+fn title_align_revert(
+    state: State<'_, StudioState>,
+    batch_id: String,
+) -> Result<animeow_core::title_align::RevertTitleAlignResult, String> {
+    let mut sync = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试".to_string())?;
+    let mut local = state.local_db.lock().map_err(|_| "本地扩展库锁获取失败".to_string())?;
+    animeow_core::title_align::revert_title_align_batch(&mut sync, &mut local, &batch_id)
+        .map_err(map_err)
+}
+
+#[tauri::command]
 fn agent_save_filter_snapshot(
     state: State<'_, StudioState>,
     session_id: String,
@@ -2632,11 +2337,18 @@ fn agent_create_proposal_from_verify_job(
         .ok_or_else(|| format!("未找到核实任务 {job_id}"))?;
     let bindings = collect_verify_job_bindable_entries(&detail);
     if bindings.is_empty() {
-        return Err("该核实任务当前没有可直接绑定的条目（请先核实或手动点选候选）".to_string());
+        let msg = if detail.items.iter().any(is_verify_item_already_bound) {
+            "该核实任务中已核实的作品本地均已存在外部绑定，无新增待绑定项"
+        } else {
+            "该核实任务当前没有可直接绑定的条目（请先核实或手动点选候选）"
+        };
+        return Err(msg.to_string());
     }
+    let total_bindable = bindings.len();
+    let batch: Vec<_> = bindings.into_iter().take(500).collect();
     let args = serde_json::json!({
-        "title": format!("批量绑定 Bangumi 外部 ID（{} 条）", bindings.len()),
-        "bindings": bindings,
+        "title": format!("批量绑定 Bangumi 外部 ID（{} 条）", batch.len()),
+        "bindings": batch,
     });
     let outcome = create_bulk_bind_proposal(&sync, &local, &session_id, &args).map_err(map_err)?;
     Ok(serde_json::json!({
@@ -2644,12 +2356,116 @@ fn agent_create_proposal_from_verify_job(
         "validCount": outcome.valid_count,
         "conflicts": outcome.conflicts,
         "skipped": outcome.skipped,
+        "remainingBindableCount": total_bindable.saturating_sub(500),
     }))
+}
+
+const AGENT_WINDOW_LABEL: &str = "popout-agent";
+const AGENT_PILL_WINDOW_LABEL: &str = "popout-agent-pill";
+
+fn compute_agent_window_state(app: &AppHandle, state: &StudioState) -> &'static str {
+    if state.agent_is_floating.load(Ordering::SeqCst)
+        && app.get_webview_window(AGENT_PILL_WINDOW_LABEL).is_some()
+    {
+        "floating"
+    } else if app.get_webview_window(AGENT_WINDOW_LABEL).is_some() {
+        "open"
+    } else {
+        "closed"
+    }
+}
+
+fn emit_agent_window_state(app: &AppHandle) {
+    if let Some(state) = app.try_state::<StudioState>() {
+        let win_state = compute_agent_window_state(app, &state);
+        let _ = app.emit(
+            "studio://agent-window-state",
+            serde_json::json!({ "state": win_state }),
+        );
+    }
+}
+
+fn clamp_pos_to_monitors(
+    app: &AppHandle,
+    x: i32,
+    y: i32,
+    win_w: i32,
+    win_h: i32,
+) -> Option<(i32, i32)> {
+    let monitors = app.available_monitors().ok()?;
+    let cx = x.saturating_add(win_w / 2);
+    let cy = y.saturating_add(win_h / 2);
+    for mon in monitors {
+        let pos = mon.position();
+        let size = mon.size();
+        let mon_x = pos.x;
+        let mon_y = pos.y;
+        let mon_w = size.width as i32;
+        let mon_h = size.height as i32;
+        if cx >= mon_x && cx < mon_x + mon_w && cy >= mon_y && cy < mon_y + mon_h {
+            let max_x = (mon_x + mon_w - win_w).max(mon_x);
+            let max_y = (mon_y + mon_h - win_h).max(mon_y);
+            return Some((x.clamp(mon_x, max_x), y.clamp(mon_y, max_y)));
+        }
+    }
+    None
+}
+
+fn default_pill_position(
+    app: &AppHandle,
+    preferred_window_label: &str,
+    pill_phys_w: i32,
+    pill_phys_h: i32,
+) -> Option<(i32, i32)> {
+    let monitor = app
+        .get_webview_window(preferred_window_label)
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .or_else(|| {
+            app.get_webview_window("main")
+                .and_then(|w| w.current_monitor().ok().flatten())
+        })
+        .or_else(|| app.primary_monitor().ok().flatten())?;
+    let pos = monitor.position();
+    let size = monitor.size();
+    let mon_x = pos.x;
+    let mon_y = pos.y;
+    let mon_w = size.width as i32;
+    let mon_h = size.height as i32;
+    let max_x = (mon_x + mon_w - pill_phys_w).max(mon_x);
+    let max_y = (mon_y + mon_h - pill_phys_h).max(mon_y);
+    let target_x = (mon_x + mon_w - pill_phys_w - 24).clamp(mon_x, max_x);
+    let target_y = (mon_y + mon_h - pill_phys_h - 68).clamp(mon_y, max_y);
+    Some((target_x, target_y))
+}
+
+fn exit_agent_floating_pill_inner(app: &AppHandle, state: &StudioState, focus_agent: bool) {
+    state.agent_is_floating.store(false, Ordering::SeqCst);
+    if let Some(pill) = app.get_webview_window(AGENT_PILL_WINDOW_LABEL) {
+        if let Ok(pos) = pill.outer_position() {
+            if let Ok(mut guard) = state.agent_pill_pos.lock() {
+                *guard = Some((pos.x, pos.y));
+            }
+        }
+        let _ = pill.close();
+    }
+    if focus_agent {
+        if let Some(agent_win) = app.get_webview_window(AGENT_WINDOW_LABEL) {
+            let _ = agent_win.unminimize();
+            let _ = agent_win.show();
+            let _ = agent_win.set_focus();
+            let _ = app.emit(
+                "studio://agent-pill-action",
+                serde_json::json!({ "action": "expanded" }),
+            );
+        }
+    }
+    emit_agent_window_state(app);
 }
 
 #[tauri::command]
 async fn studio_open_popout_window(
     app: AppHandle,
+    state: State<'_, StudioState>,
     label: String,
     title: String,
     query: String,
@@ -2665,10 +2481,22 @@ async fn studio_open_popout_window(
     {
         return Err("无效的独立窗口标识".to_string());
     }
+    if clean_label == AGENT_WINDOW_LABEL
+        && (state.agent_is_floating.load(Ordering::SeqCst)
+            || app.get_webview_window(AGENT_PILL_WINDOW_LABEL).is_some())
+    {
+        exit_agent_floating_pill_inner(&app, &state, true);
+        if app.get_webview_window(AGENT_WINDOW_LABEL).is_some() {
+            return Ok(());
+        }
+    }
     if let Some(existing) = app.get_webview_window(clean_label) {
         let _ = existing.unminimize();
         let _ = existing.show();
         let _ = existing.set_focus();
+        if clean_label == AGENT_WINDOW_LABEL {
+            emit_agent_window_state(&app);
+        }
         return Ok(());
     }
     let w = width.unwrap_or(680.0).clamp(380.0, 1440.0);
@@ -2691,12 +2519,203 @@ async fn studio_open_popout_window(
         .min_inner_size(380.0, 320.0)
         .resizable(true)
         .decorations(false)
+        .always_on_top(clean_label == "popout-mini-playback")
         .shadow(true)
         .center()
         .build()
         .map_err(|e| format!("无法打开独立窗口：{e}"))?;
     let _ = win.show();
     let _ = win.set_focus();
+    if clean_label == AGENT_WINDOW_LABEL {
+        emit_agent_window_state(&app);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn studio_enter_agent_floating_pill(
+    app: AppHandle,
+    state: State<'_, StudioState>,
+    snapshot: Option<AgentPillSnapshot>,
+) -> Result<(), String> {
+    if let Some(snap) = snapshot {
+        if let Ok(mut guard) = state.agent_pill_snapshot.lock() {
+            *guard = snap;
+        }
+    }
+
+    let logical_w = 304.0;
+    let logical_h = 74.0;
+    let scale = app
+        .get_webview_window(AGENT_WINDOW_LABEL)
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .or_else(|| {
+            app.get_webview_window("main")
+                .and_then(|w| w.current_monitor().ok().flatten())
+        })
+        .or_else(|| app.primary_monitor().ok().flatten())
+        .map(|m| m.scale_factor())
+        .unwrap_or(1.0);
+    let est_phys_w = (logical_w * scale).round() as i32;
+    let est_phys_h = (logical_h * scale).round() as i32;
+
+    let saved_pos = state.agent_pill_pos.lock().ok().and_then(|g| *g);
+    let target_pos = saved_pos
+        .and_then(|(x, y)| clamp_pos_to_monitors(&app, x, y, est_phys_w, est_phys_h))
+        .or_else(|| default_pill_position(&app, AGENT_WINDOW_LABEL, est_phys_w, est_phys_h));
+
+    if let Some(agent_win) = app.get_webview_window(AGENT_WINDOW_LABEL) {
+        let _ = agent_win.hide();
+    }
+    state.agent_is_floating.store(true, Ordering::SeqCst);
+
+    if let Some(existing) = app.get_webview_window(AGENT_PILL_WINDOW_LABEL) {
+        let _ = existing.set_always_on_top(true);
+        let _ = existing.show();
+    } else {
+        let url = tauri::WebviewUrl::App(PathBuf::from("index.html?popout=agent-pill"));
+        let mut builder = WebviewWindowBuilder::new(&app, AGENT_PILL_WINDOW_LABEL, url)
+            .title("追番喵 · AI 悬浮球")
+            .inner_size(logical_w, logical_h)
+            .resizable(false)
+            .maximizable(false)
+            .minimizable(false)
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .always_on_top(true)
+            .skip_taskbar(true);
+        if let Some((tx, ty)) = target_pos {
+            builder = builder.position(f64::from(tx) / scale, f64::from(ty) / scale);
+        }
+        let pill = builder
+            .build()
+            .map_err(|e| format!("无法创建悬浮球窗口：{e}"))?;
+        if let Some((tx, ty)) = target_pos {
+            let _ = pill.set_position(Position::Physical(PhysicalPosition::new(tx, ty)));
+        }
+        let _ = pill.show();
+    }
+
+    if let Ok(guard) = state.agent_pill_snapshot.lock() {
+        let _ = app.emit("studio://agent-pill-state", &*guard);
+    }
+    emit_agent_window_state(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn studio_exit_agent_floating_pill(
+    app: AppHandle,
+    state: State<'_, StudioState>,
+    focus_agent: bool,
+) -> Result<(), String> {
+    exit_agent_floating_pill_inner(&app, &state, focus_agent);
+    Ok(())
+}
+
+#[tauri::command]
+fn studio_sync_agent_pill_state(
+    app: AppHandle,
+    state: State<'_, StudioState>,
+    snapshot: AgentPillSnapshot,
+) -> Result<(), String> {
+    if let Ok(mut guard) = state.agent_pill_snapshot.lock() {
+        *guard = snapshot.clone();
+    }
+    let _ = app.emit("studio://agent-pill-state", &snapshot);
+    Ok(())
+}
+
+#[tauri::command]
+fn studio_get_agent_pill_state(state: State<'_, StudioState>) -> Result<AgentPillSnapshot, String> {
+    state
+        .agent_pill_snapshot
+        .lock()
+        .map(|g| g.clone())
+        .map_err(|_| "获取悬浮球状态失败".to_string())
+}
+
+#[tauri::command]
+fn studio_get_agent_window_state(
+    app: AppHandle,
+    state: State<'_, StudioState>,
+) -> Result<String, String> {
+    Ok(compute_agent_window_state(&app, &state).to_string())
+}
+
+#[tauri::command]
+fn studio_resize_agent_pill(
+    app: AppHandle,
+    state: State<'_, StudioState>,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let Some(pill) = app.get_webview_window(AGENT_PILL_WINDOW_LABEL) else {
+        return Ok(());
+    };
+    let w = width.clamp(140.0, 340.0);
+    let h = height.clamp(48.0, 100.0);
+    let scale = pill.scale_factor().unwrap_or(1.0);
+    let new_pw = (w * scale).round() as i32;
+    let new_ph = (h * scale).round() as i32;
+    let old_size = pill.outer_size().ok();
+    let old_pos = pill.outer_position().ok();
+
+    if let Some(os) = old_size {
+        if (os.width as i32 - new_pw).abs() < 2 && (os.height as i32 - new_ph).abs() < 2 {
+            return Ok(());
+        }
+    }
+
+    let mut next_pos: Option<(i32, i32)> = None;
+    if let (Some(op), Some(os)) = (old_pos, old_size) {
+        let old_pw = os.width as i32;
+        if let Ok(Some(mon)) = pill.current_monitor() {
+            let mp = mon.position();
+            let ms = mon.size();
+            let mon_x = mp.x;
+            let mon_y = mp.y;
+            let mon_w = ms.width as i32;
+            let mon_h = ms.height as i32;
+            let center_x = op.x + old_pw / 2;
+            let mut target_x = if center_x >= mon_x + mon_w / 2 {
+                op.x + (old_pw - new_pw)
+            } else {
+                op.x
+            };
+            let mut target_y = op.y;
+            let max_x = (mon_x + mon_w - new_pw).max(mon_x);
+            let max_y = (mon_y + mon_h - new_ph).max(mon_y);
+            target_x = target_x.clamp(mon_x, max_x);
+            target_y = target_y.clamp(mon_y, max_y);
+            if target_x != op.x || target_y != op.y {
+                next_pos = Some((target_x, target_y));
+            }
+        }
+    }
+
+    pill.set_size(Size::Logical(LogicalSize::new(w, h)))
+        .map_err(map_err)?;
+    if let Some((nx, ny)) = next_pos {
+        let _ = pill.set_position(Position::Physical(PhysicalPosition::new(nx, ny)));
+        if let Ok(mut guard) = state.agent_pill_pos.lock() {
+            *guard = Some((nx, ny));
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn studio_close_agent_and_pill(
+    app: AppHandle,
+    state: State<'_, StudioState>,
+) -> Result<(), String> {
+    exit_agent_floating_pill_inner(&app, &state, false);
+    if let Some(agent_win) = app.get_webview_window(AGENT_WINDOW_LABEL) {
+        let _ = agent_win.close();
+    }
+    emit_agent_window_state(&app);
     Ok(())
 }
 
@@ -2744,7 +2763,10 @@ fn show_or_recreate_main_window(app: &AppHandle) {
 }
 
 pub fn run() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.manage(local_cast::CastSession::default());
+    let app = builder
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_or_recreate_main_window(app);
         }))
@@ -2784,6 +2806,9 @@ pub fn run() {
                 agent_runs: Arc::new(Mutex::new(HashMap::new())),
                 explicit_quit: AtomicBool::new(false),
                 minimize_to_tray: AtomicBool::new(initial_close_to_tray),
+                agent_pill_snapshot: Mutex::new(AgentPillSnapshot::default()),
+                agent_pill_pos: Mutex::new(None),
+                agent_is_floating: AtomicBool::new(false),
             });
 
             let open_item = MenuItem::with_id(app, "open_studio", "打开追番喵", true, None::<&str>)?;
@@ -2826,8 +2851,9 @@ pub fn run() {
             curator_list,
             curator_create_item,
             curator_update_cell,
+            curator_update_anime_progress_guarded,
             curator_batch_status,
-            curator_batch_series,
+            series_commands::curator_batch_series,
             curator_soft_delete,
             curator_export_csv,
             catalog_search_bangumi,
@@ -2835,10 +2861,10 @@ pub fn run() {
             work_update_external_binding,
             catalog_search_vndb,
             catalog_lookup_dlsite,
-            catalog_search_characters,
-            catalog_fetch_work_characters,
-            universe_query_graph,
-            universe_save_layout,
+            character_commands::catalog_search_characters,
+            character_commands::catalog_fetch_work_characters,
+            canvas_commands::universe_query_graph,
+            canvas_commands::universe_save_layout,
             legacy_import_copy,
             backup_inspect,
             backup_preview_diff,
@@ -2849,13 +2875,18 @@ pub fn run() {
             vault_bind_file,
             player_open_local,
             player_open_external,
-            playback_sources,
-            playback_search,
-            playback_episodes,
-            playback_resolve,
+            playback_commands::playback_sources,
+            playback_commands::playback_search,
+            playback_commands::playback_episodes,
+            playback_commands::playback_resolve,
             companion_launch_game,
             companion_status,
             companion_list_sessions,
+            watch_records_list,
+            watch_records_change_date,
+            watch_records_backfill,
+            watch_records_undo_backfill,
+            watch_records_delete,
             companion_bind_launcher,
             companion_list_launchers,
             companion_scan_external_players,
@@ -2868,6 +2899,15 @@ pub fn run() {
             cloud_get_config,
             cloud_set_config,
             cloud_session_status,
+            cloud_playback_discussion,
+            playback_portable_history,
+            #[cfg(windows)]
+            local_cast::local_cast_devices,
+            #[cfg(windows)]
+            local_cast::local_cast_start,
+            #[cfg(windows)]
+            local_cast::local_cast_stop,
+            playback_save_portable_history,
             cloud_session_refresh,
             cloud_login,
             cloud_register,
@@ -2891,35 +2931,41 @@ pub fn run() {
             trash_list,
             trash_restore,
             trash_purge,
-            duplicates_list,
-            duplicates_merge,
-            series_auto_suggestions,
-            series_manage_list,
-            series_rename,
-            series_merge,
-            series_delete,
-            series_remove_member,
-            series_set_member_role,
-            tags_manage_list,
-            tag_rename,
-            tag_merge,
-            tag_delete,
-            tag_purge_unused,
-            tag_toggle_blocked,
-            characters_manage_list,
-            character_upsert,
-            character_delete,
-            character_link_work,
-            character_unlink_work,
-            character_relation_upsert,
-            character_relation_delete,
-            work_list_characters,
-            character_set_tags,
-            character_batch_delete,
+            duplicate_commands::duplicates_list,
+            duplicate_commands::duplicates_merge,
+            series_commands::series_auto_suggestions,
+            series_commands::series_manage_list,
+            series_commands::series_rename,
+            series_commands::series_merge,
+            series_commands::series_delete,
+            series_commands::series_remove_member,
+            series_commands::series_set_member_role,
+            taxonomy_commands::tags_manage_list,
+            taxonomy_commands::tag_rename,
+            taxonomy_commands::tag_merge,
+            taxonomy_commands::tag_delete,
+            taxonomy_commands::tag_purge_unused,
+            taxonomy_commands::tag_toggle_blocked,
+            taxonomy_commands::watch_statuses_list,
+            taxonomy_commands::watch_status_save,
+            taxonomy_commands::watch_status_delete,
+            taxonomy_commands::watch_statuses_reorder,
+            taxonomy_commands::tag_update_color,
+            taxonomy_commands::tags_reorder,
+            character_commands::characters_manage_list,
+            character_commands::character_upsert,
+            character_commands::character_delete,
+            character_commands::character_link_work,
+            character_commands::character_unlink_work,
+            character_commands::character_relation_upsert,
+            character_commands::character_relation_delete,
+            character_commands::work_list_characters,
+            character_commands::character_set_tags,
+            character_commands::character_batch_delete,
             system_save_png_base64,
             curator_import_csv,
-            universe_load_custom,
-            universe_save_custom,
+            canvas_commands::universe_load_custom,
+            canvas_commands::universe_save_custom,
             system_open_https_url,
             system_get_autostart,
             system_set_autostart,
@@ -2939,27 +2985,33 @@ pub fn run() {
             agent_probe_profile,
             agent_get_policy,
             agent_save_policy,
-            agent_list_sessions,
-            agent_create_session,
-            agent_update_session,
-            agent_clear_session,
-            agent_truncate_session_from,
-            agent_delete_session,
-            agent_load_session_data,
-            agent_export_session_markdown,
+            agent_session_commands::agent_list_sessions,
+            agent_session_commands::agent_create_session,
+            agent_session_commands::agent_update_session,
+            agent_session_commands::agent_clear_session,
+            agent_session_commands::agent_truncate_session_from,
+            agent_session_commands::agent_delete_session,
+            agent_session_commands::agent_load_session_data,
+            agent_session_commands::agent_export_session_markdown,
             agent_compact_session,
             agent_send_message,
             agent_cancel_run,
-            agent_fork_session,
-            agent_switch_message_version,
-            agent_commit_proposal,
-            agent_reject_proposal,
-            agent_revert_proposal,
-            agent_commit_proposals_batch,
-            agent_revert_proposals_batch,
+            agent_session_commands::agent_fork_session,
+            agent_session_commands::agent_switch_message_version,
+            agent_proposal_commands::agent_commit_proposal,
+            agent_proposal_commands::agent_reject_proposal,
+            agent_proposal_commands::agent_revert_proposal,
+            agent_proposal_commands::agent_commit_proposals_batch,
+            agent_proposal_commands::agent_revert_proposals_batch,
             get_cover_baseline_stats,
             cleanup_orphan_covers,
+            get_cover_cache_stats,
+            clear_cover_cache,
             agent_list_memories,
+            agent_list_personas,
+            agent_save_persona,
+            agent_delete_persona,
+            agent_generate_persona_card,
             agent_upsert_memory,
             agent_delete_memory,
             agent_draft_memories_from_library,
@@ -2983,15 +3035,48 @@ pub fn run() {
             agent_run_verify_job_step,
             agent_resolve_verify_item,
             agent_create_proposal_from_verify_job,
+            agent_import_commands::agent_inspect_import_file,
+            agent_import_commands::agent_list_import_jobs,
+            agent_import_commands::agent_query_import_job_items,
+            agent_import_commands::agent_commit_import_job,
+            agent_import_commands::agent_revert_import_job,
+            agent_import_commands::agent_start_verify_from_import_job,
+            agent_import_commands::agent_rehydrate_from_import_job,
             rehydrate_work_from_remote,
+            title_align_list_candidates,
+            title_align_fetch_batch,
+            title_align_apply,
+            title_align_list_batches,
+            title_align_revert,
             studio_open_popout_window,
             studio_focus_popout_if_open,
             studio_show_main_window,
+            studio_enter_agent_floating_pill,
+            studio_exit_agent_floating_pill,
+            studio_sync_agent_pill_state,
+            studio_get_agent_pill_state,
+            studio_get_agent_window_state,
+            studio_resize_agent_pill,
+            studio_close_agent_and_pill,
         ])
         .build(tauri::generate_context!())
         .expect("追番喵启动失败");
 
     app.run(|app_handle, event| {
+        if let RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::Moved(pos),
+            ..
+        } = &event
+        {
+            if label == AGENT_PILL_WINDOW_LABEL {
+                if let Some(st) = app_handle.try_state::<StudioState>() {
+                    if let Ok(mut guard) = st.agent_pill_pos.lock() {
+                        *guard = Some((pos.x, pos.y));
+                    }
+                }
+            }
+        }
         if let RunEvent::WindowEvent {
             label,
             event: tauri::WindowEvent::Destroyed,
@@ -3010,6 +3095,31 @@ pub fn run() {
                         }
                     }
                 }
+            } else if label == AGENT_WINDOW_LABEL {
+                if let Some(st) = app_handle.try_state::<StudioState>() {
+                    st.agent_is_floating.store(false, Ordering::SeqCst);
+                }
+                if let Some(pill) = app_handle.get_webview_window(AGENT_PILL_WINDOW_LABEL) {
+                    let _ = pill.close();
+                }
+                emit_agent_window_state(app_handle);
+            } else if label == AGENT_PILL_WINDOW_LABEL {
+                let was_floating = app_handle
+                    .try_state::<StudioState>()
+                    .map(|st| st.agent_is_floating.swap(false, Ordering::SeqCst))
+                    .unwrap_or(false);
+                if was_floating {
+                    if let Some(agent_win) = app_handle.get_webview_window(AGENT_WINDOW_LABEL) {
+                        let _ = agent_win.unminimize();
+                        let _ = agent_win.show();
+                        let _ = agent_win.set_focus();
+                        let _ = app_handle.emit(
+                            "studio://agent-pill-action",
+                            serde_json::json!({ "action": "expanded" }),
+                        );
+                    }
+                }
+                emit_agent_window_state(app_handle);
             }
         }
         if let RunEvent::ExitRequested { api, code, .. } = event {

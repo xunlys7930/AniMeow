@@ -5,6 +5,7 @@ import type {
   CuratorItem, ExternalBindingMode, ExternalMetadataField, RemoteCatalogHit, WorkExternalSource,
 } from '../types'
 import { StudioSelect } from './StudioSelect'
+import { CoverImage } from './CoverImage'
 import { useDraggablePanel, useFloatingLayer } from '../utils/floatingLayer'
 
 const labels: Record<WorkExternalSource, string> = { bangumi: 'Bangumi', vndb: 'VNDB', dlsite: 'DLsite' }
@@ -238,7 +239,7 @@ export function WorkExternalBindingModal({ item, initialSource, onClose, onSave 
         {!!hits?.length && <div className="external-binding-results">
           {hits.map((hit) => <button className="btn external-binding-result" type="button" key={hit.externalId}
             disabled={Boolean(busy)} aria-pressed={selected === hit} onClick={() => setSelected(hit)}>
-            {hit.coverUrl && <img src={hit.coverUrl} alt="" loading="lazy" />}
+            {hit.coverUrl && <CoverImage coverUrl={hit.coverUrl} alt="" />}
             <span>
               <strong>{hit.title}</strong>
               {hit.originalTitle && hit.originalTitle !== hit.title && <span>{hit.originalTitle}</span>}

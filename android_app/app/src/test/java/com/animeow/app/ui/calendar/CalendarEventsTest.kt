@@ -32,6 +32,19 @@ class CalendarEventsTest {
     }
 
     @Test
+    fun movedCompletionDoesNotResurfaceOnOriginalDate() {
+        val anime = AnimeEntity(id = 1, title = "作品", watchFinishDate = "2026-09-06", totalEpisodes = 12)
+        val moved = WatchRecordEntity(
+            id = 2, animeId = 1, episode = 12, status = "completed",
+            recordDate = "2026-09-05", originalRecordDate = "2026-09-06T20:00:00+08:00", recordDateEditedAt = 100L,
+        )
+        val events = buildCalendarEvents(listOf(anime), listOf(moved), YearMonth.of(2026, 9))
+        val completion = events.single { it.type == CalendarEventType.WATCH_FINISH }
+        assertEquals(2L, completion.watchRecordId)
+        assertEquals(LocalDate.of(2026, 9, 5), completion.date)
+    }
+
+    @Test
     fun buildsDatesRecordsAndWeeklyReminders() {
         val anime = AnimeEntity(
             id = 9,

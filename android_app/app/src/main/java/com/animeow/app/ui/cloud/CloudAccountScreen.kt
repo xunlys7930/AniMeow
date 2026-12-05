@@ -321,9 +321,29 @@ fun CloudAccountScreen(
     state.preparedRestore?.let { prepared ->
         var selection by remember(prepared.backup.id) { mutableStateOf(NativeRestoreSelection()) }
         val isLegacy = prepared.format == CloudBackupFormat.LEGACY
+        val diffs = state.preparedRestoreDiffs
+        var itemDecisions by remember(prepared.backup.id, diffs) {
+            mutableStateOf(
+                diffs.associate { entry ->
+                    entry.itemKey to when (entry.diffType) {
+                        com.animeow.app.data.backup.BackupDiffType.CHANGED ->
+                            com.animeow.app.data.backup.MergeItemDecision.KEEP_LOCAL
+                        com.animeow.app.data.backup.BackupDiffType.ONLY_REMOTE ->
+                            com.animeow.app.data.backup.MergeItemDecision.USE_REMOTE
+                        com.animeow.app.data.backup.BackupDiffType.ONLY_LOCAL ->
+                            com.animeow.app.data.backup.MergeItemDecision.KEEP_LOCAL
+                    }
+                },
+            )
+        }
+        var confirmOverwrite by remember(prepared.backup.id) { mutableStateOf(false) }
+        val changedCount = diffs.count { it.diffType == com.animeow.app.data.backup.BackupDiffType.CHANGED }
+        val onlyRemoteCount = diffs.count { it.diffType == com.animeow.app.data.backup.BackupDiffType.ONLY_REMOTE }
+        val onlyLocalCount = diffs.count { it.diffType == com.animeow.app.data.backup.BackupDiffType.ONLY_LOCAL }
+
         AlertDialog(
             onDismissRequest = viewModel::cancelRestore,
-            title = { Text(if (isLegacy) "迁移旧版云备份？" else "从云端恢复这份备份？") },
+            title = { Text(if (isLegacy) "迁移旧版云备份？" else "从云端合并或恢复备份") },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -341,31 +361,165 @@ fun CloudAccountScreen(
                             color = MaterialTheme.colorScheme.error,
                         )
                     } else {
-                        Text("恢复前会自动生成本机恢复点，只替换你选择的范围。", color = MaterialTheme.colorScheme.error)
+                        Text(
+                            "操作前会自动生成本机恢复点。推荐选择「安全合并」，仅处理差异项并保留本机独有记录。",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        if (diffs.isEmpty()) {
+                            Text(
+                                "差异对比：本机核心藏品与该云备份一致。",
+                                color = MaterialTheme.colorScheme.primary,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        } else {
+                            Text(
+                                "差异预览：${changedCount} 项冲突 · ${onlyRemoteCount} 项云端新增 · ${onlyLocalCount} 项仅本机",
+                                fontWeight = FontWeight.SemiBold,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            if (changedCount > 0) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            itemDecisions = itemDecisions.toMutableMap().apply {
+                                                diffs.filter { it.diffType == com.animeow.app.data.backup.BackupDiffType.CHANGED }
+                                                    .forEach { put(it.itemKey, com.animeow.app.data.backup.MergeItemDecision.KEEP_LOCAL) }
+                                            }
+                                        },
+                                    ) { Text("冲突全留本机") }
+                                    OutlinedButton(
+                                        onClick = {
+                                            itemDecisions = itemDecisions.toMutableMap().apply {
+                                                diffs.filter { it.diffType == com.animeow.app.data.backup.BackupDiffType.CHANGED }
+                                                    .forEach { put(it.itemKey, com.animeow.app.data.backup.MergeItemDecision.USE_REMOTE) }
+                                            }
+                                        },
+                                    ) { Text("冲突全用云端") }
+                                }
+                            }
+                            diffs.take(60).forEach { entry ->
+                                val decision = itemDecisions[entry.itemKey]
+                                    ?: com.animeow.app.data.backup.MergeItemDecision.KEEP_LOCAL
+                                ElevatedCard(Modifier.fillMaxWidth()) {
+                                    Column(
+                                        Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Text(
+                                            "[${entry.kindLabel}] ${entry.title}",
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            "本机：${entry.localSummary}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Text(
+                                            "云端：${entry.remoteSummary}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                        when (entry.diffType) {
+                                            com.animeow.app.data.backup.BackupDiffType.CHANGED -> {
+                                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    FilterChip(
+                                                        selected = decision == com.animeow.app.data.backup.MergeItemDecision.KEEP_LOCAL,
+                                                        onClick = {
+                                                            itemDecisions = itemDecisions + (entry.itemKey to com.animeow.app.data.backup.MergeItemDecision.KEEP_LOCAL)
+                                                        },
+                                                        label = { Text("保留本机") },
+                                                    )
+                                                    FilterChip(
+                                                        selected = decision == com.animeow.app.data.backup.MergeItemDecision.USE_REMOTE,
+                                                        onClick = {
+                                                            itemDecisions = itemDecisions + (entry.itemKey to com.animeow.app.data.backup.MergeItemDecision.USE_REMOTE)
+                                                        },
+                                                        label = { Text("采用云端") },
+                                                    )
+                                                }
+                                            }
+                                            com.animeow.app.data.backup.BackupDiffType.ONLY_REMOTE -> {
+                                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    FilterChip(
+                                                        selected = decision == com.animeow.app.data.backup.MergeItemDecision.USE_REMOTE,
+                                                        onClick = {
+                                                            itemDecisions = itemDecisions + (entry.itemKey to com.animeow.app.data.backup.MergeItemDecision.USE_REMOTE)
+                                                        },
+                                                        label = { Text("导入本机") },
+                                                    )
+                                                    FilterChip(
+                                                        selected = decision == com.animeow.app.data.backup.MergeItemDecision.SKIP,
+                                                        onClick = {
+                                                            itemDecisions = itemDecisions + (entry.itemKey to com.animeow.app.data.backup.MergeItemDecision.SKIP)
+                                                        },
+                                                        label = { Text("跳过") },
+                                                    )
+                                                }
+                                            }
+                                            com.animeow.app.data.backup.BackupDiffType.ONLY_LOCAL -> {
+                                                Text(
+                                                    "合并时保留本机独有记录",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (diffs.size > 60) {
+                                Text(
+                                    "当前仅展示前 60 条差异，其余共 ${diffs.size} 条将按上方批量/默认规则合并。",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
                         NativeRestoreSelectionContent(
                             selection = selection,
                             onSelectionChange = { selection = it },
                         )
+                        if (confirmOverwrite) {
+                            Text(
+                                "确认清空并全量替换为云端？本机独有条目将被移除（已自动生成恢复点可回退）。",
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (!confirmOverwrite) confirmOverwrite = true
+                                else viewModel.confirmRestore(selection)
+                            },
+                            enabled = !state.busy && !selection.isEmpty,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(if (confirmOverwrite) "再次点击确认全量覆盖本机" else "全量覆盖本机（清空并替换为云端）")
+                        }
                     }
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.confirmRestore(
-                            if (isLegacy) {
+                        if (isLegacy) {
+                            viewModel.confirmRestore(
                                 NativeRestoreSelection(
                                     libraryAndCharacters = true,
                                     analysisHistory = true,
                                     appearanceSettings = false,
-                                )
-                            } else {
-                                selection
-                            },
-                        )
+                                ),
+                            )
+                        } else {
+                            viewModel.confirmMergeRestore(selection, itemDecisions)
+                        }
                     },
                     enabled = !state.busy && (isLegacy || !selection.isEmpty),
-                ) { Text(if (isLegacy) "确认迁移" else "确认恢复") }
+                ) { Text(if (isLegacy) "确认迁移" else "按以上选择安全合并") }
             },
             dismissButton = { TextButton(onClick = viewModel::cancelRestore) { Text("取消") } },
         )
@@ -402,15 +556,20 @@ fun CloudAccountScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     FilledTonalButton(
-                        onClick = viewModel::resolveConflictWithCloud,
+                        onClick = viewModel::prepareConflictDiff,
                         enabled = !state.busy,
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("采用云端全部内容") }
+                    ) { Text("对比差异并逐条合并（推荐）") }
                     OutlinedButton(
                         onClick = { showSelectiveConflict = true },
                         enabled = !state.busy,
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("按范围安全合并") }
+                    ) { Text("按范围安全合并（冲突留本机）") }
+                    OutlinedButton(
+                        onClick = viewModel::resolveConflictWithCloud,
+                        enabled = !state.busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("采用云端全部内容（覆盖本机）") }
                 }
             },
             confirmButton = {

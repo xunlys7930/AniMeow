@@ -6,6 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.Font
 import com.animeow.app.R
@@ -20,6 +21,12 @@ enum class AppFontChoice(val storageKey: String, val displayName: String) {
 
 @Composable
 internal fun rememberAppFont(settings: AppearanceSettings): FontFamily? {
+    if (LocalInspectionMode.current) {
+        return when (settings.appFontChoice) {
+            AppFontChoice.SYSTEM, AppFontChoice.CUSTOM -> null
+            else -> bundledFontFamily(settings.appFontChoice)
+        }
+    }
     val context = LocalContext.current
     val store = remember(context) { AppFontStore(context) }
     val custom by produceState<FontFamily?>(null, settings.appFontChoice, settings.customFontId) {

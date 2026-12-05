@@ -13,7 +13,11 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-const IDLE_CHUNK_TIMEOUT_SECS: u64 = 45;
+/// 等待模型返回首包（含大上下文 prefill 与深度思考模型首字前推理）的超时上限。
+/// 整轮仍受 orchestrator 的 `TURN_TOTAL_TIMEOUT_SECS` 与手动取消保护。
+const FIRST_RESPONSE_TIMEOUT_SECS: u64 = 120;
+/// 流式开始返回数据后的帧间防卡死超时上限。
+const IDLE_CHUNK_TIMEOUT_SECS: u64 = 60;
 const PROBE_TIMEOUT_SECS: u64 = 25;
 
 fn build_http_client(connect_timeout_secs: u64) -> Result<reqwest::Client, DiagnosticError> {
@@ -382,7 +386,7 @@ where
         _ = cancel.cancelled() => {
             return Ok(SseFrameAssembler::default().into_output(true));
         }
-        res = tokio::time::timeout(Duration::from_secs(IDLE_CHUNK_TIMEOUT_SECS), req_fut) => {
+        res = tokio::time::timeout(Duration::from_secs(FIRST_RESPONSE_TIMEOUT_SECS), req_fut) => {
             match res {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => return Err(classify_network_error(&e.to_string(), &normalized)),
@@ -401,7 +405,7 @@ where
                     return Ok(SseFrameAssembler::default().into_output(true));
                 }
                 res = tokio::time::timeout(
-                    Duration::from_secs(IDLE_CHUNK_TIMEOUT_SECS),
+                    Duration::from_secs(FIRST_RESPONSE_TIMEOUT_SECS),
                     client.post(&endpoint).headers(build_headers(&normalized, api_key)).json(&payload).send()
                 ) => {
                     match res {
@@ -443,16 +447,27 @@ where
 
     let mut pending_buf = Vec::<u8>::new();
     let mut cancelled = false;
+    let mut received_any_chunk = false;
 
     loop {
+        let chunk_timeout_secs = if received_any_chunk {
+            IDLE_CHUNK_TIMEOUT_SECS
+        } else {
+            FIRST_RESPONSE_TIMEOUT_SECS
+        };
         let next_chunk = tokio::select! {
             _ = cancel.cancelled() => {
                 cancelled = true;
                 break;
             }
-            res = tokio::time::timeout(Duration::from_secs(IDLE_CHUNK_TIMEOUT_SECS), resp.chunk()) => {
+            res = tokio::time::timeout(Duration::from_secs(chunk_timeout_secs), resp.chunk()) => {
                 match res {
-                    Ok(Ok(Some(bytes))) => bytes,
+                    Ok(Ok(Some(bytes))) => {
+                        if !bytes.is_empty() {
+                            received_any_chunk = true;
+                        }
+                        bytes
+                    }
                     Ok(Ok(None)) => break,
                     Ok(Err(e)) => {
                         if assembler.finish_reason.is_some() {

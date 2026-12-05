@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { formatBytes, studioApi } from '../api'
 import type { DesktopUpdaterController } from '../hooks/useDesktopUpdater'
+import { emitCloudSessionChanged } from '../utils/cloudSessionEvent'
 import { DesktopUpdateCard } from './DesktopUpdateCard'
 import { LoadingSpinner } from './LoadingIndicator'
 import type {
@@ -24,6 +25,7 @@ interface CloudSyncPanelsProps {
   onRefreshAll: () => Promise<void>
   /** 将云端下载的 .animeow.zip 暂存路径直接喂给页面现有的三栏差异对账器 */
   onFeedBackupToReconciler: (zipPath: string, sourceLabel: string) => Promise<void>
+  focusLoginSeq?: number
 }
 
 const LOGGED_OUT_SESSION: PublicCloudSessionInfo = {
@@ -70,13 +72,20 @@ export function CloudSyncPanels({
   runTask,
   onNotice,
   onRefreshAll,
-  onFeedBackupToReconciler
+  onFeedBackupToReconciler,
+  focusLoginSeq = 0
 }: CloudSyncPanelsProps) {
   const [apiBase, setApiBase] = useState<string>('https://www.xunlys.top')
   const [apiBaseDraft, setApiBaseDraft] = useState<string>('https://www.xunlys.top')
   const [showAdvancedEndpoint, setShowAdvancedEndpoint] = useState<boolean>(false)
 
   const [session, setSession] = useState<PublicCloudSessionInfo>(LOGGED_OUT_SESSION)
+  const applySession = useCallback((next: PublicCloudSessionInfo) => {
+    setSession(next)
+    emitCloudSessionChanged(next)
+  }, [])
+  const accountSectionRef = useRef<HTMLElement | null>(null)
+  const usernameInputRef = useRef<HTMLInputElement | null>(null)
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login')
   const [usernameInput, setUsernameInput] = useState<string>('')
   const [passwordInput, setPasswordInput] = useState<string>('')
@@ -128,14 +137,14 @@ export function CloudSyncPanels({
         if (cancelled) return
         setApiBase(cfg.apiBase)
         setApiBaseDraft(cfg.apiBase)
-        setSession(sess)
+        applySession(sess)
         if (sess.loggedIn) {
           // 后台同步 /api/user/me，确保在手机端新绑定/解绑的 Bangumi 账号立即在桌面端生效
           setRefreshingSession(true)
           studioApi
             .refreshCloudSession()
             .then((fresh) => {
-              if (!cancelled) setSession(fresh)
+              if (!cancelled) applySession(fresh)
             })
             .catch((err) => {
               console.warn('[CloudSyncPanels] 刷新云端会话失败:', err)
@@ -167,7 +176,17 @@ export function CloudSyncPanels({
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [applySession])
+
+  useEffect(() => {
+    if (!focusLoginSeq) return
+    accountSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    if (!session.loggedIn) {
+      window.requestAnimationFrame(() => {
+        usernameInputRef.current?.focus()
+      })
+    }
+  }, [focusLoginSeq, session.loggedIn])
 
   const handleSaveEndpoint = () =>
     runTask('正在校验并保存云端地址（公网强制 HTTPS）...', async () => {
@@ -190,7 +209,7 @@ export function CloudSyncPanels({
           authMode === 'login'
             ? await studioApi.cloudLogin(user, passwordInput)
             : await studioApi.cloudRegister(user, passwordInput)
-        setSession(info)
+        applySession(info)
         setPasswordInput('')
         onNotice(
           authMode === 'login'
@@ -208,7 +227,7 @@ export function CloudSyncPanels({
   const handleDeviceLogin = () =>
     runTask('正在使用本机设备登录追番喵云服务...', async () => {
       const info = await studioApi.cloudDeviceLogin()
-      setSession(info)
+      applySession(info)
       onNotice(`本机登录成功：${info.username ?? `UID ${info.userId}`}`)
       await loadCloudBackups().catch((err) => {
         console.warn('[CloudSyncPanels] 本机登录后拉取云端备份失败:', err)
@@ -220,7 +239,7 @@ export function CloudSyncPanels({
   const handleRefreshSession = () =>
     runTask('正在同步云账号与 Bangumi 绑定状态...', async () => {
       const info = await studioApi.refreshCloudSession()
-      setSession(info)
+      applySession(info)
       await loadCloudBackups()
       onNotice('云端会话与备份列表已刷新')
     })
@@ -228,7 +247,7 @@ export function CloudSyncPanels({
   const handleLogout = () =>
     runTask('正在退出登录...', async () => {
       await studioApi.cloudLogout()
-      setSession(LOGGED_OUT_SESSION)
+      applySession(LOGGED_OUT_SESSION)
       setCloudBackups([])
       setBackupsLoadError(null)
       setBackupsLoaded(false)
@@ -386,7 +405,7 @@ export function CloudSyncPanels({
   return (
     <>
       {/* 模块 A：追番喵云账号（Win32 DPAPI）与桌面端更新检查 */}
-      <section className="card-box">
+      <section className="card-box" ref={accountSectionRef}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
           <div>
             <div className="heading-font" style={{ fontSize: '1.1538rem', fontWeight: 700 }}>
@@ -509,6 +528,9 @@ export function CloudSyncPanels({
               </>
             ) : (
               <>
+                <div className="sync-three-step-tip">
+                  从手机 App 同步三步走：1. 手机端上传云备份 → 2. 在下方登录同一追番喵账号 → 3. 在下方云端备份列表点「下载并预览」导入
+                </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                   <div className="segmented-group">
                     <button
@@ -536,6 +558,7 @@ export function CloudSyncPanels({
 
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: 8 }}>
                   <input
+                    ref={usernameInputRef}
                     className="inline-input"
                     value={usernameInput}
                     onChange={(e) => setUsernameInput(e.target.value)}

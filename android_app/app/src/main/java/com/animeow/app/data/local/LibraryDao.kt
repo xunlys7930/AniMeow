@@ -136,24 +136,6 @@ interface LibraryDao {
     @Query("SELECT COUNT(*) FROM animes WHERE deletedAt IS NULL")
     suspend fun animeCount(): Int
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertDiagnosticLogs(items: List<DiagnosticLogEntity>)
-
-    @Query("SELECT * FROM app_logs ORDER BY timestamp DESC, id DESC LIMIT :limit")
-    suspend fun getDiagnosticLogs(limit: Int = 500): List<DiagnosticLogEntity>
-
-    @Query("DELETE FROM app_logs")
-    suspend fun clearDiagnosticLogs()
-
-    @Query("DELETE FROM app_logs WHERE timestamp < :cutoff")
-    suspend fun clearDiagnosticLogsBefore(cutoff: String)
-
-    @Query(
-        "DELETE FROM app_logs WHERE id NOT IN (" +
-            "SELECT id FROM app_logs ORDER BY timestamp DESC, id DESC LIMIT :limit)",
-    )
-    suspend fun pruneDiagnosticLogs(limit: Int)
-
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertAnime(item: AnimeEntity): Long
 
@@ -311,8 +293,9 @@ interface LibraryDao {
 
     @Query(
         """
-        INSERT INTO watch_records (animeId, episode, status, recordDate)
-        SELECT DISTINCT :targetId, source.episode, NULLIF(source.status, ''), NULLIF(source.recordDate, '')
+        INSERT INTO watch_records (animeId, episode, status, recordDate, recordSyncId, originalRecordDate, recordDateEditedAt)
+        SELECT DISTINCT :targetId, source.episode, NULLIF(source.status, ''), NULLIF(source.recordDate, ''),
+            source.recordSyncId, source.originalRecordDate, source.recordDateEditedAt
         FROM watch_records AS source
         WHERE source.animeId IN (:sourceIds)
           AND NOT EXISTS (
@@ -395,6 +378,12 @@ interface LibraryDao {
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertWatchRecord(item: WatchRecordEntity): Long
 
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertNewWatchRecords(items: List<WatchRecordEntity>): List<Long>
+
+    @Query("DELETE FROM watch_records WHERE id IN (:ids)")
+    suspend fun deleteWatchRecords(ids: List<Long>)
+
     @Query("SELECT * FROM watch_records ORDER BY recordDate DESC, id DESC")
     fun observeWatchRecords(): Flow<List<WatchRecordEntity>>
 
@@ -414,6 +403,9 @@ interface LibraryDao {
 
     @Query("SELECT * FROM watch_records WHERE animeId = :animeId ORDER BY id DESC")
     suspend fun getWatchRecordsForAnime(animeId: Long): List<WatchRecordEntity>
+
+    @Update
+    suspend fun updateWatchRecord(record: WatchRecordEntity): Int
 
     @Query("DELETE FROM watch_records WHERE id = :recordId")
     suspend fun deleteWatchRecord(recordId: Long)
@@ -514,6 +506,30 @@ interface LibraryDao {
 
     @Query("SELECT * FROM characters WHERE id IN (:characterIds)")
     suspend fun getCharactersByIds(characterIds: List<Long>): List<CharacterEntity>
+
+    @Query("SELECT * FROM character_relations WHERE id = :relationId LIMIT 1")
+    suspend fun getCharacterRelationById(relationId: Long): CharacterRelationEntity?
+
+    @Query("SELECT tagId FROM character_tag_links WHERE characterId = :characterId")
+    suspend fun getCharacterTagIdsForCharacter(characterId: Long): List<Long>
+
+    @Query("SELECT characterId FROM character_tag_links WHERE tagId = :tagId")
+    suspend fun getCharacterIdsForTag(tagId: Long): List<Long>
+
+    @Query("SELECT * FROM character_tags WHERE id = :tagId LIMIT 1")
+    suspend fun getCharacterTag(tagId: Long): CharacterTagEntity?
+
+    @Query("SELECT * FROM character_tags WHERE id IN (:tagIds)")
+    suspend fun getCharacterTagsByIds(tagIds: List<Long>): List<CharacterTagEntity>
+
+    @Query("SELECT * FROM character_group_characters WHERE characterId = :characterId")
+    suspend fun getCharacterGroupLinksForCharacter(characterId: Long): List<CharacterGroupCharacterEntity>
+
+    @Query("SELECT * FROM anime_characters WHERE animeId = :animeId")
+    suspend fun getAnimeCharactersForAnime(animeId: Long): List<AnimeCharacterEntity>
+
+    @Query("SELECT * FROM character_group_works WHERE animeId = :animeId")
+    suspend fun getCharacterGroupWorksForAnime(animeId: Long): List<CharacterGroupWorkEntity>
 
     @Query(
         """

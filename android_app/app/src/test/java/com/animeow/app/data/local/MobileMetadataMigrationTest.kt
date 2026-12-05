@@ -28,6 +28,7 @@ class MobileMetadataMigrationTest {
             val audioId = db.audioWorkDao().insert(AudioWork(title = "自定义音声名称", listenedSeconds = 123, rating = 8, review = "音声心得"))
             db.openHelper.writableDatabase.apply {
                 execSQL("ALTER TABLE games DROP COLUMN tags")
+                dropWatchDateEditColumnsForLegacyFixture()
                 execSQL("ALTER TABLE animes DROP COLUMN updatedAt")
                 execSQL("ALTER TABLE audio_works DROP COLUMN originalTitle")
                 execSQL("ALTER TABLE series DROP COLUMN linkedMediaJson"); execSQL("ALTER TABLE animes DROP COLUMN memo"); execSQL("ALTER TABLE animes DROP COLUMN seriesRole"); execSQL("ALTER TABLE animes DROP COLUMN bookReadVolumes"); execSQL("ALTER TABLE animes DROP COLUMN bookReadChapters"); execSQL("ALTER TABLE animes DROP COLUMN sourceRatingJson"); version = 18

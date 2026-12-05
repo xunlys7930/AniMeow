@@ -18,6 +18,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.em
 import com.animeow.app.ui.theme.RatingIconStyle
+import com.animeow.app.ui.theme.tabularNumbers
 
 val RatingIconStyle.glyph: IconGlyph?
     get() = when (this) {
@@ -66,7 +67,7 @@ fun RatingText(
         text = content,
         modifier = modifier,
         color = color,
-        style = style,
+        style = style.tabularNumbers,
         fontWeight = fontWeight,
         maxLines = maxLines,
         overflow = overflow,

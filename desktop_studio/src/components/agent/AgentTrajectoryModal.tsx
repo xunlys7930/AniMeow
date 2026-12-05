@@ -32,7 +32,11 @@ const EVENT_TYPE_LABELS: Record<string, { label: string; icon: React.ReactNode }
   compaction: { label: '滚动压缩', icon: <IconBox size={14} /> },
   guard: { label: '护栏熔断', icon: <IconShield size={14} /> },
   run_end: { label: '轮次结束', icon: <IconCheck size={14} /> },
-  run_error: { label: '运行异常', icon: <IconWarning size={14} /> }
+  run_error: { label: '运行异常', icon: <IconWarning size={14} /> },
+  proposal_applied: { label: '提案生效', icon: <IconCheck size={14} /> },
+  proposal_apply_failed: { label: '提案失败', icon: <IconWarning size={14} /> },
+  proposal_rejected: { label: '提案拒绝', icon: <IconShield size={14} /> },
+  proposal_reverted: { label: '提案撤销', icon: <IconBox size={14} /> }
 }
 
 export const AgentTrajectoryModal: React.FC<AgentTrajectoryModalProps> = ({
@@ -91,6 +95,7 @@ export const AgentTrajectoryModal: React.FC<AgentTrajectoryModalProps> = ({
     if (!data) return []
     const map = new Map<string, { runId: string; startAt: string; label: string; count: number }>()
     for (const ev of data.events) {
+      if (ev.eventType.startsWith('proposal_')) continue
       const cur = map.get(ev.runId)
       if (!cur) {
         const userMsg =
@@ -119,6 +124,7 @@ export const AgentTrajectoryModal: React.FC<AgentTrajectoryModalProps> = ({
       if (typeFilter === 'guard' && ev.eventType !== 'guard' && ev.eventType !== 'compaction') {
         return false
       }
+      if (typeFilter === 'proposal' && !ev.eventType.startsWith('proposal_')) return false
       if (typeFilter === 'error' && ev.status === 'ok') return false
       return true
     })
@@ -335,6 +341,7 @@ export const AgentTrajectoryModal: React.FC<AgentTrajectoryModalProps> = ({
                   ['llm', '模型回复'],
                   ['tool', '工具调用'],
                   ['guard', '护栏/压缩'],
+                  ['proposal', '提案执行'],
                   ['error', '异常/警告']
                 ] as const
               ).map(([k, lbl]) => (

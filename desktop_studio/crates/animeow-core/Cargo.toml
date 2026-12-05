@@ -7,14 +7,19 @@ license.workspace = true
 [dependencies]
 axum = "0.7"
 base64 = "0.22"
+calamine = "0.38"
 chrono = { version = "0.4", features = ["serde"] }
+encoding_rs = "0.8"
 hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+quick-xml = "0.37"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "net", "process", "rt-multi-thread", "sync", "macros", "time"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
@@ -23,4 +28,3 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-tempfile = "3"

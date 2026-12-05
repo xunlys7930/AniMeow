@@ -64,7 +64,7 @@ class Version224LayoutTest {
         Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
             controller.get().setContent {
                 var date by remember { mutableStateOf(start) }
-                MaterialTheme { WeekContent(CalendarUiState(selectedDate = date, events = events), { date = it }, {}, {}) }
+                MaterialTheme { WeekContent(CalendarUiState(selectedDate = date, events = events), { date = it }, {}, {}, {}) }
             }
             controller.visible()
             compose.onNodeWithText("周二的日程").assertIsDisplayed()
@@ -109,9 +109,9 @@ class Version224LayoutTest {
                     }
                 }
                 controller.visible()
-                compose.onNodeWithText("21 集").assertIsDisplayed()
-                compose.onNodeWithText("1998\n10-01").assertIsDisplayed()
-                compose.onNodeWithText("周四更新").assertIsDisplayed()
+                compose.onNodeWithText("21 集", substring = true).assertIsDisplayed()
+                compose.onNodeWithText("1998-10-01", substring = true).assertIsDisplayed()
+                compose.onNodeWithText("周四更新", substring = true).assertIsDisplayed()
                 val root = activity.window.decorView
                 val bitmap = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)
                 root.draw(Canvas(bitmap))

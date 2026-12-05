@@ -1,5 +1,6 @@
 package com.animeow.app.data.remote
 
+import com.animeow.app.data.local.dropWatchDateEditColumnsForLegacyFixture
 import android.app.Application
 import androidx.room.Room
 import androidx.room.RoomDatabase
@@ -95,6 +96,7 @@ class FeedbackCompletionTest {
         var db = open()
         try {
             val id = db.libraryDao().insertAnime(AnimeEntity(title = "旧记录", rating = 70, review = "保留", watchedEpisodes = 8))
+            db.openHelper.writableDatabase.dropWatchDateEditColumnsForLegacyFixture()
             db.openHelper.writableDatabase.execSQL("ALTER TABLE animes DROP COLUMN updatedAt")
             db.openHelper.writableDatabase.apply { execSQL("ALTER TABLE series DROP COLUMN linkedMediaJson"); execSQL("ALTER TABLE animes DROP COLUMN memo"); execSQL("ALTER TABLE animes DROP COLUMN seriesRole"); execSQL("ALTER TABLE animes DROP COLUMN bookReadVolumes"); execSQL("ALTER TABLE animes DROP COLUMN bookReadChapters"); execSQL("ALTER TABLE animes DROP COLUMN sourceRatingJson"); version = 20 }
             db.close(); db = open()

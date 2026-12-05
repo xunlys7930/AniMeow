@@ -1,6 +1,9 @@
+pub(crate) mod diff;
+
 use crate::merger::{
-    compute_data_fingerprint, merge_native_snapshots, normalize_anime_memo,
-    normalize_series_linked_media_json, normalize_subject_type, BinaryEntry, Row, SERIES_ROLES,
+    compute_data_fingerprint, merge_native_snapshots_with_decisions, normalize_anime_memo,
+    normalize_series_linked_media_json, normalize_subject_type, BinaryEntry, DataFingerprintHasher,
+    MergeItemDecision, Row, SERIES_ROLES,
 };
 use crate::schema::{table_columns, BACKUP_TABLES, CLEAR_ORDER};
 use crate::{Result, StudioError};
@@ -9,9 +12,10 @@ use chrono::Utc;
 use rusqlite::{types::ValueRef, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
@@ -386,6 +390,7 @@ pub fn export_native_backup_with_options(
             settings_obj.remove(DESKTOP_SETTINGS_KEY);
         }
     }
+    crate::playback_history::include_playback_history(conn, paths, &mut settings_obj)?;
     let settings_text = serde_json::to_string(&Value::Object(settings_obj))?;
     let profiles_text = std::fs::read_to_string(&paths.persisted_profiles_file)
         .unwrap_or_else(|_| "{}".to_string());
@@ -477,6 +482,8 @@ pub fn export_native_backup_with_options(
     let zip_file = File::create(output_zip_path)?;
     let mut zip = ZipWriter::new(zip_file);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    // 图片本身已压缩，使用 Stored 直存避免无意义的 CPU 重压
+    let stored_options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
     let manifest = json!({
         "type": NATIVE_BACKUP_FORMAT_TYPE,
@@ -502,11 +509,11 @@ pub fn export_native_backup_with_options(
     zip.write_all(profiles_text.as_bytes())?;
 
     for (rel, content) in &cover_blobs {
-        zip.start_file(format!("covers/{rel}"), options)?;
+        zip.start_file(format!("covers/{rel}"), stored_options)?;
         zip.write_all(content)?;
     }
     for (rel, content) in &branding_blobs {
-        zip.start_file(format!("branding/{rel}"), options)?;
+        zip.start_file(format!("branding/{rel}"), stored_options)?;
         zip.write_all(content)?;
     }
 
@@ -515,10 +522,136 @@ pub fn export_native_backup_with_options(
 }
 
 pub fn inspect_native_backup(zip_path: &Path, paths: &BackupPaths) -> Result<BackupSummary> {
-    let extracted = extract_to_staging(zip_path, paths)?;
-    let summary = extracted.summary.clone();
-    let _ = std::fs::remove_dir_all(&extracted.staging_dir);
-    Ok(summary)
+    let file = File::open(zip_path)?;
+    let mut archive = ZipArchive::new(file)?;
+    if archive.len() > MAX_ENTRIES {
+        return Err(StudioError::BackupFormat("备份条目过多".into()));
+    }
+
+    let mut total_bytes = 0u64;
+    let mut cover_entries: Vec<(String, usize)> = Vec::new();
+    let mut branding_entries: Vec<(String, usize)> = Vec::new();
+
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        if entry.size() > MAX_ENTRY_BYTES {
+            return Err(StudioError::BackupFormat("单个备份条目过大".into()));
+        }
+        total_bytes += entry.size();
+        if total_bytes > MAX_TOTAL_BYTES {
+            return Err(StudioError::BackupFormat("备份总体积过大".into()));
+        }
+        let _ = safe_child(&paths.temp_root, entry.name())?;
+        let norm = entry.name().replace('\\', "/");
+        if let Some(rel) = norm.strip_prefix("covers/") {
+            if !rel.is_empty() {
+                cover_entries.push((rel.to_string(), i));
+            }
+        } else if let Some(rel) = norm.strip_prefix("branding/") {
+            if !rel.is_empty() {
+                branding_entries.push((rel.to_string(), i));
+            }
+        }
+    }
+
+    let manifest_text = read_zip_entry_string(&mut archive, "manifest.json")
+        .ok_or_else(|| StudioError::BackupFormat("检测到旧版或不完整的备份格式".into()))??;
+    let manifest: Value = serde_json::from_str(&manifest_text)
+        .map_err(|_| StudioError::BackupFormat("备份清单无法读取".into()))?;
+    if manifest.get("type").and_then(|v| v.as_str()) != Some(NATIVE_BACKUP_FORMAT_TYPE) {
+        return Err(StudioError::BackupFormat("不是 AniMeow 原生备份".into()));
+    }
+    let version = manifest.get("version").and_then(|v| v.as_i64()).unwrap_or(-1);
+    if !(1..=NATIVE_BACKUP_MAX_READ_VERSION).contains(&version) {
+        return Err(StudioError::BackupFormat("备份版本暂不支持".into()));
+    }
+
+    let database_text = read_zip_entry_string(&mut archive, "database.json")
+        .ok_or_else(|| StudioError::BackupFormat("备份缺少资料库内容".into()))??;
+    let Value::Object(database_json) = serde_json::from_str::<Value>(&database_text)
+        .map_err(|_| StudioError::BackupFormat("备份资料库无法读取".into()))?
+    else {
+        return Err(StudioError::BackupFormat("备份资料库结构不正确".into()));
+    };
+
+    let settings_text = read_zip_entry_string(&mut archive, "settings.json")
+        .transpose()?
+        .unwrap_or_else(|| "{}".to_string());
+    let profiles_text = read_zip_entry_string(&mut archive, "configuration_profiles.json")
+        .transpose()?
+        .unwrap_or_else(|| "{}".to_string());
+
+    cover_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    branding_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = DataFingerprintHasher::new(&database_text, &settings_text, &profiles_text);
+    let mut buf = [0u8; 64 * 1024];
+    for (rel, idx) in &cover_entries {
+        hasher.begin_cover(rel);
+        let mut entry = archive.by_index(*idx)?;
+        loop {
+            let n = entry.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update_bytes(&buf[..n]);
+        }
+    }
+    for (rel, idx) in &branding_entries {
+        hasher.begin_branding(rel);
+        let mut entry = archive.by_index(*idx)?;
+        loop {
+            let n = entry.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update_bytes(&buf[..n]);
+        }
+    }
+    let recomputed = hasher.finish();
+
+    let declared = manifest
+        .get("dataFingerprint")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let matches = if declared.is_empty() {
+        None
+    } else {
+        Some(declared == recomputed)
+    };
+    let created_at = manifest
+        .get("createdAt")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("未知")
+        .to_string();
+
+    Ok(summary_from_database(
+        &database_json,
+        cover_entries.len(),
+        created_at,
+        if declared.is_empty() {
+            recomputed
+        } else {
+            declared.to_string()
+        },
+        version,
+        matches,
+    ))
+}
+
+fn read_zip_entry_string(archive: &mut ZipArchive<File>, name: &str) -> Option<Result<String>> {
+    match archive.by_name(name) {
+        Ok(mut entry) => {
+            let mut s = String::new();
+            Some(entry.read_to_string(&mut s).map(|_| s).map_err(Into::into))
+        }
+        Err(zip::result::ZipError::FileNotFound) => None,
+        Err(err) => Some(Err(err.into())),
+    }
 }
 
 pub fn restore_native_backup(
@@ -528,25 +661,61 @@ pub fn restore_native_backup(
     selection: RestoreSelection,
     strategy: RestoreStrategy,
 ) -> Result<RestoreResult> {
+    restore_native_backup_with_decisions(
+        conn,
+        zip_path,
+        paths,
+        selection,
+        strategy,
+        &HashMap::new(),
+    )
+}
+
+pub fn restore_native_backup_with_decisions(
+    conn: &mut Connection,
+    zip_path: &Path,
+    paths: &BackupPaths,
+    selection: RestoreSelection,
+    strategy: RestoreStrategy,
+    decisions: &HashMap<String, MergeItemDecision>,
+) -> Result<RestoreResult> {
     if !selection.library_and_characters && !selection.analysis_history {
         return Err(StudioError::InvalidInput("至少选择一类需要恢复的数据".into()));
     }
 
     let extracted = extract_to_staging(zip_path, paths)?;
     let result = (|| -> Result<RestoreResult> {
-        // 1. 先创建自动恢复点，确保失败可回退
+        // 1. 先创建自动恢复点（仅打包当前库实际引用的封面，避免历史 restored_* 滚雪球）并保留最近 5 份
         std::fs::create_dir_all(&paths.restore_points_root)?;
         let rp_name = format!("{}_pre-restore.animeow.zip", Utc::now().timestamp_millis());
         let rp_path = paths.restore_points_root.join(&rp_name);
-        export_native_backup(conn, &rp_path, paths, true, true)?;
+        export_native_backup_with_options(conn, &rp_path, paths, true, true, true)?;
+        prune_old_restore_points(&paths.restore_points_root, 5);
 
-        // 2. 复制封面至独立 restored_<ts> 子目录
+        // 2. 复制封面至独立 restored_<ts> 子目录（与本机已有封面内容一致则直接复用原路径，避免无效拷贝与页面重刷）
         let restored_dir_name = format!("restored_{}_{}", Utc::now().timestamp_millis(), &Uuid::new_v4().to_string()[..8]);
         let dest_covers = paths.covers_root.join(&restored_dir_name);
+        let mut reused_covers: HashMap<String, String> = HashMap::new();
+        let mut dest_created = false;
         if selection.library_and_characters {
             let src_covers = extracted.staging_dir.join("covers");
             for file in list_files_recursive(&src_covers)? {
                 let rel = relative_posix(&src_covers, &file)?;
+                let canonical = strip_restored_cover_prefixes(&rel);
+                if !canonical.is_empty() {
+                    if let Some((existing_rel, existing_path)) =
+                        resolve_existing_cover_file(&paths.covers_root, &canonical)
+                    {
+                        if files_have_same_content(&file, &existing_path)? {
+                            reused_covers.insert(canonical, existing_rel);
+                            continue;
+                        }
+                    }
+                }
+                if !dest_created {
+                    std::fs::create_dir_all(&dest_covers)?;
+                    dest_created = true;
+                }
                 let target = safe_child(&dest_covers, &rel)?;
                 if let Some(p) = target.parent() {
                     std::fs::create_dir_all(p)?;
@@ -644,8 +813,12 @@ pub fn restore_native_backup(
             selected_tables.remove("media_series_members");
         }
 
-        let remote_rewritten =
-            rewrite_remote_cover_markers(&extracted.database_json, &restored_dir_name, &paths.covers_root);
+        let remote_rewritten = rewrite_remote_cover_markers(
+            &extracted.database_json,
+            &restored_dir_name,
+            &paths.covers_root,
+            &reused_covers,
+        );
 
         let final_json = if strategy == RestoreStrategy::MergeKeepLocal {
             let mut local_snapshot = read_all_tables(conn, paths)?;
@@ -654,11 +827,12 @@ pub fn restore_native_backup(
             if extracted.summary.cover_count > 0 {
                 clear_missing_local_cover_refs(&mut local_snapshot, &paths.covers_root);
             }
-            merge_native_snapshots(
+            merge_native_snapshots_with_decisions(
                 &local_snapshot,
                 &remote_rewritten,
                 selection.library_and_characters,
                 selection.analysis_history,
+                decisions,
             )
         } else {
             remote_rewritten
@@ -776,39 +950,44 @@ fn extract_to_staging(zip_path: &Path, paths: &BackupPaths) -> Result<ExtractedB
         };
 
         let cover_root = staging_dir.join("covers");
-        let mut cover_blobs = Vec::new();
+        let mut cover_files: Vec<(String, PathBuf)> = Vec::new();
         for f in list_files_recursive(&cover_root)? {
-            cover_blobs.push((relative_posix(&cover_root, &f)?, std::fs::read(&f)?));
+            cover_files.push((relative_posix(&cover_root, &f)?, f));
         }
+        cover_files.sort_by(|a, b| a.0.cmp(&b.0));
 
         let branding_root = staging_dir.join("branding");
-        let mut branding_blobs = Vec::new();
+        let mut branding_files: Vec<(String, PathBuf)> = Vec::new();
         for f in list_files_recursive(&branding_root)? {
-            branding_blobs.push((relative_posix(&branding_root, &f)?, std::fs::read(&f)?));
+            branding_files.push((relative_posix(&branding_root, &f)?, f));
         }
+        branding_files.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let cover_refs: Vec<BinaryEntry<'_>> = cover_blobs
-            .iter()
-            .map(|(p, b)| BinaryEntry {
-                relative_path: p.as_str(),
-                content: b.as_slice(),
-            })
-            .collect();
-        let branding_refs: Vec<BinaryEntry<'_>> = branding_blobs
-            .iter()
-            .map(|(p, b)| BinaryEntry {
-                relative_path: p.as_str(),
-                content: b.as_slice(),
-            })
-            .collect();
-
-        let recomputed = compute_data_fingerprint(
-            &database_text,
-            &settings_text,
-            &profiles_text,
-            &cover_refs,
-            &branding_refs,
-        );
+        let mut hasher = DataFingerprintHasher::new(&database_text, &settings_text, &profiles_text);
+        let mut buf = [0u8; 64 * 1024];
+        for (rel, path) in &cover_files {
+            hasher.begin_cover(rel);
+            let mut f = File::open(path)?;
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update_bytes(&buf[..n]);
+            }
+        }
+        for (rel, path) in &branding_files {
+            hasher.begin_branding(rel);
+            let mut f = File::open(path)?;
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update_bytes(&buf[..n]);
+            }
+        }
+        let recomputed = hasher.finish();
         let declared = manifest
             .get("dataFingerprint")
             .and_then(|v| v.as_str())
@@ -827,7 +1006,7 @@ fn extract_to_staging(zip_path: &Path, paths: &BackupPaths) -> Result<ExtractedB
 
         let summary = summary_from_database(
             &database_json,
-            cover_blobs.len(),
+            cover_files.len(),
             created_at,
             if declared.is_empty() {
                 recomputed
@@ -1000,7 +1179,68 @@ fn clear_missing_local_cover_refs(json: &mut Row, covers_root: &Path) {
     }
 }
 
-fn rewrite_remote_cover_markers(json: &Row, restored_dir_name: &str, covers_root: &Path) -> Row {
+fn files_have_same_content(a: &Path, b: &Path) -> Result<bool> {
+    let meta_a = std::fs::metadata(a)?;
+    let meta_b = std::fs::metadata(b)?;
+    if meta_a.len() != meta_b.len() {
+        return Ok(false);
+    }
+    let hash_file = |p: &Path| -> Result<[u8; 32]> {
+        let mut f = File::open(p)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hasher.finalize().into())
+    };
+    Ok(hash_file(a)? == hash_file(b)?)
+}
+
+fn prune_old_restore_points(restore_points_root: &Path, keep_latest: usize) {
+    let Ok(entries) = std::fs::read_dir(restore_points_root) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() {
+                return None;
+            }
+            let name = p.file_name().and_then(|n| n.to_str())?;
+            if !name.ends_with("_pre-restore.animeow.zip") {
+                return None;
+            }
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((mtime, p))
+        })
+        .collect();
+    if files.len() <= keep_latest {
+        return;
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, old_path) in files.into_iter().skip(keep_latest) {
+        if let Err(err) = std::fs::remove_file(&old_path) {
+            eprintln!("[backup] 清理旧自动回滚点失败（{}）：{err}", old_path.display());
+        }
+    }
+}
+
+fn rewrite_remote_cover_markers(
+    json: &Row,
+    restored_dir_name: &str,
+    covers_root: &Path,
+    reused_covers: &HashMap<String, String>,
+) -> Row {
     let mut out = json.clone();
     let restored_base = covers_root.join(restored_dir_name);
     for &table in BACKUP_TABLES {
@@ -1035,6 +1275,10 @@ fn rewrite_remote_cover_markers(json: &Row, restored_dir_name: &str, covers_root
                             continue;
                         }
                     }
+                }
+                if let Some(existing_rel) = reused_covers.get(&canonical) {
+                    *v = Value::String(format!("{COVER_MARKER}{existing_rel}"));
+                    continue;
                 }
                 // 远端备份不含封面时，若本机已有同规范路径封面，自动指回现存本地封面
                 if let Some((existing_rel, _)) = resolve_existing_cover_file(covers_root, rel) {
@@ -1145,4 +1389,97 @@ fn relative_posix(root: &Path, file: &Path) -> Result<String> {
         .strip_prefix(root)
         .map_err(|_| StudioError::BackupFormat("文件路径越出预期根目录".into()))?;
     Ok(to_posix(rel))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::init_sync_db;
+
+    #[test]
+    fn inspect_streaming_fingerprint_and_stored_covers_match_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sync.db");
+        let mut conn = init_sync_db(&db_path).unwrap();
+        let paths = BackupPaths::from_studio_root(dir.path());
+        std::fs::create_dir_all(paths.covers_root.join("native")).unwrap();
+        std::fs::write(
+            paths.covers_root.join("native").join("cover_1.jpg"),
+            b"\xFF\xD8\xFF\xE0cover-bytes-123",
+        )
+        .unwrap();
+        std::fs::write(
+            paths.covers_root.join("native").join("orphan_junk.jpg"),
+            b"\xFF\xD8\xFF\xE0orphan-bytes",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&paths.branding_root).unwrap();
+        std::fs::write(paths.branding_root.join("logo.png"), b"\x89PNG\r\n\x1a\nlogo").unwrap();
+
+        conn.execute(
+            "INSERT INTO animes (title, status, coverUrl, subjectType) VALUES ('Test Anime', '在看', 'animeow-cover://native/cover_1.jpg', 'anime')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO characters (name, imageUrl) VALUES ('Test Char', 'animeow-cover://native/cover_1.jpg')",
+            [],
+        )
+        .unwrap();
+
+        let zip_path = dir.path().join("out.animeow.zip");
+        let exported = export_native_backup_with_options(&conn, &zip_path, &paths, true, false, true).unwrap();
+        let inspected = inspect_native_backup(&zip_path, &paths).unwrap();
+        assert_eq!(inspected.data_fingerprint, exported.data_fingerprint);
+        assert_eq!(inspected.fingerprint_matches, Some(true));
+        assert_eq!(inspected.cover_count, 1);
+
+        // 验证封面条目以 Stored 方式打包
+        let archive = ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        let cover_idx = (0..archive.len())
+            .find(|&i| archive.name_for_index(i) == Some("covers/native/cover_1.jpg"))
+            .unwrap();
+        drop(archive);
+        let mut archive2 = ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        assert_eq!(
+            archive2.by_index(cover_idx).unwrap().compression(),
+            CompressionMethod::Stored
+        );
+
+        // 重复恢复同一备份：内容一致的封面被复用，不生成新的 restored_* 目录
+        let before_dirs: usize = std::fs::read_dir(&paths.covers_root)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.path().is_dir()
+                    && e.file_name().to_string_lossy().starts_with("restored_")
+            })
+            .count();
+        assert_eq!(before_dirs, 0);
+
+        for _ in 0..6 {
+            restore_native_backup(&mut conn, &zip_path, &paths, RestoreSelection::default(), RestoreStrategy::Replace).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let after_dirs: usize = std::fs::read_dir(&paths.covers_root)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.path().is_dir()
+                    && e.file_name().to_string_lossy().starts_with("restored_")
+            })
+            .count();
+        assert_eq!(after_dirs, 0);
+
+        // 验证自动回滚点最多保留 5 份，且只包含被引用的 1 张封面（不含 orphan_junk）
+        let rp_files: Vec<PathBuf> = std::fs::read_dir(&paths.restore_points_root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(rp_files.len(), 5);
+        let rp_summary = inspect_native_backup(&rp_files[0], &paths).unwrap();
+        assert_eq!(rp_summary.cover_count, 1);
+    }
 }

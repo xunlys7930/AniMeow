@@ -141,6 +141,11 @@ class DailyPolishUiTest {
             compose.runOnIdle { dark = true }; draw(activity, "progress-switch-off-dark")
             compose.onNodeWithText("自动记录已看进度").performClick().assertIsOn()
             assertFalse(settings.autoNext)
+            compose.onNodeWithText("极光玻璃 · 默认").performScrollTo().assertIsSelected()
+            compose.onNodeWithText("暗房胶片").performScrollTo().performClick().assertIsSelected()
+            assertEquals(com.animeow.app.data.playback.PlaybackVisualStyle.CINEMA, settings.visualStyle)
+            compose.onNodeWithText("暖纸物语").performScrollTo().performClick().assertIsSelected()
+            assertEquals(com.animeow.app.data.playback.PlaybackVisualStyle.PAPER, settings.visualStyle)
             val before = updates
             compose.onNodeWithText("紧凑选集").performScrollTo().assertIsNotSelected().performClick().assertIsSelected()
             assertEquals(before + 1, updates)

@@ -15,7 +15,7 @@ use animeow_core::agent::{
     commit_proposal, create_session, export_session_feedback_diagnostics,
     fork_session_from_message, get_policy_config, invalidate_pending_proposals_on_overwrite,
     load_proposal, record_run_event, revert_proposal, save_tool_artifact, upsert_memory,
-    ActiveContextChip, AgentMessage, AgentPolicyConfig,
+    ActiveContextChip, AgentMessage, AgentPolicyConfig, ProposalStatus,
 };
 use animeow_core::cloud::RemoteSubjectDetail;
 use animeow_core::repository::query_curator_items;
@@ -292,6 +292,7 @@ fn d4_rehydrate_fills_blanks_only_preserves_complete_and_reports_remote_gaps() {
         external_source: "bangumi".into(),
         external_id: "49131".into(),
         title: Some("约会大作战".into()),
+        title_cn: None,
         original_title: Some("デート・ア・ライブ".into()),
         release_date: Some("2099-01-01".into()),
         total_episodes: Some(99),
@@ -313,6 +314,7 @@ fn d4_rehydrate_fills_blanks_only_preserves_complete_and_reports_remote_gaps() {
         external_source: "bangumi".into(),
         external_id: "76325".into(),
         title: Some("约会大作战 第二季".into()),
+        title_cn: None,
         original_title: Some("デート・ア・ライブII".into()),
         release_date: Some("2014-04-11".into()),
         total_episodes: Some(10),
@@ -339,6 +341,7 @@ fn d4_rehydrate_fills_blanks_only_preserves_complete_and_reports_remote_gaps() {
         external_source: "bangumi".into(),
         external_id: "471345".into(),
         title: Some("剧场版 想要成为影之实力者！ 残响篇".into()),
+        title_cn: None,
         original_title: Some("劇場版 陰の実力者になりたくて！ 残響編".into()),
         release_date: None,
         total_episodes: None,
@@ -460,7 +463,7 @@ fn cross_carrier_id_collision_overwrite_invalidation_and_merge_full_undo() {
     let expired_cnt = invalidate_pending_proposals_on_overwrite(&local).unwrap();
     assert_eq!(expired_cnt, 1);
     let (loaded, _) = load_proposal(&local, &pending_prop.id).unwrap().unwrap();
-    assert_eq!(loaded.status, "expired");
+    assert_eq!(loaded.status, ProposalStatus::Expired);
 }
 
 #[test]
@@ -579,6 +582,7 @@ fn partial_execution_receipt_character_undo_batch_tags_and_privacy_checks() {
         token_usage: None,
         stopped: false,
         web_sources: vec![],
+        attached_file: None,
         runtime_context: None,
         versions: vec![],
         active_version_idx: 0,
@@ -785,6 +789,7 @@ fn d2_d3_d5_d6_d7_d8_d9_d10_full_acceptance_and_auto_enriched_create() {
         external_source: "bangumi".into(),
         external_id: "76326".into(),
         title: Some("约会大作战 OAD".into()),
+        title_cn: None,
         original_title: Some("デート・ア・ライブ OAD".into()),
         cover_url: Some("https://lain.bgm.tv/broken.jpg".into()),
         cover_thumb_url: None,
@@ -821,6 +826,7 @@ fn d2_d3_d5_d6_d7_d8_d9_d10_full_acceptance_and_auto_enriched_create() {
         external_source: "bangumi".into(),
         external_id: "76325".into(),
         title: Some("约会大作战 第二季".into()),
+        title_cn: None,
         original_title: Some("デート・ア・ライブII".into()),
         cover_url: Some("https://lain.bgm.tv/pic/cover/l/76325.jpg".into()),
         cover_thumb_url: None,
@@ -892,4 +898,67 @@ fn d2_d3_d5_d6_d7_d8_d9_d10_full_acceptance_and_auto_enriched_create() {
     let err_msg = bad_field.unwrap_err().to_string();
     assert!(err_msg.contains("unknown_magic_field"), "err={err_msg}");
     assert!(err_msg.contains("支持字段"), "err={err_msg}");
+}
+
+#[test]
+fn update_supports_clear_original_title_and_revert() {
+    let (_dir, mut sync, local) = setup_dbs();
+    let sess = create_session(&local, Some("清空原名"), None, None).unwrap();
+    insert_anime(
+        &sync,
+        1690,
+        "测试作品",
+        "誤った原名",
+        "2024-01-01",
+        "TV",
+        12,
+        None,
+        "",
+        &[],
+    );
+
+    let conflict = create_work_mutations_proposal(
+        &sync,
+        &local,
+        &sess.id,
+        &json!({
+            "title": "冲突参数",
+            "operations": [{
+                "action": "update",
+                "kind": "anime",
+                "work_id": 1690,
+                "original_title": "新原名",
+                "clear_original_title": true
+            }]
+        }),
+    );
+    assert!(conflict.is_err());
+
+    let (prop, _) = create_work_mutations_proposal(
+        &sync,
+        &local,
+        &sess.id,
+        &json!({
+            "title": "清空误填原名",
+            "operations": [{
+                "action": "update",
+                "kind": "anime",
+                "work_id": 1690,
+                "clear_original_title": true
+            }]
+        }),
+    )
+    .unwrap();
+    let applied = commit_proposal(&mut sync, &local, &prop.id, None).unwrap();
+    assert_eq!(applied.applied_count, 1);
+    let cleared: Option<String> = sync
+        .query_row("SELECT originalTitle FROM animes WHERE id = 1690", [], |r| r.get(0))
+        .unwrap();
+    assert!(cleared.as_deref().unwrap_or("").is_empty());
+
+    revert_proposal(&mut sync, &local, &prop.id).unwrap();
+    let restored: String = sync
+        .query_row("SELECT originalTitle FROM animes WHERE id = 1690", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(restored, "誤った原名");
 }

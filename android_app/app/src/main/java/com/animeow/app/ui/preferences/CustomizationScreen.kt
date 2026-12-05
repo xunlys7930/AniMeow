@@ -6,8 +6,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -81,6 +79,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.style.TextOverflow
@@ -97,9 +96,8 @@ import com.animeow.app.ui.components.animatedPressClick
 import com.animeow.app.ui.components.CardInfoSortSheet
 import com.animeow.app.ui.components.ConfirmationDialog
 import com.animeow.app.ui.components.motionAnimateContentSize
-import com.animeow.app.ui.components.pageSwitchEnterTransition
-import com.animeow.app.ui.components.pageSwitchExitTransition
-import com.animeow.app.ui.components.scaledMotionDurationMillis
+import com.animeow.app.ui.components.PageTransitions
+import com.animeow.app.ui.icons.LocalIconSystemAnimationsEnabled
 import com.animeow.app.ui.theme.APP_FONT_SCALE_MAX
 import com.animeow.app.ui.theme.APP_FONT_SCALE_MIN
 import com.animeow.app.ui.theme.AppStyle
@@ -145,11 +143,27 @@ fun CustomizationScreen(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val trackerSettings by viewModel.trackerSettings.collectAsStateWithLifecycle()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    var query by rememberSaveable(initialQuery) { mutableStateOf(initialQuery) }
+    val resolvedInitialSection = remember(initialSection) {
+        customizationSection(initialSection)?.key
+            ?: initialSection?.trim()?.takeIf(String::isNotBlank)?.let { raw ->
+                customizationSections.firstOrNull {
+                    it.title.equals(raw, ignoreCase = true) || it.label.equals(raw, ignoreCase = true)
+                }?.key ?: matchingCustomizationSections(raw).firstOrNull()?.key
+            }
+    }
+    var query by rememberSaveable(initialQuery, resolvedInitialSection) {
+        val secTitle = resolvedInitialSection?.let(::customizationSection)?.title
+        val cleanQuery = if (!secTitle.isNullOrBlank() && initialQuery.trim().equals(secTitle, ignoreCase = true)) {
+            ""
+        } else {
+            initialQuery
+        }
+        mutableStateOf(cleanQuery)
+    }
     // 二级页（总览）只放风格套件与常用项；三级页 openSection 展示单个分区的全部控件。
     // 三级页与总览共用同一份草稿，返回总览不会丢失未应用的调整。
-    var openSection by rememberSaveable(initialSection) {
-        mutableStateOf(customizationSection(initialSection)?.key)
+    var openSection by rememberSaveable(resolvedInitialSection) {
+        mutableStateOf(resolvedInitialSection)
     }
     val searching = query.isNotBlank()
     var profileName by rememberSaveable { mutableStateOf("") }
@@ -286,18 +300,17 @@ fun CustomizationScreen(
             )
         },
     ) { padding ->
+      val pageMotion = if (LocalIconSystemAnimationsEnabled.current) settings.motionLevel else MotionLevel.NONE
+      val sectionTransitions = PageTransitions(settings.pageTransitionStyle, pageMotion, transparentPages = true)
       AnimatedContent(
         targetState = openSection to sectionHistory.size,
-        modifier = Modifier.fillMaxSize().padding(padding),
+        modifier = Modifier.fillMaxSize().padding(padding).clipToBounds(),
         transitionSpec = {
-            val forward = targetState.second > initialState.second
-            val duration = scaledMotionDurationMillis(320, settings.motionLevel)
-            val reduced = settings.motionLevel == MotionLevel.REDUCED
-            if (settings.motionLevel == MotionLevel.NONE) {
-                EnterTransition.None togetherWith ExitTransition.None
-            } else {
-                pageSwitchEnterTransition(settings.pageTransitionStyle, duration, if (forward) 1 else -1, reduced) togetherWith
-                    pageSwitchExitTransition(settings.pageTransitionStyle, duration, if (forward) 1 else -1, reduced)
+            val forward = targetState.second >= initialState.second
+            val direction = if (forward) 1 else -1
+            (sectionTransitions.enter(direction, foreground = forward, switchingTabs = false) togetherWith
+                sectionTransitions.exit(direction, foreground = !forward, switchingTabs = false)).apply {
+                targetContentZIndex = targetState.second.toFloat()
             }
         },
         label = "customization-depth",
@@ -759,7 +772,8 @@ fun CustomizationScreen(
                     ChoiceFlow(MotionLevel.entries, settings.motionLevel, { it.displayName }, viewModel::setMotion)
                     PageTransitionChooser(
                         selected = settings.pageTransitionStyle,
-                        motionLevel = settings.motionLevel,
+                        motionLevel = pageMotion,
+                        transparentPages = !settings.backgroundImagePath.isNullOrBlank(),
                         onSelected = viewModel::setPageTransitionStyle,
                     )
 
@@ -775,8 +789,14 @@ fun CustomizationScreen(
                         Text(settings.detailProgressMode.description, color = MaterialTheme.colorScheme.onSurfaceVariant,
                             style = MaterialTheme.typography.bodySmall)
                     }
-                    CustomizationGroup("手势与触感", "预测性返回、滑动、触觉与音效", initiallyExpanded = false, forceExpanded = searching && customizationControlTarget(query) == null) {
-                        ToggleRow("预测性返回手势", "只控制系统返回预览，不关闭普通页面转场", settings.predictiveBackEnabled, viewModel::setPredictiveBackEnabled)
+                    CustomizationGroup(
+                        "手势与触感", "预测性返回、滑动、触觉与音效",
+                        initiallyExpanded = false,
+                        forceExpanded = focusedControl == "predictive-back" || (searching && customizationControlTarget(query) == null),
+                    ) {
+                        SearchableSetting("predictive-back", "预测性返回手势", focusedControl, { focusedControl = "" }) {
+                            ToggleRow("预测性返回手势", "从屏幕边缘拖动时预览返回位置，松手确认", settings.predictiveBackEnabled, viewModel::setPredictiveBackEnabled)
+                        }
                         ToggleRow("触觉反馈", "导航、选择、长按和打卡提供不同的触感", settings.hapticFeedback, viewModel::setHaptic)
                         ToggleRow("操作音效", "短点击与完成提示音，遵循系统音量、静音和勿扰设置", settings.soundFeedback, viewModel::setSound)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -840,14 +860,25 @@ fun CustomizationScreen(
                     SearchableSetting("nav-opacity", "底栏背景不透明度", focusedControl, { focusedControl = "" }) {
                         if (settings.activeNavigationBarStyle.isFloating) {
                             OpacitySlider("底栏背景不透明度", settings.floatingBarOpacity, viewModel::setFloatingBarOpacity, minimum = 0f)
-                            Text("0% 时保留导航图标和选中标记，背景完全透明。", style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                if (settings.activeNavigationBarStyle == NavigationBarStyle.LIQUID_GLASS)
+                                    "0% 时去掉底色，已开启的模糊仍会保留。"
+                                else "0% 时背景完全透明，保留导航图标和选中标记。",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
                         } else Text("当前底栏样式没有独立背景透明度。可先在上方选择悬浮样式，现有选择不会自动改变。", style = MaterialTheme.typography.bodySmall)
                     }
                     if (settings.activeNavigationBarStyle.isFloating) {
                         CustomizationGroup("底栏尺寸与特效", "高度、间距、圆角、阴影与模糊", initiallyExpanded = false, forceExpanded = searching) {
                             if (settings.activeNavigationBarStyle == NavigationBarStyle.LIQUID_GLASS) {
                                 DraftIntSlider("高斯模糊 ", "dp", settings.floatingBarBlur, viewModel::setFloatingBarBlur, 0f..40f, steps = 7)
-                                Text("支持的系统会显示实时模糊与玻璃折射，其他设备保留透明面板。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    if (com.animeow.app.ui.theme.LocalGlassQuality.current == com.animeow.app.ui.theme.GlassQuality.LOW)
+                                        "当前系统或玻璃性能档位使用半透明底色。"
+                                    else "模糊强度独立于底色；轻量档位使用半透明底色。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                             DraftIntSlider("胶囊高度 ", "dp", settings.floatingBarHeight, viewModel::setFloatingBarHeight, 48f..80f, steps = 7)
                             DraftIntSlider("左右边距 ", "dp", settings.floatingBarHorizontalMargin, viewModel::setFloatingBarHorizontalMargin, 0f..60f)
@@ -890,6 +921,31 @@ fun CustomizationScreen(
                         settings.showStatistics,
                         viewModel::setShowStatistics,
                         enabled = settings.canSetNavigationDestinationVisible("statistics", !settings.showStatistics),
+                    )
+                    ToggleRow(
+                        "显示助手",
+                        "将 AI 助手加入可排序主导航（默认关闭）",
+                        settings.showAssistant,
+                        viewModel::setShowAssistant,
+                        enabled = settings.canSetNavigationDestinationVisible("assistant", !settings.showAssistant),
+                    )
+                    ToggleRow(
+                        "首页顶部助手入口",
+                        "在收藏页顶栏显示 AI 助手入口（关闭后仍可在全部工具打开）",
+                        settings.showAgentEntryInHome,
+                        viewModel::setShowAgentEntryInHome,
+                    )
+                    ToggleRow(
+                        "我的页助手入口",
+                        "在“我的”页顶栏显示 AI 助手入口",
+                        settings.showAgentEntryInProfile,
+                        viewModel::setShowAgentEntryInProfile,
+                    )
+                    ToggleRow(
+                        "详情页助手入口",
+                        "在作品详情页顶栏显示“问 AI 助手”",
+                        settings.showAgentEntryInDetail,
+                        viewModel::setShowAgentEntryInDetail,
                     )
                     ToggleRow(
                         "剪贴板分享码识别",
@@ -1510,13 +1566,12 @@ private fun PreviewBlock(
 private fun PageTransitionChooser(
     selected: PageTransitionStyle,
     motionLevel: MotionLevel,
+    transparentPages: Boolean,
     onSelected: (PageTransitionStyle) -> Unit,
 ) {
     var previewStyle by remember(selected) { mutableStateOf(selected) }
     var previewStep by rememberSaveable { mutableIntStateOf(0) }
-    var previewDirection by rememberSaveable { mutableIntStateOf(1) }
-    val reducedMotion = motionLevel == MotionLevel.REDUCED
-    val previewDuration = scaledMotionDurationMillis(460, motionLevel)
+    val transitions = PageTransitions(previewStyle, motionLevel, transparentPages)
 
     Text("页面切换风格", style = MaterialTheme.typography.labelLarge)
     ChoiceFlow(
@@ -1526,7 +1581,6 @@ private fun PageTransitionChooser(
         onSelected = { style ->
             previewStyle = style
             onSelected(style)
-            previewDirection = 1
             previewStep += 1
         },
     )
@@ -1546,25 +1600,19 @@ private fun PageTransitionChooser(
                 .fillMaxWidth()
                 .height(156.dp),
             transitionSpec = {
-                if (motionLevel == MotionLevel.NONE) {
-                    EnterTransition.None togetherWith ExitTransition.None
-                } else {
-                    pageSwitchEnterTransition(
-                        style = previewStyle,
-                        durationMillis = previewDuration,
-                        direction = previewDirection,
-                        reduced = reducedMotion,
-                    ) togetherWith pageSwitchExitTransition(
-                        style = previewStyle,
-                        durationMillis = previewDuration,
-                        direction = previewDirection,
-                        reduced = reducedMotion,
-                    )
+                val forward = targetState > initialState
+                val direction = if (forward) 1 else -1
+                (transitions.enter(direction, foreground = forward) togetherWith
+                    transitions.exit(direction, foreground = !forward)).apply {
+                    targetContentZIndex = targetState.toFloat()
                 }
             },
             label = "page_transition_preview",
         ) { step ->
-            MotionPreviewPage(showLibrary = (step and 1) == 0)
+            MotionPreviewPage(
+                showLibrary = (step and 1) == 0,
+                background = if (transparentPages) Color.Transparent else MaterialTheme.colorScheme.surfaceContainerHigh,
+            )
         }
     }
     Row(
@@ -1573,13 +1621,11 @@ private fun PageTransitionChooser(
     ) {
         TextButton(
             onClick = {
-                previewDirection = -1
                 previewStep -= 1
             },
         ) { Text("向右返回") }
         TextButton(
             onClick = {
-                previewDirection = 1
                 previewStep += 1
             },
         ) { Text("向左前进") }
@@ -1594,10 +1640,11 @@ private fun PageTransitionChooser(
 }
 
 @Composable
-private fun MotionPreviewPage(showLibrary: Boolean) {
+private fun MotionPreviewPage(showLibrary: Boolean, background: Color) {
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .background(background)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {

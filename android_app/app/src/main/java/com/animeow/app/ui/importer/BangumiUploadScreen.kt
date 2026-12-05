@@ -8,12 +8,14 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -21,7 +23,10 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
@@ -34,6 +39,9 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.animeow.app.data.bangumi.*
+import com.animeow.app.ui.components.AniMeowCoverImage
+import com.animeow.app.ui.components.AppSurfaceCard
+import com.animeow.app.ui.components.AppSurfaceRole
 import com.animeow.app.ui.components.motionAnimateContentSize
 import com.animeow.app.ui.components.motionAnimateItem
 import com.animeow.app.ui.components.motionAnimationSpec
@@ -44,9 +52,12 @@ import com.animeow.app.ui.components.motionFadeIn
 import com.animeow.app.ui.components.motionFadeOut
 import com.animeow.app.ui.components.motionFadeThroughSpec
 import com.animeow.app.ui.components.motionShrinkOut
+import com.animeow.app.ui.games.MediaCategoryTabs
 import com.animeow.app.ui.theme.LocalMotionLevel
+import com.animeow.app.ui.theme.tabularNumbers
 import com.animeow.app.ui.icons.AppIcon
 import com.animeow.app.ui.icons.AppIcons
+import com.animeow.app.util.shareTextAsFile
 import org.json.JSONObject
 
 private enum class BangumiPreviewTab { DIFF, NEW_REMOTE, UNLINKED, REMOTE_ONLY, ALL_LOCAL }
@@ -71,6 +82,7 @@ internal fun BangumiUploadScreen(
     var activeTab by rememberSaveable(state.kind) { mutableStateOf(BangumiPreviewTab.DIFF) }
     var statusFilter by rememberSaveable(state.kind, activeTab) { mutableStateOf<String?>(null) }
     var onlyCoreDiff by rememberSaveable(state.kind) { mutableStateOf(false) }
+    var onlySelected by rememberSaveable(state.kind) { mutableStateOf(false) }
     var guideExpanded by rememberSaveable(state.preview == null) { mutableStateOf(state.preview == null) }
     var confirm by rememberSaveable { mutableStateOf(false) }
     var confirmStop by rememberSaveable { mutableStateOf(false) }
@@ -88,17 +100,16 @@ internal fun BangumiUploadScreen(
     }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.refreshSession() }
     fun back() {
-        when {
-            state.uploading -> confirmStop = true
-            state.reading -> viewModel.cancelRead()
-            else -> onBack()
-        }
+        onBack()
     }
-    BackHandler(state.busy) { back() }
     val report = remember(state.report) { state.report?.let { runCatching { JSONObject(it) }.getOrNull() } }
     val reportEntries = remember(report) {
         val items = report?.optJSONArray("items") ?: return@remember emptyList()
         (0 until items.length()).map { items.getJSONObject(it) }
+    }
+    val orderedReportEntries = remember(reportEntries, state.uploading) {
+        if (state.uploading) reportEntries
+        else reportEntries.sortedByDescending { it.optString("state") in setOf("skipped", "failed", "uncertain") }
     }
     val uploadTotal = reportEntries.size
     val uploadCompleted = remember(reportEntries) {
@@ -114,9 +125,14 @@ internal fun BangumiUploadScreen(
             activeTab = BangumiPreviewTab.DIFF
             statusFilter = null
             onlyCoreDiff = false
+            onlySelected = false
+            guideExpanded = false
             linkTarget = null
             bookTarget = null
         }
+    }
+    LaunchedEffect(state.selectedCount) {
+        if (state.selectedCount == 0 && onlySelected) onlySelected = false
     }
 
     val preview = state.preview
@@ -137,11 +153,12 @@ internal fun BangumiUploadScreen(
     val distinctStatuses = remember(tabLocalRows) {
         tabLocalRows.groupingBy { it.local.status }.eachCount().entries.sortedByDescending { it.value }
     }
-    val rows = remember(tabLocalRows, statusFilter, onlyCoreDiff, hasExtraOnlyRows, query) {
+    val rows = remember(tabLocalRows, statusFilter, onlyCoreDiff, onlySelected, state.choices, hasExtraOnlyRows, query) {
         val trimmed = query.trim()
         tabLocalRows.filter { row ->
             (statusFilter == null || row.local.status == statusFilter) &&
                 (!onlyCoreDiff || !hasExtraOnlyRows || row.hasCoreDiff) &&
+                (!onlySelected || state.choices[row.local.id]?.selected == true) &&
                 (trimmed.isEmpty() || row.local.title.contains(trimmed, true) || row.local.subjectId?.toString()?.contains(trimmed) == true)
         }
     }
@@ -160,6 +177,14 @@ internal fun BangumiUploadScreen(
                 navigationIcon = {
                     IconButton(onClick = ::back) { AppIcon(AppIcons.Back, contentDescription = "返回") }
                 },
+                actions = {
+                    IconButton(onClick = { guideExpanded = !guideExpanded }) {
+                        AppIcon(
+                            AppIcons.Info,
+                            contentDescription = if (guideExpanded) "收起使用说明" else "查看使用说明",
+                        )
+                    }
+                },
             )
         },
         bottomBar = {
@@ -176,49 +201,54 @@ internal fun BangumiUploadScreen(
                     label = "bangumiUploadBottomBar",
                 ) { isUploading ->
                     if (isUploading) {
-                        Surface(tonalElevation = 3.dp) {
-                            Column(
-                                Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Row(
-                                    Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
+                        Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                            Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
+                                HorizontalDivider(thickness = 0.75.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                                Column(
+                                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text(
-                                            if (uploadTotal > 0) "同步进度：$uploadCompleted / $uploadTotal 部" else "正在准备同步队列…",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                        uploadCurrentTitle?.let {
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                             Text(
-                                                "正在处理《$it》",
+                                                if (uploadTotal > 0) "同步进度：$uploadCompleted / $uploadTotal 部" else "正在准备同步队列…",
+                                                style = MaterialTheme.typography.labelLarge.tabularNumbers,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            Text(
+                                                uploadCurrentTitle?.let { "正在处理《$it》（离开页面仍会在后台继续）" }
+                                                    ?: "离开页面仍会在后台继续同步",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                             )
                                         }
+                                        Spacer(Modifier.width(8.dp))
+                                        TextButton(onClick = onBack) {
+                                            Text("后台运行")
+                                        }
+                                        OutlinedButton(onClick = viewModel::stopAfterCurrent, enabled = !state.stopping, shape = CircleShape) {
+                                            Text(if (state.stopping) "正在停止…" else "停止后续")
+                                        }
                                     }
-                                    Spacer(Modifier.width(8.dp))
-                                    OutlinedButton(onClick = viewModel::stopAfterCurrent, enabled = !state.stopping) {
-                                        Text(if (state.stopping) "正在停止…" else "停止后续")
+                                    if (uploadTotal > 0) {
+                                        LinearProgressIndicator(
+                                            progress = { (uploadCompleted.toFloat() / uploadTotal.toFloat()).coerceIn(0f, 1f) },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    } else {
+                                        LinearProgressIndicator(Modifier.fillMaxWidth())
                                     }
-                                }
-                                if (uploadTotal > 0) {
-                                    LinearProgressIndicator(
-                                        progress = { (uploadCompleted.toFloat() / uploadTotal.toFloat()).coerceIn(0f, 1f) },
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                } else {
-                                    LinearProgressIndicator(Modifier.fillMaxWidth())
                                 }
                             }
                         }
                     } else if (preview != null) {
-                        Surface(tonalElevation = 3.dp) {
+                        Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                             val uploadCount = state.choices.values.count { it.uploadSelected }
                             val adoptCount = state.choices.values.count { it.downloadSelected }
                             val newSelectedCount = preview.rows.count { it.remote == null && state.choices[it.local.id]?.selected == true }
@@ -227,35 +257,40 @@ internal fun BangumiUploadScreen(
                             } else {
                                 buildString {
                                     append("已选 ${state.selectedCount} 部（")
-                                    val parts = mutableListOf<String>()
-                                    if (uploadCount > 0) {
-                                        parts += if (newSelectedCount > 0) "上传 $uploadCount，含新建 $newSelectedCount" else "上传 $uploadCount"
+                                    val parts = buildList {
+                                        if (uploadCount > 0) {
+                                            add(if (newSelectedCount > 0) "上传 $uploadCount，含新建 $newSelectedCount" else "上传 $uploadCount")
+                                        }
+                                        if (adoptCount > 0) add("采用 $adoptCount")
                                     }
-                                    if (adoptCount > 0) parts += "采用 $adoptCount"
                                     append(parts.joinToString(" · "))
                                     append("）")
                                 }
                             }
-                            Column(
-                                Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Row(
-                                    Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
+                            Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
+                                HorizontalDivider(thickness = 0.75.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                                Column(
+                                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Text(summary, style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
-                                    if (state.selectedCount > 0) {
-                                        TextButton(onClick = viewModel::clearSelection) { Text("清空") }
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(summary, style = MaterialTheme.typography.labelLarge.tabularNumbers, modifier = Modifier.weight(1f))
+                                        if (state.selectedCount > 0) {
+                                            TextButton(onClick = viewModel::clearSelection) { Text("清空") }
+                                        }
                                     }
-                                }
-                                Button(
-                                    onClick = { confirm = true },
-                                    enabled = state.selectedCount > 0,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text("核对并确认合并")
+                                    Button(
+                                        onClick = { confirm = true },
+                                        enabled = state.selectedCount > 0,
+                                        shape = CircleShape,
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
+                                    ) {
+                                        Text("核对并确认合并")
+                                    }
                                 }
                             }
                         }
@@ -270,73 +305,76 @@ internal fun BangumiUploadScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                ElevatedCard(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            Modifier.fillMaxWidth().clickable { guideExpanded = !guideExpanded },
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                if (preview == null) "选择每个字段的合并方向" else "合并说明与安全规则",
-                                fontWeight = FontWeight.Bold,
-                                style = MaterialTheme.typography.titleMedium,
-                                modifier = Modifier.weight(1f),
-                            )
-                            AppIcon(
-                                if (guideExpanded) AppIcons.Collapse else AppIcons.Expand,
-                                contentDescription = if (guideExpanded) "收起说明" else "展开说明",
-                            )
-                        }
-                        AnimatedVisibility(
-                            visible = guideExpanded,
-                            enter = motionExpandIn(),
-                            exit = motionShrinkOut(),
-                        ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                AnimatedVisibility(
+                    visible = guideExpanded,
+                    enter = motionExpandIn(),
+                    exit = motionShrinkOut(),
+                ) {
+                    AppSurfaceCard(
+                        role = AppSurfaceRole.SECONDARY_CONTAINER,
+                        shape = MaterialTheme.shapes.large,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                Modifier.fillMaxWidth().clickable { guideExpanded = false },
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 Text(
-                                    "操作步骤：① 登录并连接 Bangumi 账号 → ② 点击下方「读取完整收藏对比」 → ③ 用筛选与批量操作勾选差异并确认合并。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.SemiBold,
+                                    if (preview == null) "选择每个字段的合并方向" else "合并说明与安全规则",
+                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    modifier = Modifier.weight(1f),
                                 )
-                                Text("先读取自己的完整收藏（含私密），每个字段可上传本机值，或采用 Bangumi 值。未选择的字段和远端独有收藏保留。")
-                                Text(
-                                    when (state.kind) {
-                                        BangumiUploadKind.ANIME -> "支持状态、整数评分与本篇连续已看进度；跳集或映射不完整时保留进度。"
-                                        BangumiUploadKind.BOOK -> "书籍卷数、话数独立记录，需逐项选择；旧通用阅读进度不会自动转换。"
-                                        BangumiUploadKind.GAME -> "支持状态、整数评分、标签与短评；游戏时长保留原样。"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                                Text(
-                                    "标签、短评需展开卡片逐项选择，批量选择不会改动它们。已有收藏的私密设置保留，新建默认仅自己可见。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
+                                AppIcon(AppIcons.Collapse, contentDescription = "收起说明")
                             }
+                            Text(
+                                "操作步骤：① 连接 Bangumi 账号 → ② 读取完整收藏对比 → ③ 按筛选与方向勾选差异后确认合并。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text("先读取自己的完整收藏（含私密），每个字段可上传本机值，或采用 Bangumi 值。未选择的字段和远端独有收藏保留。",
+                                style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                when (state.kind) {
+                                    BangumiUploadKind.ANIME -> "支持状态、整数评分与本篇连续已看进度；跳集或映射不完整时保留进度。"
+                                    BangumiUploadKind.BOOK -> "书籍卷数、话数独立记录，需逐项选择；旧通用阅读进度不会自动转换。"
+                                    BangumiUploadKind.GAME -> "支持状态、整数评分、标签与短评；游戏时长保留原样。"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                "标签、短评需展开卡片逐项选择，批量选择不会改动它们。已有收藏的私密设置保留，新建默认仅自己可见。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
                 }
             }
 
             item {
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        BangumiUploadKind.entries.forEach { kind ->
-                            FilterChip(
-                                selected = state.kind == kind,
-                                onClick = { viewModel.chooseKind(kind) },
-                                enabled = !state.busy,
-                                label = { Text(kind.label) },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MediaCategoryTabs(
+                        items = BangumiUploadKind.entries.map { it.name to it.label },
+                        selectedKey = state.kind.name,
+                        onSelected = { key ->
+                            if (!state.busy) {
+                                BangumiUploadKind.entries.firstOrNull { it.name == key }?.let(viewModel::chooseKind)
+                            }
+                        },
+                    )
                     Button(
                         onClick = viewModel::read,
                         enabled = !state.busy,
-                        modifier = Modifier.fillMaxWidth(),
+                        shape = CircleShape,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                     ) {
+                        AppIcon(AppIcons.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
                         Text("读取完整收藏对比")
                     }
                 }
@@ -420,23 +458,48 @@ internal fun BangumiUploadScreen(
 
             if (preview == null && report != null) {
                 item { ReportSummaryCard(report, reportEntries, state.uploading, !state.busy) { confirmExport = true } }
-                items(reportEntries, key = { "result-${it.optLong("local_id")}" }) { entry -> ReportEntryCard(entry) }
+                items(orderedReportEntries, key = { "result-${it.optLong("local_id")}" }) { entry -> ReportEntryCard(entry) }
             }
 
             preview?.let { currentPreview ->
                 item {
-                    ElevatedCard(Modifier.fillMaxWidth()) {
+                    AppSurfaceCard(role = AppSurfaceRole.PRIMARY_CARD, shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    "已核对 @${currentPreview.account.username}（${currentPreview.account.bangumiId}）",
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    "远端 ${currentPreview.remoteCount} 项 · 本机 ${currentPreview.rows.size} 项（待新建 $newRemoteCount · 未关联 $unlinkedCount · 仅远端 ${currentPreview.remoteOnly.size}）；对比 10 分钟内有效。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        "@${currentPreview.account.username}（${currentPreview.account.bangumiId}）",
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = MaterialTheme.typography.titleSmall,
+                                    )
+                                    Text(
+                                        "对比 10 分钟内有效",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    listOf(
+                                        "远端" to currentPreview.remoteCount,
+                                        "待新建" to newRemoteCount,
+                                        "未关联" to unlinkedCount,
+                                        "仅 BGM" to currentPreview.remoteOnly.size,
+                                    ).forEach { (label, count) ->
+                                        Surface(
+                                            modifier = Modifier.weight(1f),
+                                            shape = MaterialTheme.shapes.small,
+                                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        ) {
+                                            Column(
+                                                Modifier.padding(vertical = 6.dp, horizontal = 4.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                            ) {
+                                                Text(count.toString(), style = MaterialTheme.typography.titleSmall.tabularNumbers, fontWeight = FontWeight.Bold)
+                                                Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                                            }
+                                        }
+                                    }
+                                }
                             }
 
                             FlowRow(
@@ -479,6 +542,8 @@ internal fun BangumiUploadScreen(
                                 value = query,
                                 onValueChange = { query = it },
                                 label = { Text("按标题或编号查找") },
+                                leadingIcon = { AppIcon(AppIcons.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                shape = RoundedCornerShape(16.dp),
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
                                 enabled = !state.busy,
@@ -495,7 +560,7 @@ internal fun BangumiUploadScreen(
                                 },
                             )
 
-                            if (activeTab != BangumiPreviewTab.REMOTE_ONLY && (distinctStatuses.size >= 2 || hasExtraOnlyRows)) {
+                            if (activeTab != BangumiPreviewTab.REMOTE_ONLY && (distinctStatuses.size >= 2 || hasExtraOnlyRows || state.selectedCount > 0)) {
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -522,6 +587,14 @@ internal fun BangumiUploadScreen(
                                             onClick = { onlyCoreDiff = !onlyCoreDiff },
                                             enabled = !state.busy,
                                             label = { Text("仅看状态/评分/进度差异") },
+                                        )
+                                    }
+                                    if (state.selectedCount > 0) {
+                                        FilterChip(
+                                            selected = onlySelected,
+                                            onClick = { onlySelected = !onlySelected },
+                                            enabled = !state.busy,
+                                            label = { Text("仅看已选 (${state.selectedCount})") },
                                         )
                                     }
                                 }
@@ -662,7 +735,7 @@ internal fun BangumiUploadScreen(
 
                 if (report != null) {
                     item { ReportSummaryCard(report, reportEntries, state.uploading, !state.busy) { confirmExport = true } }
-                    items(reportEntries, key = { "result-${it.optLong("local_id")}" }) { entry -> ReportEntryCard(entry) }
+                    items(orderedReportEntries, key = { "result-${it.optLong("local_id")}" }) { entry -> ReportEntryCard(entry) }
                 }
             }
         }
@@ -764,17 +837,37 @@ internal fun BangumiUploadScreen(
         dismissButton = { TextButton(onClick = { confirmStop = false }) { Text("继续上传") } },
     )
 
-    if (confirmExport) AlertDialog(
-        onDismissRequest = { confirmExport = false },
-        title = { Text("导出上传快照？") },
-        text = { Text("文件可能包含私密收藏、短评与标签快照，请妥善保管；导出不会自动发送给其他人。") },
-        confirmButton = {
-            TextButton(onClick = { confirmExport = false; export.launch("AniMeow-Bangumi-${System.currentTimeMillis()}.json") }) {
-                Text("选择保存位置")
-            }
-        },
-        dismissButton = { TextButton(onClick = { confirmExport = false }) { Text("取消") } },
-    )
+    if (confirmExport) {
+        val shareContext = LocalContext.current
+        AlertDialog(
+            onDismissRequest = { confirmExport = false },
+            title = { Text("导出或分享上传快照？") },
+            text = { Text("文件可能包含私密收藏、短评与标签快照，请妥善保管；仅在你主动选择分享目标时才会发送。") },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            confirmExport = false
+                            val reportText = state.report ?: return@TextButton
+                            shareTextAsFile(
+                                context = shareContext,
+                                fileName = "AniMeow-Bangumi-${System.currentTimeMillis()}.json",
+                                content = reportText,
+                                mimeType = "application/json",
+                                chooserTitle = "分享同步快照与结果",
+                            )
+                        },
+                    ) {
+                        Text("分享文件")
+                    }
+                    TextButton(onClick = { confirmExport = false; export.launch("AniMeow-Bangumi-${System.currentTimeMillis()}.json") }) {
+                        Text("保存本地")
+                    }
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmExport = false }) { Text("取消") } },
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -818,8 +911,12 @@ private fun BatchOperationsCard(
     val downloadFieldOptions = remember(rows, choices, kind) { fieldOptions(BangumiBatchDirection.DOWNLOAD) }
     if (uploadableCount == 0 && downloadableCount == 0 && totalSelectedCount == 0) return
 
-    ElevatedCard(Modifier.fillMaxWidth()) {
-        Column(Modifier.motionAnimateContentSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    AppSurfaceCard(
+        role = AppSurfaceRole.SECONDARY_CONTAINER,
+        shape = MaterialTheme.shapes.large,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.motionAnimateContentSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -827,7 +924,7 @@ private fun BatchOperationsCard(
             ) {
                 Text(
                     "批量操作（当前列表 ${rows.size} 部）",
-                    style = MaterialTheme.typography.titleSmall,
+                    style = MaterialTheme.typography.titleSmall.tabularNumbers,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f),
                 )
@@ -841,7 +938,13 @@ private fun BatchOperationsCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (uploadableCount > 0) {
-                    FilledTonalButton(onClick = { onSelectRows(rowIds, false) }) {
+                    FilledTonalButton(
+                        onClick = { onSelectRows(rowIds, false) },
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        ),
+                    ) {
                         Text("全选可上传差异 ($uploadableCount)")
                     }
                 }
@@ -851,7 +954,13 @@ private fun BatchOperationsCard(
                     }
                 }
                 if (downloadableCount > 0) {
-                    OutlinedButton(onClick = { onSelectDownloadRows(rowIds) }) {
+                    FilledTonalButton(
+                        onClick = { onSelectDownloadRows(rowIds) },
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                        ),
+                    ) {
                         Text("全选可采用差异 ($downloadableCount)")
                     }
                 }
@@ -859,7 +968,7 @@ private fun BatchOperationsCard(
 
             if (uploadFieldOptions.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("按字段批量上传到 Bangumi", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("按字段批量上传到 Bangumi", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -868,6 +977,10 @@ private fun BatchOperationsCard(
                             FilterChip(
                                 selected = opt.selected == opt.total && opt.total > 0,
                                 onClick = { onToggleField(rowIds, opt.direction, opt.field) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                ),
                                 label = { Text(opt.label) },
                             )
                         }
@@ -877,7 +990,7 @@ private fun BatchOperationsCard(
 
             if (downloadFieldOptions.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("按字段批量采用 Bangumi 值", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("按字段批量采用 Bangumi 值", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.tertiary)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -886,6 +999,10 @@ private fun BatchOperationsCard(
                             FilterChip(
                                 selected = opt.selected == opt.total && opt.total > 0,
                                 onClick = { onToggleField(rowIds, opt.direction, opt.field) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                                ),
                                 label = { Text(opt.label) },
                             )
                         }
@@ -895,7 +1012,7 @@ private fun BatchOperationsCard(
 
             Text(
                 "安全提示：批量操作只勾选状态、非零整数评分与向前推进的集数；清空评分、回退进度、标签、短评和书籍卷话需在下方卡片逐项勾选。",
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
@@ -916,8 +1033,13 @@ private fun ReportSummaryCard(
             Text("@${report.optString("username")}（${report.optLong("bangumi_id")}）", style = MaterialTheme.typography.bodySmall)
             val merged = entries.count { it.optString("state") in setOf("uploaded", "downloaded", "merged") }
             val uncertain = entries.count { it.optString("state") in setOf("uncertain", "in_flight") }
-            val unfinished = entries.count { it.optString("state") !in setOf("uploaded", "downloaded", "merged", "uncertain", "in_flight") }
-            Text("已核对合并 $merged · 待核实 $uncertain · 未执行或未完成 $unfinished")
+            val skipped = entries.count { it.optString("state") == "skipped" }
+            val failed = entries.count { it.optString("state") == "failed" }
+            val pending = entries.size - merged - uncertain - skipped - failed
+            Text("已核对合并 $merged · 已跳过 $skipped · 准备失败 $failed · 待核实 $uncertain · 未执行 $pending")
+            if (skipped > 0) {
+                Text("跳过的作品保留原记录，原因见下方。", style = MaterialTheme.typography.bodySmall)
+            }
             if (!uploading && report.optString("state") in setOf("running", "interrupted", "failed", "stopped")) {
                 Text(
                     "上次操作未正常结束或未全部完成。请重新读取对比后再选择剩余差异，不会自动重放。",
@@ -1019,8 +1141,20 @@ private fun UploadRowCard(
         label = "uploadRowContainerColor",
     )
 
+    val badgeContainerColor = when {
+        choice.uploadSelected && choice.downloadSelected -> MaterialTheme.colorScheme.secondaryContainer
+        choice.uploadSelected -> MaterialTheme.colorScheme.primaryContainer
+        else -> MaterialTheme.colorScheme.tertiaryContainer
+    }
+    val badgeContentColor = when {
+        choice.uploadSelected && choice.downloadSelected -> MaterialTheme.colorScheme.onSecondaryContainer
+        choice.uploadSelected -> MaterialTheme.colorScheme.onPrimaryContainer
+        else -> MaterialTheme.colorScheme.onTertiaryContainer
+    }
+    val coverUrl = row.local.anime?.coverUrl ?: row.local.game?.coverUrl
     OutlinedCard(
         modifier = modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
         border = BorderStroke(
             width = borderWidth,
             color = borderColor,
@@ -1029,45 +1163,56 @@ private fun UploadRowCard(
             containerColor = containerColor,
         ),
     ) {
-        Column(Modifier.motionAnimateContentSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(row.local.title, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        row.local.subjectId?.let { "Bangumi #$it · ${if (row.remote == null) "将新建收藏" else "已有收藏"}" }
-                            ?: "尚未关联 Bangumi 编号",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    if (badgeText != null) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            shape = RoundedCornerShape(999.dp),
-                        ) {
-                            Text(
-                                badgeText,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                            )
+        Column(Modifier.motionAnimateContentSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
+                AniMeowCoverImage(
+                    model = coverUrl,
+                    contentDescription = row.local.title,
+                    modifier = Modifier.size(46.dp, 64.dp).clip(MaterialTheme.shapes.small),
+                    placeholderTitle = row.local.title,
+                    subjectType = row.local.anime?.subjectType ?: if (row.local.game != null) "game" else null,
+                    contentScale = ContentScale.Crop,
+                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(row.local.title, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            row.local.subjectId?.let { "Bangumi #$it · ${if (row.remote == null) "将新建收藏" else "已有收藏"}" }
+                                ?: "尚未关联 Bangumi 编号",
+                            style = MaterialTheme.typography.bodySmall.tabularNumbers,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (badgeText != null) {
+                            Surface(
+                                color = badgeContainerColor,
+                                shape = CircleShape,
+                            ) {
+                                Text(
+                                    badgeText,
+                                    style = MaterialTheme.typography.labelSmall.tabularNumbers,
+                                    color = badgeContentColor,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                )
+                            }
                         }
                     }
+                    Text(
+                        buildString {
+                            append("本机：${row.local.status} · ${row.local.ratingText}")
+                            when (row.local.kind) {
+                                BangumiUploadKind.ANIME -> row.local.progress?.let { append(" · 已看 $it 集") }
+                                BangumiUploadKind.BOOK -> append(" · ${row.local.bookVolumes?.toString() ?: "未知"} 卷 / ${row.local.bookChapters?.toString() ?: "未知"} 话")
+                                BangumiUploadKind.GAME -> Unit
+                            }
+                        },
+                        style = MaterialTheme.typography.bodySmall.tabularNumbers,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-                Text(
-                    buildString {
-                        append("本机：${row.local.status} · ${row.local.ratingText}")
-                        when (row.local.kind) {
-                            BangumiUploadKind.ANIME -> row.local.progress?.let { append(" · 已看 $it 集") }
-                            BangumiUploadKind.BOOK -> append(" · ${row.local.bookVolumes?.toString() ?: "未知"} 卷 / ${row.local.bookChapters?.toString() ?: "未知"} 话")
-                            BangumiUploadKind.GAME -> Unit
-                        }
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
 
             row.blocked?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
@@ -1411,37 +1556,53 @@ private fun MergeFieldRow(
     onToggleDownload: () -> Unit,
     enabled: Boolean,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(comparison, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            if (uploadLabel != null) {
-                FilterChip(
-                    selected = uploadSelected,
-                    enabled = enabled,
-                    onClick = onToggleUpload,
-                    label = {
-                        Text(
-                            uploadLabel,
-                            color = if (uploadWarning && !uploadSelected) MaterialTheme.colorScheme.error else Color.Unspecified,
-                        )
-                    },
-                )
-            }
-            if (downloadLabel != null) {
-                FilterChip(
-                    selected = downloadSelected,
-                    enabled = enabled,
-                    onClick = onToggleDownload,
-                    label = {
-                        Text(
-                            downloadLabel,
-                            color = if (downloadWarning && !downloadSelected) MaterialTheme.colorScheme.error else Color.Unspecified,
-                        )
-                    },
-                )
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(comparison, style = MaterialTheme.typography.bodySmall.tabularNumbers, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Medium)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (uploadLabel != null) {
+                    FilterChip(
+                        selected = uploadSelected,
+                        enabled = enabled,
+                        onClick = onToggleUpload,
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        ),
+                        label = {
+                            Text(
+                                uploadLabel,
+                                style = MaterialTheme.typography.labelMedium.tabularNumbers,
+                                color = if (uploadWarning && !uploadSelected) MaterialTheme.colorScheme.error else Color.Unspecified,
+                            )
+                        },
+                    )
+                }
+                if (downloadLabel != null) {
+                    FilterChip(
+                        selected = downloadSelected,
+                        enabled = enabled,
+                        onClick = onToggleDownload,
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                        ),
+                        label = {
+                            Text(
+                                downloadLabel,
+                                style = MaterialTheme.typography.labelMedium.tabularNumbers,
+                                color = if (downloadWarning && !downloadSelected) MaterialTheme.colorScheme.error else Color.Unspecified,
+                            )
+                        },
+                    )
+                }
             }
         }
     }

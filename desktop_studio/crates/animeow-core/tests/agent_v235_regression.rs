@@ -4,7 +4,7 @@ use animeow_core::agent::storage::{
 };
 use animeow_core::agent::tools_read::{
     compare_dates, evaluate_bangumi_matches, evaluate_bangumi_matches_with_mode,
-    LocalWorkVerifyTarget,
+    score_bangumi_candidate, LocalWorkVerifyTarget,
 };
 use animeow_core::agent::tools_write::{
     cancel_pending_proposal, commit_proposal, create_bulk_bind_proposal,
@@ -473,4 +473,53 @@ fn v235_custom_cover_import_export_and_merge_heal() {
     );
     let rel = healed_cover.strip_prefix("animeow-cover://").unwrap();
     assert!(dst_paths.covers_root.join(rel).is_file());
+}
+
+#[test]
+fn ordinary_english_words_do_not_disable_episode_matching() {
+    for title in ["The Long Road", "Project Nova"] {
+        let target = LocalWorkVerifyTarget {
+            work_id: 1,
+            kind: "anime".into(),
+            title: title.into(),
+            original_title: String::new(),
+            release_date: "2025-01-10".into(),
+            total_episodes: 12,
+            media_format: None,
+            tags: vec![],
+            existing_bangumi_id: None,
+        };
+        let candidate = hit("100", title, "", "2025-01-10", 12);
+        let scored = score_bangumi_candidate(&target, &candidate);
+        assert_eq!(scored.evidence["episodes_status"], "match", "{title}");
+        let result = evaluate_bangumi_matches(&target, vec![candidate], 3);
+        assert_eq!(result["matchStatus"], "exact_match", "{title}: {result}");
+    }
+}
+
+#[test]
+fn non_tv_format_skips_episode_comparison_without_a_mismatch() {
+    for title in ["测试作品ＯＶＡ２", "测试作品OAD"] {
+        let mut target = LocalWorkVerifyTarget {
+            work_id: 1,
+            kind: "anime".into(),
+            title: title.into(),
+            original_title: String::new(),
+            release_date: "2025-01-10".into(),
+            total_episodes: 2,
+            media_format: None,
+            tags: vec![],
+            existing_bangumi_id: None,
+        };
+        let candidate = hit("100", title, "", "2025-01-10", 2);
+        let scored = score_bangumi_candidate(&target, &candidate);
+        assert_eq!(scored.evidence["episodes_status"], "not_applicable", "{title}");
+        assert_eq!(scored.evidence["episodes_eq"], false);
+        assert!(!scored.reason.contains("集数不符"));
+
+        target.title = "测试作品".into();
+        let conflict = score_bangumi_candidate(&target, &candidate);
+        assert_eq!(conflict.evidence["variant_conflict"], true, "{title}");
+        assert!(conflict.blocked_exact);
+    }
 }

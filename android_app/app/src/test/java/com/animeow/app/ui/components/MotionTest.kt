@@ -66,8 +66,14 @@ class MotionTest {
         assertEquals(99, (reduced.fadeInSpec as TweenSpec).durationMillis)
         assertTrue(reduced.fadeOutSpec is TweenSpec)
         assertEquals(66, (reduced.fadeOutSpec as TweenSpec).durationMillis)
-        assertTrue(reduced.placementSpec is TweenSpec)
-        assertEquals(121, (reduced.placementSpec as TweenSpec).durationMillis)
+        assertNull(reduced.placementSpec)
+
+        val reducedPlacementOnly = buildMotionItemSpecs(MotionLevel.REDUCED, enableFade = false, enablePlacement = true)
+        assertTrue(reducedPlacementOnly.fadeInSpec is TweenSpec)
+        assertEquals(99, (reducedPlacementOnly.fadeInSpec as TweenSpec).durationMillis)
+        assertTrue(reducedPlacementOnly.fadeOutSpec is TweenSpec)
+        assertEquals(66, (reducedPlacementOnly.fadeOutSpec as TweenSpec).durationMillis)
+        assertNull(reducedPlacementOnly.placementSpec)
 
         assertTrue(full.fadeInSpec is TweenSpec)
         assertEquals(180, (full.fadeInSpec as TweenSpec).durationMillis)

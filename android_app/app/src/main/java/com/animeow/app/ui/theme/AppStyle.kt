@@ -209,7 +209,7 @@ enum class PageTransitionStyle(
     SOFT_FADE(
         "soft_fade",
         "柔和淡化",
-        "以淡化和轻微缩放切换，适合偏好克制效果的用户",
+        "上一页淡出后，下一页柔和淡入",
     );
 
     companion object {
@@ -236,21 +236,20 @@ enum class CoverBadgeStyle(
 enum class RatingIconStyle(
     val storageKey: String,
     val displayName: String,
-    val symbol: String,
 ) {
-    PAW("paw", "猫爪", "🐾"),
-    CAT("cat", "猫脸", "😺"),
-    STAR("star", "星星", "★"),
-    GLOWING_STAR("glowing_star", "亮闪星", "🌟"),
-    HEART("heart", "爱心", "♥"),
-    FIRE("fire", "火焰", "🔥"),
-    DIAMOND("diamond", "钻石", "◆"),
-    SPARKLES("sparkles", "闪光", "✨"),
-    THUMBS_UP("thumbs_up", "点赞", "👍"),
-    CLOVER("clover", "四叶草", "🍀"),
-    BLOSSOM("blossom", "樱花", "🌸"),
-    TROPHY("trophy", "奖杯", "🏆"),
-    NONE("none", "无图标", "");
+    PAW("paw", "猫爪"),
+    CAT("cat", "猫脸"),
+    STAR("star", "星星"),
+    GLOWING_STAR("glowing_star", "亮闪星"),
+    HEART("heart", "爱心"),
+    FIRE("fire", "火焰"),
+    DIAMOND("diamond", "钻石"),
+    SPARKLES("sparkles", "闪光"),
+    THUMBS_UP("thumbs_up", "点赞"),
+    CLOVER("clover", "四叶草"),
+    BLOSSOM("blossom", "樱花"),
+    TROPHY("trophy", "奖杯"),
+    NONE("none", "无图标");
 
     companion object {
         fun fromStorage(value: String?): RatingIconStyle =
@@ -499,7 +498,7 @@ enum class NavigationBarStyle(
     val description: String,
 ) {
     FLOATING("floating", "悬浮胶囊", "底部导航悬浮在内容之上，圆角胶囊造型更轻盈"),
-    LIQUID_GLASS("liquid_glass", "液态玻璃", "透过毛玻璃看见页面，选中胶囊平滑流动，支持调整透明度与模糊"),
+    LIQUID_GLASS("liquid_glass", "液态玻璃", "支持滑动底栏切换页面，也可分别调整底色和模糊强度"),
     MINIMAL("minimal", "极简线条", "轻量图标与滑动下划线，适合偏爱通透、安静的界面"),
     DEFAULT("default", "经典底栏", "贴近屏幕底部的传统导航栏，占用独立空间");
 
@@ -756,8 +755,12 @@ data class AppearanceSettings(
     val profileSearchStyle: ProfileSearchStyle = ProfileSearchStyle.INLINE,
     val showDiscovery: Boolean = true,
     val showCalendar: Boolean = true,
-    val showCommunity: Boolean = true,
+    val showCommunity: Boolean = DEFAULT_SHOW_COMMUNITY_TAB,
     val showStatistics: Boolean = false,
+    val showAssistant: Boolean = false,
+    val showAgentEntryInHome: Boolean = true,
+    val showAgentEntryInProfile: Boolean = true,
+    val showAgentEntryInDetail: Boolean = true,
     val detailModuleOrder: List<DetailModule> = DetailModule.entries,
     val hiddenDetailModules: Set<DetailModule> = emptySet(),
     val cardSwipeActionsEnabled: Boolean = false,
@@ -816,7 +819,7 @@ data class AppearanceSettings(
     val clipboardShareDetection: Boolean = false,
     val statusChipFilled: Boolean = true,
     val showVersionInProfile: Boolean = true,
-    val showCommunityActivityInProfile: Boolean = true,
+    val showCommunityActivityInProfile: Boolean = DEFAULT_SHOW_COMMUNITY_ACTIVITY_IN_PROFILE,
 ) {
     val activeCalendarLayoutPreset: CalendarLayoutPreset
         get() = if (frontendMode == FrontendMode.LEGACY) legacyCalendarLayoutPreset else calendarLayoutPreset
@@ -824,12 +827,14 @@ data class AppearanceSettings(
         get() = if (frontendMode == FrontendMode.LEGACY) legacyNavigationBarStyle else navigationBarStyle
 }
 
-val DEFAULT_NAVIGATION_ORDER = listOf("tracker", "discovery", "calendar", "community", "statistics", "profile")
+val DEFAULT_NAVIGATION_ORDER = listOf("tracker", "discovery", "calendar", "community", "statistics", "assistant", "profile")
+internal const val DEFAULT_SHOW_COMMUNITY_TAB = false
+internal const val DEFAULT_SHOW_COMMUNITY_ACTIVITY_IN_PROFILE = false
 
 const val MIN_VISIBLE_NAVIGATION_DESTINATIONS = 2
 const val MAX_VISIBLE_NAVIGATION_DESTINATIONS = 5
 
-private val OPTIONAL_NAVIGATION_ROUTES = listOf("discovery", "calendar", "community", "statistics")
+private val OPTIONAL_NAVIGATION_ROUTES = listOf("discovery", "calendar", "community", "statistics", "assistant")
 
 fun AppearanceSettings.isNavigationDestinationVisible(route: String): Boolean = when (route) {
     "tracker", "profile" -> true
@@ -837,6 +842,7 @@ fun AppearanceSettings.isNavigationDestinationVisible(route: String): Boolean = 
     "calendar" -> showCalendar
     "community" -> showCommunity
     "statistics" -> showStatistics
+    "assistant" -> showAssistant
     else -> false
 }
 
@@ -884,6 +890,7 @@ private fun AppearanceSettings.forceNavigationDestinationVisible(
     "calendar" -> copy(showCalendar = visible)
     "community" -> copy(showCommunity = visible)
     "statistics" -> copy(showStatistics = visible)
+    "assistant" -> copy(showAssistant = visible)
     else -> this
 }
 

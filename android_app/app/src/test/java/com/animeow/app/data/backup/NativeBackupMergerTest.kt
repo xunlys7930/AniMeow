@@ -533,6 +533,31 @@ class NativeBackupMergerTest {
     }
 
     @Test
+    fun editedWatchDateWinsAcrossMergeDirectionsAndPreservesRewatch() {
+        val old = "2026-09-06T20:00:00+08:00"
+        fun device(id: Int, recordDate: String, editedAt: Long? = null, rewatch: Boolean = false): JSONObject {
+            val record = row("id" to 1, "animeId" to id, "episode" to 12, "recordDate" to recordDate)
+            if (editedAt != null) record.put("originalRecordDate", old).put("recordDateEditedAt", editedAt)
+            val records = rows(record)
+            if (rewatch) records.put(row("id" to 2, "animeId" to id, "episode" to 12, "recordDate" to old, "recordSyncId" to "independent-rewatch"))
+            return snapshot("animes" to rows(row("id" to id, "title" to "作品")), "watch_records" to records)
+        }
+        val legacy = device(10, old)
+        val first = device(20, "2026-09-05", 500L, rewatch = true)
+        val last = device(30, "2026-09-04", 600L)
+        fun merge(a: JSONObject, b: JSONObject) = NativeBackupMerger.merge(a, b, includeCore = true, includeAnalysis = false)
+        for ((a, b) in listOf(legacy to first, first to legacy)) {
+            val merged = merge(a, b)
+            val result = merge(merge(last, merged), legacy).getJSONArray("watch_records")
+            assertEquals(2, result.length())
+            val byDate = (0 until result.length()).map { result.getJSONObject(it) }.associateBy { it.getString("recordDate") }
+            assertEquals(setOf("2026-09-04", old), byDate.keys)
+            assertEquals(old, byDate.getValue("2026-09-04").getString("originalRecordDate"))
+            assertEquals(600L, byDate.getValue("2026-09-04").getLong("recordDateEditedAt"))
+        }
+    }
+
+    @Test
     fun mergesLegacyReadingTypesIntoTheSingleBookType() {
         val local = snapshot(
             "animes" to rows(
@@ -572,6 +597,54 @@ class NativeBackupMergerTest {
         } finally {
             Locale.setDefault(previous)
         }
+    }
+
+    @Test
+    fun previewDiffAndPerItemDecisionsPreserveLocalOnlyAndAllowUseRemote() {
+        val local = snapshot(
+            "animes" to rows(
+                row("id" to 1, "title" to "作品A", "subjectType" to "anime", "status" to "想看", "watchedEpisodes" to 0),
+                row("id" to 2, "title" to "作品B", "subjectType" to "anime", "status" to "在看", "watchedEpisodes" to 5),
+                row("id" to 3, "title" to "作品D-仅本机", "subjectType" to "anime", "status" to "在看", "watchedEpisodes" to 2),
+            ),
+        )
+        val remote = snapshot(
+            "animes" to rows(
+                row("id" to 10, "title" to "作品A", "subjectType" to "anime", "status" to "在看", "watchedEpisodes" to 0),
+                row("id" to 11, "title" to "作品B", "subjectType" to "anime", "status" to "看完", "watchedEpisodes" to 12),
+                row("id" to 12, "title" to "作品C-跳过", "subjectType" to "anime", "status" to "想看", "watchedEpisodes" to 0),
+            ),
+        )
+
+        val diffs = NativeBackupMerger.previewDiff(local, remote)
+        val diffA = diffs.first { it.title == "作品A" }
+        val diffB = diffs.first { it.title == "作品B" }
+        val diffC = diffs.first { it.title == "作品C-跳过" }
+        val diffD = diffs.first { it.title == "作品D-仅本机" }
+        assertEquals(BackupDiffType.CHANGED, diffA.diffType)
+        assertEquals(BackupDiffType.CHANGED, diffB.diffType)
+        assertEquals(BackupDiffType.ONLY_REMOTE, diffC.diffType)
+        assertEquals(BackupDiffType.ONLY_LOCAL, diffD.diffType)
+
+        val merged = NativeBackupMerger.merge(
+            local = local,
+            remote = remote,
+            includeCore = true,
+            includeAnalysis = false,
+            itemDecisions = mapOf(
+                diffA.itemKey to MergeItemDecision.USE_REMOTE,
+                diffB.itemKey to MergeItemDecision.KEEP_LOCAL,
+                diffC.itemKey to MergeItemDecision.SKIP,
+            ),
+        )
+        val animes = merged.getJSONArray("animes")
+        assertEquals(3, animes.length())
+        val byTitle = (0 until animes.length()).map { animes.getJSONObject(it) }.associateBy { it.getString("title") }
+        assertEquals("在看", byTitle.getValue("作品A").getString("status"))
+        assertEquals("在看", byTitle.getValue("作品B").getString("status"))
+        assertEquals(5, byTitle.getValue("作品B").getInt("watchedEpisodes"))
+        assertFalse(byTitle.containsKey("作品C-跳过"))
+        assertEquals(2, byTitle.getValue("作品D-仅本机").getInt("watchedEpisodes"))
     }
 
     private fun JSONObject.ids(table: String): List<Long> = getJSONArray(table).let { array ->

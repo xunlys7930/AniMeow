@@ -133,6 +133,27 @@ class EpubBookParserTest {
     }
 
     @Test
+    fun readsLongChaptersWithoutTreatingTheTitleProbeAsAChapterSizeLimit() {
+        val epub = File(tempDir, "long-chapter.epub")
+        val chapter = "<html><head><title>长章节</title></head><body><p>" +
+            "这是一段较长的正文。".repeat(3000) + "正文末尾。</p></body></html>"
+        writeZip(epub, mapOf(
+            "META-INF/container.xml" to """<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>""".toByteArray(),
+            "book.opf" to """
+                <package><manifest><item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest>
+                <spine><itemref idref="chapter"/></spine></package>
+            """.trimIndent().toByteArray(),
+            "chapter.xhtml" to chapter.toByteArray(),
+        ))
+
+        val catalog = EpubBookParser.parseCatalog(epub, "测试书籍", requireChapterEntries = true)
+        val ref = catalog.chapters.single()
+        assertEquals("长章节", ref.title)
+        val blocks = EpubBookParser.loadChapterBlocks(epub, BookFileHasher.computeFingerprint(epub), ref, tempDir)
+        assertTrue(blocks.filterIsInstance<EbookBlock.Paragraph>().last().text.endsWith("正文末尾。"))
+    }
+
+    @Test
     fun rejectsZipPathTraversalEntriesInEpub() {
         val maliciousFile = File(tempDir, "evil.epub")
         writeZip(

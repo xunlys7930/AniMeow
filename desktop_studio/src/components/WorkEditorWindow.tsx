@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
   formatArchiveCode,
@@ -7,23 +7,26 @@ import {
   studioApi
 } from '../api'
 import { useDraggablePanel, useFloatingLayer } from '../utils/floatingLayer'
-import { startNativeWindowDragFromEvent } from '../utils/popout'
+import { argbIntToHex, useWatchStatuses } from '../utils/taxonomy'
 import { CoverImage } from './CoverImage'
 import { StudioSelect } from './StudioSelect'
 import { WorkExternalBindingCard } from './WorkExternalBindingModal'
-import type { CellPatch, CuratorItem } from '../types'
+import type { CellPatch, CuratorItem, WatchStatusItem } from '../types'
 
 interface WorkEditorWindowProps {
   item: CuratorItem
   mediaBaseUrl: string
   windowIndex: number
   focusSeq: number
+  watchStatuses?: WatchStatusItem[]
   onClose: () => void
   onUpdateCell: (patch: CellPatch) => Promise<void>
   onRefreshItems: () => Promise<void>
   onPopOut?: () => void
   onDockToMain?: () => void
   standalone?: boolean
+  externalCloseRef?: MutableRefObject<(() => void) | null>
+  onDirtyChange?: (dirty: boolean) => void
 }
 
 interface EditorDraft {
@@ -97,13 +100,17 @@ export function WorkEditorWindow({
   mediaBaseUrl,
   windowIndex,
   focusSeq,
+  watchStatuses: watchStatusesProp,
   onClose,
   onUpdateCell,
   onRefreshItems,
   onPopOut,
   onDockToMain,
-  standalone = false
+  standalone = false,
+  externalCloseRef,
+  onDirtyChange
 }: WorkEditorWindowProps) {
+  const watchStatuses = useWatchStatuses(watchStatusesProp)
   const { zIndex: winZ, bringToFront } = useFloatingLayer(true, 'panel')
   const {
     offset,
@@ -233,7 +240,15 @@ export function WorkEditorWindow({
           patch.rawRating = Math.max(0, Math.min(100, parsedRating))
         }
       }
-      if (draft.progressPrimary.trim() !== baseline.progressPrimary.trim()) {
+      const showLegacyBookProgress =
+        item.kind === 'book' &&
+        item.bookVolumes == null &&
+        item.bookChapters == null &&
+        item.progressPrimary > 0
+      if (
+        (item.kind !== 'book' || showLegacyBookProgress) &&
+        draft.progressPrimary.trim() !== baseline.progressPrimary.trim()
+      ) {
         const parsedProgress = Number.parseInt(draft.progressPrimary, 10)
         if (!Number.isNaN(parsedProgress)) {
           patch.progressPrimary = Math.max(0, parsedProgress)
@@ -342,6 +357,20 @@ export function WorkEditorWindow({
     proceedAction('close')
   }, [isDirty, proceedAction])
 
+  useEffect(() => {
+    if (!externalCloseRef) return
+    externalCloseRef.current = requestClose
+    return () => {
+      if (externalCloseRef.current === requestClose) {
+        externalCloseRef.current = null
+      }
+    }
+  }, [externalCloseRef, requestClose])
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty)
+  }, [isDirty, onDirtyChange])
+
   const requestPopOut = useCallback(() => {
     if (!onPopOut) return
     if (isDirty) {
@@ -350,15 +379,6 @@ export function WorkEditorWindow({
     }
     proceedAction('popout')
   }, [isDirty, onPopOut, proceedAction])
-
-  const requestDockToMain = useCallback(() => {
-    if (!onDockToMain) return
-    if (isDirty) {
-      setPendingGuardAction('dock')
-      return
-    }
-    proceedAction('dock')
-  }, [isDirty, onDockToMain, proceedAction])
 
   const handleRehydrate = async () => {
     if (rehydrating) return
@@ -434,15 +454,11 @@ export function WorkEditorWindow({
             }
       }
     >
-      {/* 拖拽标题栏 */}
+      {/* 拖拽标题栏（仅主窗内浮窗模式展示，独立系统窗口由外层统一标题栏承载） */}
+      {!standalone && (
       <div
-        {...(standalone ? {} : dragHandlers)}
-        onMouseDown={standalone ? startNativeWindowDragFromEvent : undefined}
-        title={
-          standalone
-            ? '按住标题栏可拖到桌面任意位置或副屏，双击最大化'
-            : '按住标题栏自由拖动窗口，双击归位；可同时打开多个作品编辑窗'
-        }
+        {...dragHandlers}
+        title="按住标题栏自由拖动窗口，双击归位；可同时打开多个作品编辑窗"
         style={{
           padding: '8px 12px',
           background: 'var(--bg-panel)',
@@ -481,7 +497,7 @@ export function WorkEditorWindow({
           )}
         </div>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-          {!standalone && onPopOut && (
+          {onPopOut && (
             <button
               type="button"
               className="btn btn-ghost"
@@ -492,18 +508,7 @@ export function WorkEditorWindow({
               独立窗口
             </button>
           )}
-          {standalone && onDockToMain && (
-            <button
-              type="button"
-              className="btn btn-ghost"
-              style={{ height: 24, fontSize: '0.8462rem' }}
-              title="将此作品编辑窗收回主窗口内显示"
-              onClick={requestDockToMain}
-            >
-              收回主窗
-            </button>
-          )}
-          {!standalone && isMoved && (
+          {isMoved && (
             <button type="button" className="btn btn-ghost" style={{ height: 24, fontSize: '0.8462rem' }} onClick={resetOffset}>
               归位
             </button>
@@ -519,6 +524,7 @@ export function WorkEditorWindow({
           </button>
         </div>
       </div>
+      )}
 
       {/* 未保存关闭/弹出/收回三选提醒条 */}
       {pendingGuardAction && (
@@ -652,12 +658,17 @@ export function WorkEditorWindow({
               ariaLabel="作品状态"
               minMenuWidth={140}
               maxMenuWidth={220}
-              options={[
-                ...(!statusOptionsFor(item.kind).includes(draft.status)
-                  ? [{ value: draft.status, label: draft.status }]
-                  : []),
-                ...statusOptionsFor(item.kind).map((st) => ({ value: st, label: st }))
-              ]}
+              options={statusOptionsFor(item.kind, draft.status, watchStatuses).map((st) => {
+                const ws =
+                  item.kind === 'anime' || item.kind === 'book'
+                    ? watchStatuses.find((w) => w.name === st)
+                    : undefined
+                return {
+                  value: st,
+                  label: st,
+                  dotColor: ws ? argbIntToHex(ws.color) ?? undefined : undefined
+                }
+              })}
             />
           </div>
 
@@ -676,27 +687,36 @@ export function WorkEditorWindow({
             />
           </label>
 
-          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-            <span style={{ color: 'var(--text-secondary)', fontSize: '0.8846rem' }}>
-              {item.kind === 'game'
-                ? '游玩分钟数'
-                : item.kind === 'audio'
-                  ? '已收听秒数'
-                  : '当前进度 (集/章)'}
-            </span>
-            <input
-              className="inline-input tabular"
-              type="number"
-              min={0}
-              value={draft.progressPrimary}
-              onChange={(e) => patchDraft('progressPrimary', e.target.value)}
-            />
-          </label>
+          {(item.kind !== 'book' ||
+            (item.bookVolumes == null && item.bookChapters == null && item.progressPrimary > 0)) && (
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+              <span style={{ color: 'var(--text-secondary)', fontSize: '0.8846rem' }}>
+                {item.kind === 'game'
+                  ? '游玩分钟数'
+                  : item.kind === 'audio'
+                    ? '已收听秒数'
+                    : item.kind === 'book'
+                      ? '旧版阅读进度'
+                      : '当前进度 (集)'}
+              </span>
+              <input
+                className="inline-input tabular"
+                type="number"
+                min={0}
+                value={draft.progressPrimary}
+                onChange={(e) => patchDraft('progressPrimary', e.target.value)}
+              />
+            </label>
+          )}
 
           {item.kind !== 'game' && (
             <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
               <span style={{ color: 'var(--text-secondary)', fontSize: '0.8846rem' }}>
-                {item.kind === 'audio' ? '总时长 (秒)' : '总集数 / 总话数'}
+                {item.kind === 'audio'
+                  ? '总时长 (秒)'
+                  : item.kind === 'book'
+                    ? '总卷数 / 总话数'
+                    : '总集数'}
               </span>
               <input
                 className="inline-input tabular"

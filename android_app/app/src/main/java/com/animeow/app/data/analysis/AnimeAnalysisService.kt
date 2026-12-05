@@ -230,7 +230,7 @@ internal class AnimeAnalysisService(
 
     private fun customHeaders(apiKey: String): Map<String, String> = buildMap {
         put("Accept", "application/json")
-        apiKey.trim().takeIf(String::isNotEmpty)?.let { put("Authorization", "Bearer $it") }
+        validateCustomModelApiKey(apiKey).takeIf(String::isNotEmpty)?.let { put("Authorization", "Bearer $it") }
     }
 
     private suspend fun customRequest(apiKey: String, request: suspend () -> String): String =

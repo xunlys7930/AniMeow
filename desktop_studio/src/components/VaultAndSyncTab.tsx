@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { formatBytes, formatCarrierLabel, studioApi } from '../api'
 import type { DesktopUpdaterController } from '../hooks/useDesktopUpdater'
 import { CloudSyncPanels } from './CloudSyncPanels'
@@ -17,6 +17,7 @@ import type {
   DesktopRestoreStrategy,
   LegacyDiscovery,
   LegacyImportReport,
+  MergeItemDecision,
   VaultFileRow,
   VaultRootRow
 } from '../types'
@@ -27,6 +28,7 @@ interface VaultAndSyncTabProps {
   vaultRoots: VaultRootRow[]
   items: CuratorItem[]
   updater: DesktopUpdaterController
+  actionRequest?: { action: 'focus_account' | 'import_zip'; seq: number } | null
   onRefreshAll: () => Promise<void>
   onPlayVaultFile: (file: VaultFileRow, item: CuratorItem | null) => Promise<void>
 }
@@ -58,12 +60,13 @@ function summarizeDiffNotice(sourceLabel: string, diffs: BackupDiffEntry[]): str
   return `${sourceLabel} 对比完成，发现 ${changed} 项差异（备份中独有 ${onlyRemote} 项，本机独有 ${onlyLocal} 项）`
 }
 
-export function VaultAndSyncTab({
+export const VaultAndSyncTab = memo(function VaultAndSyncTab({
   studioDataDir,
   legacyDiscovery,
   vaultRoots,
   items,
   updater,
+  actionRequest,
   onRefreshAll,
   onPlayVaultFile
 }: VaultAndSyncTabProps) {
@@ -148,6 +151,7 @@ export function VaultAndSyncTab({
   const [inspectedSourceLabel, setInspectedSourceLabel] = useState<string | null>(null)
   const [inspectedSummary, setInspectedSummary] = useState<BackupSummary | null>(null)
   const [diffEntries, setDiffEntries] = useState<BackupDiffEntry[]>([])
+  const [itemDecisions, setItemDecisions] = useState<Record<string, MergeItemDecision>>({})
   const [diffFilter, setDiffFilter] = useState<'all' | 'changed' | 'only_remote' | 'only_local'>('all')
   const [showAllDiffRows, setShowAllDiffRows] = useState<boolean>(false)
   const [legacyReport, setLegacyReport] = useState<LegacyImportReport | null>(null)
@@ -155,6 +159,7 @@ export function VaultAndSyncTab({
   const [notice, setNotice] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const reconcilerSectionRef = useRef<HTMLElement | null>(null)
+  const handledActionSeqRef = useRef<number>(0)
 
   const reloadFiles = async () => {
     const rows = await studioApi.listVaultFiles()
@@ -190,6 +195,23 @@ export function VaultAndSyncTab({
       )
     })
 
+  const buildInitialDecisions = (
+    diffs: BackupDiffEntry[],
+    strategy: DesktopRestoreStrategy
+  ): Record<string, MergeItemDecision> => {
+    const next: Record<string, MergeItemDecision> = {}
+    for (const d of diffs) {
+      if (d.diffType === 'changed') {
+        next[d.itemKey] = strategy === 'REPLACE' ? 'USE_REMOTE' : 'KEEP_LOCAL'
+      } else if (d.diffType === 'only_remote') {
+        next[d.itemKey] = 'USE_REMOTE'
+      } else {
+        next[d.itemKey] = 'KEEP_LOCAL'
+      }
+    }
+    return next
+  }
+
   const inspectAndDiffZipPath = async (zipPath: string, sourceLabel: string) => {
     const [summary, diffs] = await Promise.all([
       studioApi.inspectBackup(zipPath),
@@ -199,6 +221,7 @@ export function VaultAndSyncTab({
     setInspectedSourceLabel(sourceLabel)
     setInspectedSummary(summary)
     setDiffEntries(diffs)
+    setItemDecisions(buildInitialDecisions(diffs, defaultRestoreStrategy))
     const hasConflict = diffs.some((d) => d.diffType === 'changed')
     setDiffFilter(hasConflict ? 'changed' : 'all')
     setShowAllDiffRows(false)
@@ -215,28 +238,69 @@ export function VaultAndSyncTab({
       await inspectAndDiffZipPath(picked, '本地备份')
     })
 
-  const handleRestoreZip = async (strategy: 'MERGE_KEEP_LOCAL' | 'REPLACE') => {
+  useEffect(() => {
+    if (!actionRequest || actionRequest.seq === handledActionSeqRef.current) return
+    handledActionSeqRef.current = actionRequest.seq
+    if (actionRequest.action === 'import_zip') {
+      void runTask('正在校验备份并对比差异...', async () => {
+        const picked = await studioApi.pickBackupZip()
+        if (!picked) return
+        await inspectAndDiffZipPath(picked, '本地备份')
+      })
+    }
+  }, [actionRequest])
+
+  const handleSetAllConflictDecisions = (decision: 'KEEP_LOCAL' | 'USE_REMOTE') => {
+    setItemDecisions((prev) => {
+      const next = { ...prev }
+      for (const d of diffEntries) {
+        if (d.diffType === 'changed') {
+          next[d.itemKey] = decision
+        }
+      }
+      return next
+    })
+  }
+
+  const handleRestoreZip = async (
+    strategy: 'MERGE_KEEP_LOCAL' | 'REPLACE',
+    overrideDecisions?: Record<string, MergeItemDecision>
+  ) => {
     if (!inspectedZipPath) return
     if (strategy === 'REPLACE') {
       const ok = await dialog.confirm({
-        title: '确认按备份包全量覆盖本地藏品库？',
+        title: '确认清空本机并全量替换为备份包？',
         message:
-          '将使用该备份包完整覆盖本地藏品库（覆盖前会自动生成一份本机回滚快照）。如需保留本机现有进度并只补充新增项，请选择「保留本地并合并」。',
-        confirmText: '确认全量覆盖',
+          '警告：此操作会清空本机独有条目及之前已合并的本地修改，将本地藏品库完全替换为该备份包内容（覆盖前会自动生成一份本机回滚快照）。如果只是想在冲突作品上采用云端记录，请取消并选择「冲突项全用云端并合并」。',
+        confirmText: '确认全量替换',
         cancelText: '取消',
         tone: 'warning'
       })
       if (!ok) return
     }
+    const decisionsToSend =
+      strategy === 'MERGE_KEEP_LOCAL' ? (overrideDecisions ?? itemDecisions) : undefined
     await runTask(
       strategy === 'MERGE_KEEP_LOCAL'
-        ? '正在执行保留本机优先合并导入...'
-        : '正在创建回滚快照并执行全量覆盖恢复...',
+        ? '正在按所选逐条决策执行安全合并...'
+        : '正在创建回滚快照并执行全量覆盖替换...',
       async () => {
-        const res = await studioApi.restoreBackup(inspectedZipPath, strategy)
+        const res = await studioApi.restoreBackup(inspectedZipPath, strategy, decisionsToSend)
         await onRefreshAll()
-        const updatedDiffs = await studioApi.previewBackupDiff(inspectedZipPath)
-        setDiffEntries(updatedDiffs)
+        if (strategy === 'REPLACE') {
+          setDiffEntries([])
+          setItemDecisions({})
+        } else {
+          void studioApi
+            .previewBackupDiff(inspectedZipPath)
+            .then((updatedDiffs) => {
+              setDiffEntries(updatedDiffs)
+              setItemDecisions(buildInitialDecisions(updatedDiffs, defaultRestoreStrategy))
+            })
+            .catch((err) => {
+              console.warn('[VaultAndSyncTab] 恢复后后台刷新差异表失败:', err)
+            })
+        }
         setNotice(
           `恢复完成，已自动保存恢复前的备份。目前有 ${res.summary.animeCount} 部动画、${res.summary.bookCount} 本书籍、${res.summary.gameCount} 个游戏和 ${res.summary.audioCount} 部音声。`
         )
@@ -312,6 +376,7 @@ export function VaultAndSyncTab({
           onNotice={setNotice}
           onRefreshAll={onRefreshAll}
           onFeedBackupToReconciler={inspectAndDiffZipPath}
+          focusLoginSeq={actionRequest?.action === 'focus_account' ? actionRequest.seq : 0}
         />
 
         {/* 模块一：Android / 跨端原生备份三栏差异对账与互通 */}
@@ -446,35 +511,57 @@ export function VaultAndSyncTab({
                               : `三栏对账单：检出 ${changedCount} 项内容冲突（另含 ${onlyRemoteCount} 项新增 · ${onlyLocalCount} 项仅本机）`}
                       </div>
                       {diffEntries.length > 0 && (
-                        <div className="segmented-group">
-                          <button
-                            className={`segmented-btn ${diffFilter === 'all' ? 'active' : ''}`}
-                            onClick={() => setDiffFilter('all')}
-                            style={{ padding: '3px 8px', fontSize: '0.8462rem' }}
-                          >
-                            全部 {diffEntries.length}
-                          </button>
-                          <button
-                            className={`segmented-btn ${diffFilter === 'changed' ? 'active' : ''}`}
-                            onClick={() => setDiffFilter('changed')}
-                            style={{ padding: '3px 8px', fontSize: '0.8462rem' }}
-                          >
-                            内容冲突 {changedCount}
-                          </button>
-                          <button
-                            className={`segmented-btn ${diffFilter === 'only_remote' ? 'active' : ''}`}
-                            onClick={() => setDiffFilter('only_remote')}
-                            style={{ padding: '3px 8px', fontSize: '0.8462rem' }}
-                          >
-                            备份包新增 {onlyRemoteCount}
-                          </button>
-                          <button
-                            className={`segmented-btn ${diffFilter === 'only_local' ? 'active' : ''}`}
-                            onClick={() => setDiffFilter('only_local')}
-                            style={{ padding: '3px 8px', fontSize: '0.8462rem' }}
-                          >
-                            仅本机 {onlyLocalCount}
-                          </button>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                          {changedCount > 0 && (
+                            <div className="segmented-group">
+                              <button
+                                type="button"
+                                className="segmented-btn"
+                                onClick={() => handleSetAllConflictDecisions('KEEP_LOCAL')}
+                                style={{ padding: '3px 8px', fontSize: '0.8462rem' }}
+                              >
+                                冲突项全留本机
+                              </button>
+                              <button
+                                type="button"
+                                className="segmented-btn"
+                                onClick={() => handleSetAllConflictDecisions('USE_REMOTE')}
+                                style={{ padding: '3px 8px', fontSize: '0.8462rem' }}
+                              >
+                                冲突项全用云端
+                              </button>
+                            </div>
+                          )}
+                          <div className="segmented-group">
+                            <button
+                              className={`segmented-btn ${diffFilter === 'all' ? 'active' : ''}`}
+                              onClick={() => setDiffFilter('all')}
+                              style={{ padding: '3px 8px', fontSize: '0.8462rem' }}
+                            >
+                              全部 {diffEntries.length}
+                            </button>
+                            <button
+                              className={`segmented-btn ${diffFilter === 'changed' ? 'active' : ''}`}
+                              onClick={() => setDiffFilter('changed')}
+                              style={{ padding: '3px 8px', fontSize: '0.8462rem' }}
+                            >
+                              内容冲突 {changedCount}
+                            </button>
+                            <button
+                              className={`segmented-btn ${diffFilter === 'only_remote' ? 'active' : ''}`}
+                              onClick={() => setDiffFilter('only_remote')}
+                              style={{ padding: '3px 8px', fontSize: '0.8462rem' }}
+                            >
+                              备份包新增 {onlyRemoteCount}
+                            </button>
+                            <button
+                              className={`segmented-btn ${diffFilter === 'only_local' ? 'active' : ''}`}
+                              onClick={() => setDiffFilter('only_local')}
+                              style={{ padding: '3px 8px', fontSize: '0.8462rem' }}
+                            >
+                              仅本机 {onlyLocalCount}
+                            </button>
+                          </div>
                         </div>
                       )}
                     </div>
@@ -533,16 +620,20 @@ export function VaultAndSyncTab({
                         <table className="curator-table">
                           <thead>
                             <tr>
-                              <th style={{ width: '36%' }}>藏品条目</th>
-                              <th style={{ width: '32%' }}>本机桌面库</th>
-                              <th style={{ width: '32%' }}>传入备份包</th>
+                              <th style={{ width: '30%' }}>藏品条目</th>
+                              <th style={{ width: '24%' }}>本机桌面库</th>
+                              <th style={{ width: '24%' }}>传入备份包</th>
+                              <th style={{ width: '22%' }}>合并处理</th>
                             </tr>
                           </thead>
                           <tbody>
                             {slicedDiffs.map((d, idx) => {
                               const tag = diffBadgeLabel(d.diffType)
+                              const currentDecision =
+                                itemDecisions[d.itemKey] ??
+                                (d.diffType === 'only_remote' ? 'USE_REMOTE' : 'KEEP_LOCAL')
                               return (
-                                <tr key={`${d.kind}:${d.title}:${idx}`}>
+                                <tr key={`${d.itemKey}:${idx}`}>
                                   <td title={d.title}>
                                     <span className={tag.className} style={{ marginRight: 6 }}>
                                       {tag.label}
@@ -557,6 +648,69 @@ export function VaultAndSyncTab({
                                   </td>
                                   <td className="mono" style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
                                     {d.remoteSummary}
+                                  </td>
+                                  <td>
+                                    {d.diffType === 'changed' ? (
+                                      <div className="segmented-group">
+                                        <button
+                                          type="button"
+                                          className={`segmented-btn ${currentDecision === 'KEEP_LOCAL' ? 'active' : ''}`}
+                                          style={{ padding: '2px 7px', fontSize: '0.8077rem' }}
+                                          onClick={() =>
+                                            setItemDecisions((prev) => ({
+                                              ...prev,
+                                              [d.itemKey]: 'KEEP_LOCAL'
+                                            }))
+                                          }
+                                        >
+                                          保留本机
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className={`segmented-btn ${currentDecision === 'USE_REMOTE' ? 'active' : ''}`}
+                                          style={{ padding: '2px 7px', fontSize: '0.8077rem' }}
+                                          onClick={() =>
+                                            setItemDecisions((prev) => ({
+                                              ...prev,
+                                              [d.itemKey]: 'USE_REMOTE'
+                                            }))
+                                          }
+                                        >
+                                          采用云端
+                                        </button>
+                                      </div>
+                                    ) : d.diffType === 'only_remote' ? (
+                                      <div className="segmented-group">
+                                        <button
+                                          type="button"
+                                          className={`segmented-btn ${currentDecision === 'USE_REMOTE' ? 'active' : ''}`}
+                                          style={{ padding: '2px 7px', fontSize: '0.8077rem' }}
+                                          onClick={() =>
+                                            setItemDecisions((prev) => ({
+                                              ...prev,
+                                              [d.itemKey]: 'USE_REMOTE'
+                                            }))
+                                          }
+                                        >
+                                          导入本机
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className={`segmented-btn ${currentDecision === 'SKIP' ? 'active' : ''}`}
+                                          style={{ padding: '2px 7px', fontSize: '0.8077rem' }}
+                                          onClick={() =>
+                                            setItemDecisions((prev) => ({
+                                              ...prev,
+                                              [d.itemKey]: 'SKIP'
+                                            }))
+                                          }
+                                        >
+                                          跳过
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <span className="badge badge-mobile">保留本机（合并时不删）</span>
+                                    )}
                                   </td>
                                 </tr>
                               )
@@ -659,41 +813,37 @@ export function VaultAndSyncTab({
               </div>
 
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                {defaultRestoreStrategy === 'REPLACE' ? (
-                  <>
-                    <button
-                      className="btn btn-primary"
-                      disabled={Boolean(busyMessage)}
-                      onClick={() => void handleRestoreZip('REPLACE')}
-                    >
-                      备份优先 · 覆盖本机（默认策略）
-                    </button>
-                    <button
-                      className="btn"
-                      disabled={Boolean(busyMessage)}
-                      onClick={() => void handleRestoreZip('MERGE_KEEP_LOCAL')}
-                    >
-                      本地优先 · 合并导入（保留本机进度）
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button
-                      className="btn btn-primary"
-                      disabled={Boolean(busyMessage)}
-                      onClick={() => void handleRestoreZip('MERGE_KEEP_LOCAL')}
-                    >
-                      本地优先 · 合并导入（默认策略）
-                    </button>
-                    <button
-                      className="btn"
-                      disabled={Boolean(busyMessage)}
-                      onClick={() => void handleRestoreZip('REPLACE')}
-                    >
-                      备份优先 · 覆盖本机（自动生成回滚快照）
-                    </button>
-                  </>
+                <button
+                  className="btn btn-primary"
+                  disabled={Boolean(busyMessage)}
+                  onClick={() => void handleRestoreZip('MERGE_KEEP_LOCAL')}
+                >
+                  按以上选择合并导入（保留本机独有）
+                </button>
+                {diffEntries.some((d) => d.diffType === 'changed') && (
+                  <button
+                    className="btn"
+                    disabled={Boolean(busyMessage)}
+                    onClick={() => {
+                      const next = { ...itemDecisions }
+                      for (const d of diffEntries) {
+                        if (d.diffType === 'changed') next[d.itemKey] = 'USE_REMOTE'
+                      }
+                      setItemDecisions(next)
+                      void handleRestoreZip('MERGE_KEEP_LOCAL', next)
+                    }}
+                  >
+                    冲突项全用云端并合并（保留本机独有）
+                  </button>
                 )}
+                <button
+                  className="btn"
+                  style={{ color: 'var(--danger)', borderColor: 'var(--danger)' }}
+                  disabled={Boolean(busyMessage)}
+                  onClick={() => void handleRestoreZip('REPLACE')}
+                >
+                  全量覆盖本机（清空并替换为备份）
+                </button>
                 <span style={{ fontSize: '0.846rem', color: 'var(--text-muted)' }}>
                   默认策略可在「设置 → 同步与云端」更改
                 </span>
@@ -924,4 +1074,4 @@ export function VaultAndSyncTab({
       </div>
     </div>
   )
-}
+})

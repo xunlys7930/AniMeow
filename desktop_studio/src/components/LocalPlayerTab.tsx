@@ -2,7 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import { studioApi } from '../api'
 import { OnlineAnimePlayer } from './OnlineAnimePlayer'
-import { StudioSelect } from './StudioSelect'
+import { useLocalCastControl } from './LocalCastControl'
+import { AudioListeningStage } from './AudioListeningStage'
+import { useAutoMarkEpisode } from '../hooks/useAutoMarkEpisode'
+import { useOpenMiniPlayback } from './MiniPlaybackWindow'
+import { PlaybackCommunity } from './PlaybackCommunity'
+import { usePlaybackEpisodeInfo } from '../hooks/usePlaybackEpisodeInfo'
+import { PlaybackFinishCard, PlaybackNotes } from './PlaybackNotes'
+import { PlaybackCharacterCards } from './PlaybackCharacterCards'
+import { capturePlaybackFrame, formatPlaybackTime } from '../utils/playbackControls'
+import { IconButton } from './PlayerIcon'
 import { UpscaledVideoStage } from './UpscaledVideoStage'
 import {
   DESKTOP_SETTINGS_EVENT,
@@ -10,7 +19,6 @@ import {
   persistLocalDesktopSettings
 } from '../utils/desktopSettings'
 import {
-  VIDEO_UPSCALE_OPTIONS,
   VideoUpscaleMode
 } from '../utils/videoUpscaler'
 import type {
@@ -36,7 +44,7 @@ interface LocalPlayerTabProps {
   onPlayVaultFile: (file: VaultFileRow, item: CuratorItem | null) => Promise<void>
   onVaultChanged: () => Promise<void>
   onUpdateCell: (patch: CellPatch) => Promise<void>
-  onSyncAnimeEpisodeWithUndo: (animeId: number, targetEpisode: number) => Promise<void>
+  onSyncAnimeEpisodeWithUndo: (animeId: number, targetEpisode: number, automatic?: boolean) => Promise<void>
 }
 
 interface ParsedLyricLine {
@@ -84,12 +92,23 @@ export function LocalPlayerTab({
 }: LocalPlayerTabProps) {
   const initialDesktopPrefs = useMemo(() => loadLocalDesktopSettings(), [])
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null)
+  const activeLyricRef = useRef<HTMLButtonElement>(null)
   const videoOnlyRef = useRef<HTMLVideoElement | null>(null)
+  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const playerRef = useRef<HTMLDivElement>(null)
+  const [theaterMode, setTheaterMode] = useState(false)
+  const [autoMark, setAutoMark] = useState(() => localStorage.getItem('animeow_auto_mark_episode_v1') !== 'off')
+  function changeAutoMark(enabled: boolean) {
+    setAutoMark(enabled)
+    try {
+      localStorage.setItem('animeow_auto_mark_episode_v1', enabled ? 'on' : 'off')
+    } catch (error) {
+      console.warn('保存自动记集设置失败', error)
+    }
+  }
   const [playerMode, setPlayerMode] = useState<'online' | 'local'>(preferredMode)
   const [playbackRate, setPlaybackRate] = useState<number>(initialDesktopPrefs.defaultPlaybackRate)
   const [upscaleMode, setUpscaleMode] = useState<VideoUpscaleMode>(initialDesktopPrefs.upscaleMode)
-  const [upscaleStatus, setUpscaleStatus] = useState<string>('')
-  const [upscaleCanvasActive, setUpscaleCanvasActive] = useState<boolean>(false)
 
   useEffect(() => {
     const onSettingsChanged = (e: Event) => {
@@ -108,6 +127,19 @@ export function LocalPlayerTab({
   const [vaultFilter, setVaultFilter] = useState<string>('')
   const [scanningFolder, setScanningFolder] = useState<boolean>(false)
   const [showVaultDrawer, setShowVaultDrawer] = useState<boolean>(false)
+
+  useEffect(() => {
+    function handleTheaterShortcut(event: KeyboardEvent) {
+      const target = event.target
+      if (event.key.toLowerCase() !== 't' || event.repeat || event.isComposing || event.defaultPrevented ||
+        event.altKey || event.ctrlKey || event.metaKey || !playerRef.current?.getClientRects().length ||
+        (target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, select, [role="dialog"]')))) return
+      event.preventDefault()
+      setTheaterMode(value => !value)
+    }
+    window.addEventListener('keydown', handleTheaterShortcut)
+    return () => window.removeEventListener('keydown', handleTheaterShortcut)
+  }, [])
 
   const refreshLocalVaultFiles = useCallback(async () => {
     try {
@@ -165,7 +197,23 @@ export function LocalPlayerTab({
     setUpscaleMode(loadLocalDesktopSettings().upscaleMode)
   }, [playerMode])
 
+  const sourceFile = ticket ? vaultFiles.find(file => file.filePath === ticket.filePath) : undefined
+  const localEpisode = sourceFile?.parsedEpisode
+  const nextFile = boundItem?.kind === 'anime' && localEpisode != null
+    ? vaultFiles.find(file => file.boundKind === 'anime' && file.boundWorkId === boundItem.id && file.parsedEpisode === localEpisode + 1)
+    : undefined
+  const observeEpisode = useAutoMarkEpisode({
+    mediaKey: ticket?.token, target: boundItem, episode: localEpisode, enabled: autoMark,
+    record: onSyncAnimeEpisodeWithUndo
+  })
   const isAudio = ticket?.mimeType.startsWith('audio/') ?? false
+  const castControls = useLocalCastControl(ticket && !isAudio ? ticket.token : undefined, () => videoOnlyRef.current?.pause())
+  const localEpisodeInfo = usePlaybackEpisodeInfo(ticket && !isAudio && boundItem?.kind === 'anime' ? boundItem : null)
+  const localSubject = Number(localEpisodeInfo.subjectId)
+  const localDiscussion = localEpisode != null ? localEpisodeInfo.episodes?.get(localEpisode)?.id : undefined
+  const openMiniWindow = useOpenMiniPlayback(videoOnlyRef, ticket && !isAudio ? {
+    src: ticket.streamUrl, title: ticket.fileName, subtitle: ticket.subtitleUrl, subtitleFormat: ticket.subtitleFormat, hls: false
+  } : undefined, setErrorMsg)
   const parsedScript = useMemo(() => parseLrcOrScript(ticket?.scriptText ?? null), [ticket?.scriptText])
 
   const activeLyricIndex = useMemo(() => {
@@ -184,6 +232,19 @@ export function LocalPlayerTab({
       mediaRef.current.playbackRate = playbackRate
     }
   }, [playbackRate, ticket?.token])
+
+  useEffect(() => {
+    setCurrentTime(0)
+  }, [ticket?.token])
+
+  useEffect(() => {
+    const line = activeLyricRef.current
+    const list = line?.parentElement
+    if (!line || !list) return
+    const target = list.scrollTop + line.getBoundingClientRect().top - list.getBoundingClientRect().top -
+      (list.clientHeight - line.clientHeight) / 2
+    list.scrollTo({ top: target, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })
+  }, [activeLyricIndex])
 
   const handlePickDiskMedia = async () => {
     setErrorMsg(null)
@@ -213,10 +274,10 @@ export function LocalPlayerTab({
     try {
       const picked = await open({
         multiple: false,
-        title: kind === 'subtitle' ? '挂载外挂字幕 (.srt / .vtt)' : '挂载音声台本或歌词 (.lrc / .txt)',
+        title: kind === 'subtitle' ? '挂载外挂字幕 (.srt / .vtt / .ass / .ssa)' : '挂载音声台本或歌词 (.lrc / .txt)',
         filters:
           kind === 'subtitle'
-            ? [{ name: '字幕文件', extensions: ['srt', 'vtt'] }]
+            ? [{ name: '字幕文件', extensions: ['srt', 'vtt', 'ass', 'ssa'] }]
             : [{ name: '台本/LRC', extensions: ['lrc', 'txt'] }]
       })
       if (typeof picked !== 'string') return
@@ -249,10 +310,22 @@ export function LocalPlayerTab({
     window.setTimeout(() => setSyncNotice(null), 2600)
   }
 
-  const seekBy = (deltaSeconds: number) => {
-    const el = mediaRef.current
-    if (!el) return
-    el.currentTime = Math.max(0, Math.min(el.duration || Infinity, el.currentTime + deltaSeconds))
+  async function saveLocalFrame() {
+    const video = videoOnlyRef.current
+    if (!video || !boundItem) return
+    try {
+      const imageBase64 = capturePlaybackFrame(video, canvasRef.current)
+      await studioApi.saveCapture({
+        workKind: boundItem.kind, workId: boundItem.id, workTitle: boundItem.title,
+        episodeHint: localEpisode ?? null, note: '[' + formatPlaybackTime(video.currentTime) + '] 截帧',
+        imageBase64, appendToMemo: false
+      })
+      setSyncNotice('截帧已存入漫评')
+      window.setTimeout(() => setSyncNotice(null), 2600)
+    } catch (error) {
+      console.warn('保存本地截帧失败', error)
+      setErrorMsg('暂时无法截帧，请重试')
+    }
   }
 
   const handleExitPlayback = () => {
@@ -269,186 +342,50 @@ export function LocalPlayerTab({
     mediaRef.current = null
     videoOnlyRef.current = null
     setCurrentTime(0)
-    setUpscaleCanvasActive(false)
     setErrorMsg(null)
     setSyncNotice(null)
     onTicketChange(null, null)
   }
 
+  const modeTabs = (
+    <div className="segmented-group" aria-label="放映方式">
+      <button type="button" className={`segmented-btn ${playerMode === 'online' ? 'active' : ''}`}
+        aria-pressed={playerMode === 'online'} onClick={() => setPlayerMode('online')}>在线放映</button>
+      <button type="button" className={`segmented-btn ${playerMode === 'local' ? 'active' : ''}`}
+        aria-pressed={playerMode === 'local'} onClick={() => setPlayerMode('local')}>本地媒体</button>
+    </div>
+  )
+  const theaterToggle = (
+    <IconButton icon={theaterMode ? 'light' : 'theater'} label={theaterMode ? '开灯 (T)' : '关灯 (T)'}
+      aria-pressed={theaterMode} onClick={() => setTheaterMode(value => !value)} />
+  )
+
+  async function openExternal(locate: boolean) {
+    if (!ticket) return
+    try {
+      await studioApi.openExternalPlayer(ticket.filePath, locate)
+    } catch (error) {
+      console.warn('打开本地文件失败', error)
+      setErrorMsg(locate ? '暂时无法定位文件' : '暂时无法打开外部播放器')
+    }
+  }
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
-      <div className="sheet-toolbar">
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-            width: '100%',
-            minWidth: 0
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
-            <div className="segmented-group" style={{ flexShrink: 0 }}>
-              <button
-                className={`segmented-btn ${playerMode === 'online' ? 'active' : ''}`}
-                onClick={() => setPlayerMode('online')}
-              >
-                在线追番
-              </button>
-              <button
-                className={`segmented-btn ${playerMode === 'local' ? 'active' : ''}`}
-                onClick={() => setPlayerMode('local')}
-              >
-                本地媒体
-              </button>
-            </div>
-            {playerMode === 'local' && ticket && (
-              <span
-                className="mono"
-                style={{
-                  color: 'var(--text-secondary)',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  minWidth: 0
-                }}
-                title={ticket.filePath}
-              >
-                {ticket.fileName}
-              </span>
-            )}
-          </div>
-          {playerMode === 'local' && ticket && (
-            <button
-              className="btn"
-              style={{
-                flexShrink: 0,
-                color: 'var(--danger)',
-                borderColor: 'color-mix(in srgb, var(--danger) 48%, var(--border-strong))'
-              }}
-              onClick={handleExitPlayback}
-              title="停止播放并释放当前媒体，返回本地媒体库"
-            >
-              退出播放
-            </button>
-          )}
-        </div>
-
-        {playerMode === 'local' && (
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              width: '100%',
-              minWidth: 0,
-              flexWrap: 'wrap'
-            }}
-          >
-            <button className="btn" onClick={handlePickDiskMedia}>
-              打开文件
-            </button>
-            <button
-              className="btn"
-              disabled={scanningFolder}
-              onClick={() => void handleAddMediaFolder()}
-              title="选择本机番剧或音声文件夹，自动识别集数、字幕与台本"
-            >
-              {scanningFolder ? '正在扫描...' : '添加媒体文件夹'}
-            </button>
-            {ticket && vaultFiles.length > 0 && (
-              <button
-                className={`btn ${showVaultDrawer ? 'btn-primary' : ''}`}
-                onClick={() => setShowVaultDrawer((v) => !v)}
-              >
-                {showVaultDrawer ? '收起媒体库' : `媒体库 (${vaultFiles.length})`}
-              </button>
-            )}
-            {ticket && !isAudio && (
-              <button className="btn" onClick={() => handleAttachSubtitleOrScript('subtitle')}>
-                加载字幕 (.srt/.vtt)
-              </button>
-            )}
-            {ticket && (
-              <button className="btn" onClick={() => handleAttachSubtitleOrScript('script')}>
-                加载台本 (.lrc/.txt)
-              </button>
-            )}
-            {ticket && (
-              <>
-                <StudioSelect
-                  className="studio-select-inline tabular"
-                  value={String(playbackRate)}
-                  onChange={(val) => setPlaybackRate(Number.parseFloat(val))}
-                  title="倍速控制"
-                  ariaLabel="播放倍速"
-                  minMenuWidth={104}
-                  maxMenuWidth={140}
-                  options={[
-                    { value: '0.75', label: '0.75x' },
-                    { value: '1', label: '1.0x' },
-                    { value: '1.25', label: '1.25x' },
-                    { value: '1.5', label: '1.5x' },
-                    { value: '2', label: '2.0x' }
-                  ]}
-                />
-                {!isAudio && (
-                  <StudioSelect
-                    className="studio-select-inline"
-                    value={upscaleMode}
-                    onChange={(val) => {
-                      const next = val as VideoUpscaleMode
-                      setUpscaleMode(next)
-                      const updated = { ...loadLocalDesktopSettings(), upscaleMode: next }
-                      persistLocalDesktopSettings(updated)
-                      void studioApi
-                        .saveDesktopSettings(updated as unknown as Record<string, unknown>)
-                        .catch(() => {})
-                    }}
-                    triggerLabel={`画质：${VIDEO_UPSCALE_OPTIONS.find((o) => o.value === upscaleMode)?.shortLabel ?? '原画'}`}
-                    title={
-                      upscaleStatus
-                        ? `画质增强：${upscaleStatus}`
-                        : '实时 GPU 视频超分与锐化（WebGL2 + Anime4K）'
-                    }
-                    ariaLabel="视频画质增强档位"
-                    minMenuWidth={270}
-                    maxMenuWidth={350}
-                    options={VIDEO_UPSCALE_OPTIONS.map((opt) => ({
-                      value: opt.value,
-                      label: opt.label,
-                      sublabel: opt.description
-                    }))}
-                  />
-                )}
-                <button
-                  className="btn"
-                  onClick={() => studioApi.openExternalPlayer(ticket.filePath, false)}
-                  title="使用系统默认外部播放器（如 PotPlayer / MPV）打开，支持杜比视界与复杂 ASS 特效字幕"
-                >
-                  外部播放器打开
-                </button>
-                <button
-                  className="btn btn-ghost"
-                  onClick={() => studioApi.openExternalPlayer(ticket.filePath, true)}
-                >
-                  定位文件
-                </button>
-              </>
-            )}
-          </div>
-        )}
-      </div>
-
+    <div ref={playerRef} className={theaterMode ? 'screening-room is-theater' : 'screening-room'}>
       <div
         className={`workspace-pane ${playerMode === 'online' ? 'is-active' : 'is-hidden'}`}
       >
         <OnlineAnimePlayer
+          modeTabs={modeTabs}
+          theaterToggle={theaterToggle}
+          theaterMode={theaterMode}
+          autoMark={autoMark}
+          onAutoMarkChange={changeAutoMark}
           targetAnime={onlineTargetAnime}
           animeItems={animeItems}
           initialSearchTitle={onlineSearchTitle}
           onSelectTargetAnime={onSelectOnlineAnime}
+          onUpdateCell={onUpdateCell}
           onSyncAnimeEpisodeWithUndo={onSyncAnimeEpisodeWithUndo}
         />
       </div>
@@ -456,57 +393,46 @@ export function LocalPlayerTab({
       <div
         className={`workspace-pane ${playerMode === 'local' ? 'is-active' : 'is-hidden'}`}
       >
-      {errorMsg && (
-        <div style={{ padding: '8px 14px', background: 'rgba(242,109,109,0.14)', color: 'var(--danger)' }}>
-          播放准备失败：{errorMsg}
+      <header className="screening-header">
+        {modeTabs}
+        <span className="screening-title" title={ticket?.fileName}>{ticket?.fileName ?? '本地媒体库'}</span>
+        {boundItem && (
+          <details className="screening-popover">
+            <summary title={boundItem.title}>{boundItem.title}</summary>
+            <div>
+              <span>当前进度 {boundItem.progressPrimary}{boundItem.progressTotal > 0 ? ` / ${boundItem.progressTotal}` : ''}</span>
+              {(boundItem.kind === 'anime' || boundItem.kind === 'audio') &&
+                <button className="btn" onClick={() => void handleSyncProgress().catch(error => {
+                  console.warn('同步藏品进度失败', error)
+                  setErrorMsg('暂时无法同步藏品进度，请重试')
+                })}>{boundItem.kind === 'anime' ? '看完本集 · 进度 +1' : '同步收听时长'}</button>}
+            </div>
+          </details>
+        )}
+        <div className="screening-actions">
+          <details className="screening-popover">
+            <summary>文件</summary>
+            <div>
+              <button className="btn" onClick={() => void handlePickDiskMedia()}>打开文件</button>
+              <button className="btn" disabled={scanningFolder} onClick={() => void handleAddMediaFolder()}>
+                {scanningFolder ? '正在扫描…' : '添加媒体文件夹'}
+              </button>
+              {ticket && isAudio && <>
+                <button className="btn" onClick={() => void openExternal(true)}>定位文件</button>
+              </>}
+            </div>
+          </details>
+          {ticket && vaultFiles.length > 0 && <IconButton icon="sidebar" label={showVaultDrawer && !theaterMode ? '收起媒体库' : '展开媒体库'}
+            aria-expanded={showVaultDrawer && !theaterMode} onClick={() => {
+              if (theaterMode) { setTheaterMode(false); setShowVaultDrawer(true) }
+              else setShowVaultDrawer(value => !value)
+            }} />}
+          {theaterToggle}
+          {ticket && <IconButton icon="close" label="退出播放" onClick={handleExitPlayback} />}
         </div>
-      )}
-
-      {boundItem && (
-        <div
-          style={{
-            padding: '7px 14px',
-            background: 'var(--bg-panel)',
-            borderBottom: '1px solid var(--border-subtle)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10
-          }}
-        >
-          <div>
-            关联藏品：<strong>{boundItem.title}</strong>
-            <span style={{ color: 'var(--text-secondary)', marginLeft: 10 }}>
-              当前记录状态：{boundItem.status}
-            </span>
-            {syncNotice && (
-              <span style={{ color: 'var(--positive)', marginLeft: 12, fontWeight: 600 }}>
-                {syncNotice}
-              </span>
-            )}
-          </div>
-          {(boundItem.kind === 'anime' || boundItem.kind === 'audio') && (
-            <button className="btn btn-primary" onClick={handleSyncProgress}>
-              {boundItem.kind === 'anime' ? '看完本集 · 进度 +1' : '同步收听时长到藏品库'}
-            </button>
-          )}
-        </div>
-      )}
-
-      {syncNotice && !boundItem && (
-        <div
-          style={{
-            padding: '7px 14px',
-            background: 'var(--bg-panel)',
-            borderBottom: '1px solid var(--border-subtle)',
-            color: 'var(--positive)',
-            fontSize: '0.9231rem',
-            fontWeight: 600
-          }}
-        >
-          {syncNotice}
-        </div>
-      )}
+      </header>
+      {errorMsg && <div className="screening-feedback is-error" role="alert">{errorMsg}</div>}
+      {syncNotice && <div className="screening-feedback" role="status">{syncNotice}</div>}
 
       {!ticket ? (
         <div
@@ -522,7 +448,7 @@ export function LocalPlayerTab({
           }}
         >
           <div
-            className="card-box"
+            className="card-box screening-local-launch"
             style={{
               width: '100%',
               maxWidth: 760,
@@ -538,7 +464,7 @@ export function LocalPlayerTab({
               本机视频与音声播放器
             </div>
             <div style={{ maxWidth: 540, color: 'var(--text-secondary)', fontSize: '0.9615rem', lineHeight: 1.65 }}>
-              可直接打开单个本机文件，或添加硬盘中的番剧／音声文件夹自动扫描集数、同名字幕（.srt / .vtt）与台本（.lrc / .txt）；遇到特殊封装或特效字幕时也可一键交由 PotPlayer / MPV 播放。
+              打开视频或音声，或者添加文件夹自动整理集数、字幕和台本。
             </div>
             <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center', marginTop: 4 }}>
               <button className="btn btn-primary" onClick={handlePickDiskMedia}>
@@ -593,7 +519,7 @@ export function LocalPlayerTab({
 
             {vaultFiles.length === 0 ? (
               <div style={{ color: 'var(--text-muted)', fontSize: '0.9231rem', padding: '8px 0' }}>
-                尚未添加媒体文件夹。点击上方「添加媒体文件夹」即可自动扫描并关联藏品。
+                尚未添加媒体文件夹。点击「添加媒体文件夹」即可自动扫描并关联藏品。
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 340, overflowY: 'auto' }}>
@@ -651,8 +577,8 @@ export function LocalPlayerTab({
           </div>
         </div>
       ) : (
-        <div style={{ flex: 1, minHeight: 0, display: 'flex', gap: 0 }}>
-          {showVaultDrawer && vaultFiles.length > 0 && (
+        <div className="local-playback-layout">
+          {showVaultDrawer && !theaterMode && vaultFiles.length > 0 && (
             <div
               style={{
                 width: 280,
@@ -701,62 +627,64 @@ export function LocalPlayerTab({
               </div>
             </div>
           )}
-          <div
-            style={{
-              flex: 1,
-              minWidth: 0,
-              display: 'flex',
-              flexDirection: 'column',
-              background: '#050608',
-              justifyContent: 'center',
-              alignItems: 'center',
-              padding: 16,
-              position: 'relative'
-            }}
-          >
+          <div className="local-playback-stage">
             {isAudio ? (
-              <div
-                className="card-box"
-                style={{ width: '100%', maxWidth: 560, display: 'flex', flexDirection: 'column', gap: 14 }}
-              >
-                <div style={{ fontWeight: 700, fontSize: '1.1538rem' }}>{ticket.fileName}</div>
-                <div style={{ color: 'var(--text-secondary)', fontSize: '0.9231rem' }}>
-                  音声专注模式 · 支持右侧 LRC 台本逐句点击定位
-                </div>
-                <audio
-                  key={ticket.token}
-                  ref={(el) => {
-                    mediaRef.current = el
-                  }}
-                  src={ticket.streamUrl}
-                  controls
-                  autoPlay
-                  onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-                  style={{ width: '100%' }}
-                />
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                  <button className="btn" onClick={() => seekBy(-5)}>
-                    后退 5 秒
-                  </button>
-                  <button className="btn" onClick={() => seekBy(5)}>
-                    前进 5 秒
-                  </button>
-                  <button
-                    className="btn"
-                    style={{ marginLeft: 'auto', color: 'var(--danger)' }}
-                    onClick={handleExitPlayback}
-                  >
-                    退出播放
-                  </button>
-                </div>
-              </div>
+              <AudioListeningStage key={ticket.token} mediaRef={mediaRef}
+                src={ticket.streamUrl} title={ticket.fileName} workTitle={boundItem?.title} coverUrl={boundItem?.coverUrl}
+                currentTime={currentTime} rate={playbackRate} onRateChange={setPlaybackRate}
+                onTimeChange={setCurrentTime} onOpenExternal={() => void openExternal(false)}
+                onAttachScript={() => void handleAttachSubtitleOrScript('script')} onError={setErrorMsg}
+                extraControls={boundItem && <PlaybackNotes key={boundItem.id + ':' + ticket.filePath}
+                  work={boundItem} keySuffix={ticket.filePath} getTime={() => mediaRef.current?.currentTime ?? 0} />} />
             ) : (
               <UpscaledVideoStage
                 videoRef={videoOnlyRef}
+                onMiniWindow={openMiniWindow}
+                assSubtitleUrl={ticket.subtitleFormat === 'ass' ? ticket.subtitleUrl ?? undefined : undefined}
+                canvasRef={canvasRef}
+                onCapture={boundItem ? () => void saveLocalFrame() : undefined}
+                overlay={<>
+                  {localSubject > 0 && localDiscussion && <PlaybackCommunity key={localSubject + ':' + localDiscussion}
+                    subjectId={localSubject} episodeId={localDiscussion} videoRef={videoOnlyRef} />}
+                  {syncNotice && <div className="screening-capture-toast" role="status">{syncNotice}</div>}
+                </>}
                 mode={upscaleMode}
                 active={Boolean(ticket && !isAudio)}
-                onStatusChange={setUpscaleStatus}
-                onRenderActiveChange={setUpscaleCanvasActive}
+                playbackRate={playbackRate}
+                onPlaybackRateChange={setPlaybackRate}
+                onModeChange={(mode) => {
+                  setUpscaleMode(mode)
+                  const updated = { ...loadLocalDesktopSettings(), upscaleMode: mode }
+                  persistLocalDesktopSettings(updated)
+                  void studioApi.saveDesktopSettings(updated as unknown as Record<string, unknown>)
+                    .catch(error => console.warn('保存播放画质失败', error))
+                }}
+                mediaKey={ticket.token}
+                onPlaybackTime={observeEpisode}
+                renderEnding={(clock, remaining) => (
+                  <PlaybackFinishCard key={ticket.token} work={boundItem} episode={localEpisode}
+                    clock={clock} remaining={remaining}
+                    nextTitle={nextFile ? '第 ' + nextFile.parsedEpisode + ' 集' : undefined}
+                    onNext={nextFile ? () => void onPlayVaultFile(nextFile, boundItem).catch(error => {
+                      console.warn('打开下一集失败', error)
+                      setErrorMsg('暂时无法打开下一集')
+                    }) : undefined}
+                    onCheckIn={boundItem?.kind === 'anime' && localEpisode != null && localEpisode > boundItem.progressPrimary
+                      ? () => onSyncAnimeEpisodeWithUndo(boundItem.id, localEpisode) : undefined} onUpdateCell={onUpdateCell} />
+                )}
+                skipWorkKey={boundItem ? boundItem.kind + ':' + boundItem.id : 'file:' + ticket.filePath}
+                onSubtitle={() => void handleAttachSubtitleOrScript('subtitle')}
+                settings={<>
+                  {castControls}
+                  {boundItem?.kind === 'anime' && <label><input type="checkbox" checked={autoMark}
+                    onChange={event => changeAutoMark(event.target.checked)} />播放达到 90% 自动记集</label>}
+                  {boundItem?.kind === 'anime' && <PlaybackCharacterCards key={boundItem.id} animeId={boundItem.id} />}
+                  {boundItem && <PlaybackNotes key={boundItem.id + ':' + ticket.filePath} work={boundItem} episode={localEpisode}
+                    keySuffix={localEpisode != null ? String(localEpisode) : ticket.filePath} getTime={() => mediaRef.current?.currentTime ?? 0} />}
+                  <button type="button" onClick={() => void handleAttachSubtitleOrScript('script')}>加载台本</button>
+                  <button type="button" onClick={() => void openExternal(false)}>外部播放器打开</button>
+                  <button type="button" onClick={() => void openExternal(true)}>定位文件</button>
+                </>}
                 style={{ width: '100%', height: '100%', maxHeight: '100%' }}
               >
                 <video
@@ -766,13 +694,12 @@ export function LocalPlayerTab({
                     videoOnlyRef.current = el
                   }}
                   src={ticket.streamUrl}
-                  controls={upscaleMode === 'off' || !upscaleCanvasActive}
                   autoPlay
                   crossOrigin="anonymous"
                   onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
                   style={{ width: '100%', height: '100%', maxHeight: '100%', outline: 'none' }}
                 >
-                  {ticket.subtitleUrl && (
+                  {ticket.subtitleUrl && ticket.subtitleFormat !== 'ass' && (
                     <track
                       kind="subtitles"
                       src={ticket.subtitleUrl}
@@ -787,57 +714,25 @@ export function LocalPlayerTab({
           </div>
 
           {parsedScript.length > 0 && (
-            <div
-              style={{
-                width: 320,
-                borderLeft: '1px solid var(--border-subtle)',
-                background: 'var(--bg-panel)',
-                overflowY: 'auto',
-                padding: 12,
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 4
-              }}
-            >
-              <div style={{ fontWeight: 600, fontSize: '0.9231rem', marginBottom: 6, color: 'var(--text-secondary)' }}>
-                同步台本 / LRC 轴 ({parsedScript.length} 行)
+            <section className="listening-script" aria-label="同步台本">
+              <h2>同步台本</h2>
+              <div className="listening-script-lines">
+                {parsedScript.map((line, index) => {
+                  const active = index === activeLyricIndex
+                  if (line.timeSec === null) return <p key={index}>{line.text}</p>
+                  const seconds = line.timeSec
+                  return (
+                    <button type="button" key={index} aria-current={active ? 'true' : undefined}
+                      ref={active ? activeLyricRef : undefined}
+                      title={`跳到 ${formatPlaybackTime(seconds)}`}
+                      onClick={() => {
+                        const media = mediaRef.current
+                        if (media && Number.isFinite(media.duration)) media.currentTime = Math.min(media.duration, seconds)
+                      }}>{line.text}</button>
+                  )
+                })}
               </div>
-              {parsedScript.map((line, idx) => {
-                const active = idx === activeLyricIndex
-                return (
-                  <div
-                    key={idx}
-                    onClick={() => {
-                      if (line.timeSec != null && mediaRef.current) {
-                        mediaRef.current.currentTime = line.timeSec
-                      }
-                    }}
-                    style={{
-                      padding: '5px 8px',
-                      borderRadius: 5,
-                      cursor: line.timeSec != null ? 'pointer' : 'default',
-                      background: active ? 'var(--accent-soft)' : 'transparent',
-                      color: active ? 'var(--accent)' : 'var(--text-secondary)',
-                      fontWeight: active ? 600 : 400,
-                      fontSize: '0.9615rem'
-                    }}
-                  >
-                    {line.timeSec != null && (
-                      <span className="mono" style={{ opacity: 0.65, marginRight: 6, fontSize: '0.8462rem' }}>
-                        {Math.floor(line.timeSec / 60)
-                          .toString()
-                          .padStart(2, '0')}
-                        :
-                        {Math.floor(line.timeSec % 60)
-                          .toString()
-                          .padStart(2, '0')}
-                      </span>
-                    )}
-                    <span>{line.text}</span>
-                  </div>
-                )
-              })}
-            </div>
+            </section>
           )}
         </div>
       )}

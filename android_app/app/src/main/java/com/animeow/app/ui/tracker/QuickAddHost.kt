@@ -71,6 +71,7 @@ internal fun QuickAddHost(requests: PageActionRequests, onNavigate: (String) -> 
             }
         },
         onLegadoSync = { open(LEGADO_SYNC_ROUTE) },
+        onOpenNovelia = { open(NOVELIA_ROUTE) },
         onBangumiImport = { open(BANGUMI_IMPORT_ROUTE) },
         onSpreadsheetImport = { open(SPREADSHEET_TRANSFER_ROUTE) },
     )
@@ -88,6 +89,7 @@ internal fun QuickAddSheet(
     onSpreadsheetImport: () -> Unit,
     onImportLocalEbook: () -> Unit = {},
     onLegadoSync: () -> Unit = {},
+    onOpenNovelia: (() -> Unit)? = null,
 ) {
     StableModalBottomSheet(onDismissRequest = onDismissRequest) {
         Column(
@@ -110,6 +112,9 @@ internal fun QuickAddSheet(
             )
             QuickAddAction(AppIcons.EditNote, "手动创建", "从空白表单创建动画，之后仍可修改作品类型", onManualCreate)
             QuickAddAction(AppIcons.Book, "创建书籍", "直接以书籍类型创建作品", onManualCreateBook)
+            if (onOpenNovelia != null) {
+                QuickAddAction(AppIcons.CloudDownload, "获取小说", "从 Novelia 文库找书、下载和离线阅读", onOpenNovelia)
+            }
             QuickAddAction(AppIcons.FileOpen, "导入本地电子书（TXT / EPUB）", "自动识别章节、封面与编码并打开阅读器", onImportLocalEbook)
             QuickAddAction(AppIcons.Sync, "从《开源阅读》同步", "通过本地备份、WebDAV 或局域网服务同步书架进度", onLegadoSync)
             QuickAddAction(AppIcons.Search, "从发现中在线搜索", "前往发现，从 Bangumi、AniList 或资料库查找", onOnlineSearch)

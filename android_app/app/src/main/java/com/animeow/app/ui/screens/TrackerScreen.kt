@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.FlowRow
 import com.animeow.app.ui.icons.AppIcons
 
 import com.animeow.app.ui.theme.densityFor
+import com.animeow.app.ui.theme.tabularNumbers
 
 import com.animeow.app.ui.navigation.LocalFloatingNavigationInset
 
@@ -94,6 +95,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -143,6 +145,9 @@ import com.animeow.app.data.preferences.CoverFitMode
 import com.animeow.app.data.preferences.TRACKER_START_ALL_STATUS
 import com.animeow.app.data.preferences.TRACKER_START_LAST_STATUS
 import com.animeow.app.data.preferences.TrackerSettings
+import com.animeow.app.ui.components.LibraryLoadingSkeleton
+import com.animeow.app.ui.components.LibrarySkeletonLayout
+import com.animeow.app.ui.components.LocalAnimeSharedTransitionState
 import com.animeow.app.ui.components.StableModalBottomSheet
 import com.animeow.app.ui.components.WatchStatusBadge
 import com.animeow.app.ui.components.StatusBadgeControls
@@ -182,8 +187,8 @@ import kotlinx.coroutines.flow.first
 import kotlin.math.abs
 import kotlin.math.max
 
-internal val LocalTrackerStatusColors = staticCompositionLocalOf<Map<String, Long>> { emptyMap() }
-internal val LocalSeriesQuickEdit = staticCompositionLocalOf<((LibraryDisplayItem.SeriesItem) -> Unit)?> { null }
+internal val LocalTrackerStatusColors = compositionLocalOf<Map<String, Long>> { emptyMap() }
+internal val LocalSeriesQuickEdit = compositionLocalOf<((LibraryDisplayItem.SeriesItem) -> Unit)?> { null }
 
 @Composable
 internal fun BoxScope.SelectionOverlay(
@@ -244,6 +249,15 @@ fun TrackerScreen(
 ) {
     androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) { viewModel.refreshHomeDate() }
     val libraryState by viewModel.libraryState.collectAsStateWithLifecycle()
+    val app = LocalContext.current.applicationContext as com.animeow.app.AniMeowApplication
+    val pendingAgentFilter by app.agentUiActionCoordinator.pendingFilter.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingAgentFilter, libraryState.isLoading) {
+        val req = pendingAgentFilter ?: return@LaunchedEffect
+        if (!libraryState.isLoading) {
+            viewModel.applyAgentFilter(req)
+            app.agentUiActionCoordinator.consumeFilter(req.id)
+        }
+    }
     LaunchedEffect(collectionSubjectType, libraryState.isLoading) {
         if (!libraryState.isLoading && collectionSubjectType != null) viewModel.setSubjectType(collectionSubjectType)
     }
@@ -293,7 +307,7 @@ fun TrackerScreen(
     val haptic = LocalHapticFeedback.current
     val feedbackView = LocalView.current
     val actionFeedback = com.animeow.app.ui.components.LocalActionFeedback.current
-    val spacing = (10 * settings.densityFor("tracker").scale).dp
+    val spacing = (7 * settings.densityFor("tracker").scale).dp
     val visibleAnimeIds = remember(libraryItems) { libraryItems.flatMap { it.memberAnimeIds }.toSet() }
     val allVisibleSelected = visibleAnimeIds.isNotEmpty() && visibleAnimeIds.all(selectedAnimeIds::contains)
     val visibleAnimes = remember(libraryItems) { libraryItems.flatMap { item ->
@@ -312,8 +326,13 @@ fun TrackerScreen(
         if (batchMetadataState.message != null && selectedAnimeIds.isEmpty()) selectionMode = false
     }
 
+    val sharedTransitionState = LocalAnimeSharedTransitionState.current
+
     fun openItem(item: LibraryDisplayItem) {
         if (selectionMode) {
+            if (item is LibraryDisplayItem.AnimeItem) {
+                sharedTransitionState?.clearOrigin(item.anime.id)
+            }
             viewModel.toggleSelection(item.memberAnimeIds)
         } else {
             when (item) {
@@ -450,8 +469,16 @@ fun TrackerScreen(
 
     val emptyLibraryContent: (@Composable () -> Unit)? = if (isLoading || libraryItems.isEmpty()) {
         {
-            if (isLoading) com.animeow.app.ui.components.LibraryLoadingSkeleton()
-            else EmptyLibraryCard(
+            if (isLoading) {
+                val useGridSkeleton = settings.homeLayout == HomeLayout.POSTER_WALL ||
+                    (settings.homeLayout == HomeLayout.BENTO && trackerSettings.bentoCollectionLayout == BentoCollectionLayout.GRID)
+                LibraryLoadingSkeleton(
+                    rows = 3,
+                    layout = if (useGridSkeleton) LibrarySkeletonLayout.GRID else LibrarySkeletonLayout.LIST,
+                    columns = settings.gridColumns,
+                    aspectRatio = settings.coverAspectRatio.ratio,
+                )
+            } else EmptyLibraryCard(
                 hasFilters = query.isNotBlank() || selectedStatus != "全部" || advancedFilterCount(advancedFilters) > 0,
                 onClearFilters = {
                     viewModel.setSearchQuery("")
@@ -531,7 +558,16 @@ fun TrackerScreen(
             }
             if (!isLoading && !selectionMode) com.animeow.app.ui.tracker.PinnedAnimeShelf(
                 pinnedAnimes, onAnimeClick, { updatePinned(setOf(it), false) }, showPinBadges = settings.showPinBadges)
-            if (showHomeModules && !isLoading && !selectionMode) com.animeow.app.ui.tracker.HomeModulesPanel(homeSections, trackerSettings.copy(showRecentPlayback = trackerSettings.showRecentPlayback && advancedFilters.subjectType != "book"), onAnimeClick, onAnimeEdit, ::checkIn)
+            if (showHomeModules && !isLoading && !selectionMode) com.animeow.app.ui.tracker.HomeModulesPanel(
+                homeSections,
+                trackerSettings.copy(showRecentPlayback = trackerSettings.showRecentPlayback && advancedFilters.subjectType != "book"),
+                { id ->
+                    sharedTransitionState?.clearOrigin(id)
+                    onAnimeClick(id)
+                },
+                onAnimeEdit,
+                ::checkIn,
+            )
 
         }
     }
@@ -545,8 +581,11 @@ fun TrackerScreen(
         viewModel.clearSelection()
         coroutineScope.launch { snackbarHostState.showSnackbar("已归入系列") }
     }, targets = libraryItems) {
+    val seriesQuickEditCallback = remember {
+        { item: LibraryDisplayItem.SeriesItem -> quickSeriesId = item.series.id }
+    }
     CompositionLocalProvider(LocalTrackerStatusColors provides statusColors,
-        LocalSeriesQuickEdit provides if (selectionMode || !settings.showSeriesEditButton) null else { item: LibraryDisplayItem.SeriesItem -> quickSeriesId = item.series.id }) {
+        LocalSeriesQuickEdit provides if (selectionMode || !settings.showSeriesEditButton) null else seriesQuickEditCallback) {
     Box(modifier = modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
             AnimatedContent(
@@ -1105,14 +1144,14 @@ internal fun StatusFilters(
                     .clickable(role = Role.Tab, onClick = { onSelected(label) }),
             ) {
                 Row(
-                    Modifier.heightIn(min = 44.dp).padding(horizontal = 14.dp),
+                    Modifier.heightIn(min = 36.dp).padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     Text(label, style = MaterialTheme.typography.labelLarge,
                         fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                         color = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (showCount && (counts[label] ?: 0) > 0) Text((counts[label] ?: 0).toString(), style = MaterialTheme.typography.labelSmall,
+                    if (showCount && (counts[label] ?: 0) > 0) Text((counts[label] ?: 0).toString(), style = MaterialTheme.typography.labelSmall.tabularNumbers,
                         color = if (active) MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.72f) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f))
                 }
             }

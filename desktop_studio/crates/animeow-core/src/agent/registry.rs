@@ -2,7 +2,7 @@ use crate::agent::types::EnabledToolGroups;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-pub const ARTIFACT_SPILL_THRESHOLD_CHARS: usize = 14_000;
+pub const ARTIFACT_SPILL_THRESHOLD_CHARS: usize = 16_000;
 pub const ARTIFACT_PREVIEW_CHARS: usize = 2_400;
 
 pub fn tool_meta(name: &str) -> (&'static str, &'static str) {
@@ -19,10 +19,14 @@ pub fn tool_meta(name: &str) -> (&'static str, &'static str) {
         "get_work_detail" => ("查看作品详情", "read"),
         "find_external_id_usage" => ("反查外部条目占用", "read"),
         "get_runtime_stats" => ("查看会话运行与缓存统计", "read"),
-        "list_taxonomy" => ("查看系列/标签/角色", "read"),
+        "list_taxonomy" => ("查看系列/标签/角色/状态", "read"),
         "run_library_diagnostics" => ("扫描待整理数据", "read"),
         "query_app_knowledge" => ("查阅软件设置与手册", "read"),
+        "list_assistant_configs" => ("查看当前人设/记忆/快捷指令", "read"),
+        "inspect_import_file" => ("解析本地表格与生成体检卡", "read"),
+        "prepare_import_dry_run" => ("执行导入映射与去重预演", "read"),
         "search_remote_catalog" => ("在线检索番剧/游戏/角色", "online"),
+        "search_remote_catalog_batch" => ("批量在线检索结果", "online"),
         "get_discovery_feed" => ("拉取发现页新番与榜单", "online"),
         "web_search" => ("全网联网搜索", "online"),
         "fetch_webpage" => ("阅读指定网页正文", "online"),
@@ -31,6 +35,8 @@ pub fn tool_meta(name: &str) -> (&'static str, &'static str) {
         "apply_library_filter" => ("应用藏品库筛选", "ui"),
         "focus_canvas" => ("聚焦关系画布", "ui"),
         "update_desktop_settings" => ("调整桌面端设置", "ui"),
+        "propose_persona_mutations" => ("生成自定义人设变更方案", "ui"),
+        "propose_command_mutations" => ("生成快捷指令变更方案", "ui"),
         "propose_work_mutations" => ("生成作品变更提案", "write"),
         "propose_series_mutations" => ("生成系列整理提案", "write"),
         "propose_tag_mutations" => ("生成标签整理提案", "write"),
@@ -38,8 +44,30 @@ pub fn tool_meta(name: &str) -> (&'static str, &'static str) {
         "propose_merge_duplicates" => ("生成重复合并提案", "write"),
         "cancel_proposal" => ("撤回待确认提案", "write"),
         "update_user_memory" => ("更新个人偏好记忆", "memory"),
+        "propose_memory_optimization" => ("生成记忆整理优化方案", "memory"),
         _ => ("调用工具", "other"),
     }
+}
+
+/// 纯角色陪伴模式允许暴露与执行的工具白名单：
+/// 默认（allow_library_read = false）仅开放记忆读取与更新；
+/// 仅当用户显式允许读取藏品库时，才额外开放只读查库与实体查阅工具。
+pub fn is_tool_allowed_in_pure_roleplay(name: &str, allow_library_read: bool) -> bool {
+    if matches!(name, "recall_memories" | "update_user_memory") {
+        return true;
+    }
+    if allow_library_read {
+        return matches!(
+            name,
+            "read_tool_artifact"
+                | "get_library_overview"
+                | "query_library"
+                | "read_library_page"
+                | "get_work_detail"
+                | "list_taxonomy"
+        );
+    }
+    false
 }
 
 /// 严格 Prefix-Cache 稳定工具表：
@@ -55,7 +83,7 @@ pub fn build_stable_tool_schemas(
     // 核心元工具（Artifact 回读 + 渐进式 Skill 加载）
     schemas.push(fn_schema(
         "read_tool_artifact",
-        "回读当前工具输出的字符片段，不能取得藏品查询的下一页。藏品清单使用 read_library_page。",
+        "回读已溢写或压缩归档的对话原文与工具输出字符片段（art_...），不能取得藏品查询的下一页。藏品清单使用 read_library_page。",
         json!({
             "type": "object",
             "properties": {
@@ -81,7 +109,7 @@ pub fn build_stable_tool_schemas(
     if enabled.read {
         schemas.push(fn_schema(
             "get_library_overview",
-            "获取藏品库整体统计摘要（总数、载体/状态/评分分布、高频标签 Top20、待整理系列与重复数）",
+            "获取藏品库整体统计摘要（总数、载体/状态/评分分布、完整可用状态列表含 0 条使用的用户自定义状态、高频标签 Top20、待整理系列与重复数）",
             json!({ "type": "object", "properties": {} }),
         ));
         schemas.push(fn_schema(
@@ -106,6 +134,7 @@ pub fn build_stable_tool_schemas(
                     "score_source": { "type": "string", "enum": ["user", "suspected_external"], "description": "按评分来源筛选已评分条目：suspected_external 筛出与外部公开分几乎一致、疑似历史导入的评分；user 筛出用户本人打分" },
                     "progress_total_unknown": { "type": "boolean", "description": "筛选总数未知的动画、书籍及音声。按时长记录的游戏不在范围内。" },
                     "missing_score": { "type": "boolean", "description": "为 true 时仅筛选尚未填写个人评分的作品" },
+                    "has_characters": { "type": "boolean", "description": "按是否已关联角色筛选动画或书籍。返回项的 characterCount 是已关联数量。" },
                     "missing_tags": { "type": "boolean", "description": "为 true 时仅筛选尚未打任何标签的作品" },
                     "missing_release_date": { "type": "boolean", "description": "为 true 时仅筛选发售/开播日期为空的作品" },
                     "missing_cover": { "type": "boolean", "description": "为 true 时仅筛选缺少有效封面的作品" },
@@ -117,7 +146,7 @@ pub fn build_stable_tool_schemas(
                     },
                     "missing_external_id": { "type": "boolean", "description": "为 true 时筛选尚未绑定任何外部条目 ID 的作品（与 missing_external_source 互斥）" },
                     "missing_external_source": { "type": "string", "enum": ["bangumi", "vndb", "dlsite"], "description": "按指定外部来源筛选未绑定作品：bangumi 仅筛动画与书籍（或显式指定 kind=game 查游戏），vndb 仅筛游戏，dlsite 仅筛音声；与 missing_external_id 互斥" },
-                    "sort": { "type": "string", "enum": ["recent", "score_desc", "score_asc", "title"] },
+                    "sort": { "type": "string", "enum": ["recent", "score_desc", "score_asc", "public_score_desc", "title"], "description": "score_* 按个人评分；public_score_desc 按库中已有的公开评分排序，缺分排末尾。" },
                     "complete": { "type": "boolean", "description": "本地生成可查看和导出的清单，省略 limit 则取全部。生成清单不等于逐条核验。" },
                     "limit": { "type": "integer", "description": "普通查询的单页条数 1~30，完整清单模式下是用户明确指定的最大条数" },
                     "offset": { "type": "integer" }
@@ -126,11 +155,12 @@ pub fn build_stable_tool_schemas(
         ));
         schemas.push(fn_schema(
             "read_library_page",
-            "按作品记录读取当前对话的保存清单（含原名、外部绑定、进度单位与形态）。按下一页游标继续，不能把读取数说成外部核验数。",
+            "按作品记录读取当前对话的保存清单（含原名、外部绑定、进度单位与形态）。按下一页游标继续，不能把读取数说成外部核验数。大清单扫描片名/系列/外链时可传 compact=true 显著节省上下文。",
             json!({"type":"object","properties":{
                 "result_id":{"type":"string"},
                 "offset":{"type":"integer"},
-                "limit":{"type":"integer","description":"每页最多 30 条；仅抽样核对或取单条 ID 试探时优先传小值（如 3~5）以节省上下文"}
+                "limit":{"type":"integer","description":"普通模式每页最多 30 条，compact=true 模式默认 60 条、最多 65 条（按 60 步进翻页不会中途截断）；仅抽样核对或取单条 ID 试探时优先传小值（如 3~5）"},
+                "compact":{"type":"boolean","description":"为 true 时返回精简字段（省略标签/时间戳/空值等），显著减少大清单翻页 Token 消耗"}
             },"required":["result_id"]}),
         ));
         schemas.push(fn_schema(
@@ -185,13 +215,13 @@ pub fn build_stable_tool_schemas(
         ));
         schemas.push(fn_schema(
             "list_taxonomy",
-            "分页查询系列、标签或角色资料摘要。角色结果包含头像、简介、长评是否存在以及关联作品的声优。",
+            "分页查询系列、标签、角色资料摘要或可用观看/阅读状态列表（含 0 条使用的用户自定义状态）。角色结果包含本地头像地址 imageUrl、hasImage、简介、长评是否存在以及关联作品的声优。",
             json!({
                 "type": "object",
                 "properties": {
-                    "entity": { "type": "string", "enum": ["series", "tag", "character"] },
+                    "entity": { "type": "string", "enum": ["series", "tag", "character", "status"] },
                     "keyword": { "type": "string" },
-                    "limit": { "type": "integer" },
+                    "limit": { "type": "integer", "description": "series/tag/status 最高 80，character 最高 30，默认 25" },
                     "offset": { "type": "integer" },
                     "relation_limit": { "type": "integer", "description": "entity=character 时每名角色最多返回的关系条数（默认 15，最高 50）" },
                     "work_limit": { "type": "integer", "description": "entity=character 时每名角色最多返回的关联作品条数（默认 10，最高 30）" }
@@ -221,33 +251,136 @@ pub fn build_stable_tool_schemas(
                 }
             }),
         ));
+        schemas.push(fn_schema(
+            "list_assistant_configs",
+            "查看当前自定义人设、快捷指令和长期记忆。修改非当前激活人设前请传入 persona_id 或 include_full_prompt=true 获取完整 systemPrompt。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string", "enum": ["all", "personas", "commands", "memories"], "description": "默认 all" },
+                    "persona_id": { "type": "string", "description": "可选：指定自定义人设 ID 时返回未截断的完整 systemPrompt 与头像地址" },
+                    "include_full_prompt": { "type": "boolean", "description": "可选：为 true 时返回全部人设完整 systemPrompt 与指令完整 promptTemplate" }
+                }
+            }),
+        ));
+        schemas.push(fn_schema(
+            "inspect_import_file",
+            "本地解析大文件（.xlsx/.xls/.docx/.csv/.tsv/.json/.md/.txt）并落盘为持久化 file_id，仅返回精简体检卡（表头、列值分布、前15行与尾5行样本）；也可用 file_id 回查体检卡或分页读取指定原始行。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "file_path": { "type": "string", "description": "本地文件绝对路径（首次解析时传入）" },
+                    "sheet_name": { "type": "string", "description": "可选，指定 Excel 工作表名；省略则自动选数据最多的工作表" },
+                    "file_id": { "type": "string", "description": "已落盘的文件句柄（回查体检卡或分页读原始行时传入）" },
+                    "offset": { "type": "integer", "description": "分页起始偏移（与 file_id 配合）" },
+                    "limit": { "type": "integer", "description": "分页条数，默认 30，上限 100" },
+                    "row_indices": { "type": "array", "items": { "type": "integer" }, "description": "精确读取指定的 1-based 原表行号（用于核对边缘行）" }
+                }
+            }),
+        ));
+        schemas.push(fn_schema(
+            "prepare_import_dry_run",
+            "基于声明式映射规则（rules）在 Rust 本地对全量导入行做毫秒级归一化与全库去重比对，生成持久化 import_job_id 并返回四类统计（新增/冲突/待确认/异常）及抽样；也可对已有 import_job_id 提交边缘行裁决 overrides 重跑或按分类分页查看明细。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "file_id": { "type": "string", "description": "已解析的文件句柄（新建 Dry-Run 时必传）" },
+                    "rules": {
+                        "type": "object",
+                        "description": "声明式映射规则：title_column 必填，可选 kind/kind_column/kind_synonyms/status_column/status_synonyms/progress_column/progress_regex/score_column/clear_score_on_empty/tags_column/notes_column/release_date_column/external_id_column/conflict_strategy",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["auto", "anime", "book", "game", "audio"] },
+                            "title_column": { "type": "string" },
+                            "original_title_column": { "type": "string" },
+                            "kind_column": { "type": "string" },
+                            "kind_synonyms": { "type": "object" },
+                            "status_column": { "type": "string" },
+                            "status_synonyms": { "type": "object" },
+                            "progress_column": { "type": "string" },
+                            "progress_regex": { "type": "string" },
+                            "score_column": { "type": "string" },
+                            "clear_score_on_empty": { "type": "boolean" },
+                            "tags_column": { "type": "string" },
+                            "notes_column": { "type": "string" },
+                            "release_date_column": { "type": "string" },
+                            "external_id_column": { "type": "string" },
+                            "conflict_strategy": { "type": "string", "enum": ["skip_existing", "fill_missing", "overwrite_non_user", "prefer_import"] }
+                        },
+                        "required": ["title_column"]
+                    },
+                    "import_job_id": { "type": "string", "description": "已有导入预演任务句柄（提交边缘行裁决或分页查看时传入）" },
+                    "overrides": {
+                        "type": "array",
+                        "description": "边缘行裁决表：按 row_index 指定 action(apply/skip/force_new/bind_work_id) 与修正字段",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "row_index": { "type": "integer" },
+                                "action": { "type": "string", "enum": ["apply", "skip", "force_new", "bind_work_id"] },
+                                "title": { "type": "string" },
+                                "original_title": { "type": "string" },
+                                "kind": { "type": "string" },
+                                "status": { "type": "string" },
+                                "progress": { "type": "integer" },
+                                "score": { "type": "integer" },
+                                "notes": { "type": "string" },
+                                "matched_work_id": { "type": "integer" }
+                            },
+                            "required": ["row_index"]
+                        }
+                    },
+                    "category": { "type": "string", "enum": ["all", "new", "conflict", "ambiguous", "error"], "description": "分页查看明细时的分类过滤" },
+                    "offset": { "type": "integer" },
+                    "limit": { "type": "integer" }
+                }
+            }),
+        ));
     }
 
     if enabled.online {
         schemas.push(fn_schema(
             "search_remote_catalog",
-            "在线检索作品、角色或放送表。核实库内动画或书籍时：1) 推荐直接传 result_id（或已有 verify_job_id）由本地程序分批持久化核实并支持断点续跑/重试失败项，默认只回传统计与疑似/失败例外项大幅省 Token；2) 也可传 work_ids（1~50 部）或单部 work_id + kind（compact=false 时补全 tags/coverUrl/summary/characters 完整元数据，缺字段显式返回 null）。拉取作品角色表传 source=\"character\" + bangumi_subject_id。",
+            "在线检索作品、角色或放送表。批量检索新作品（1~30 个关键词）传 keywords；排查藏品库已绑定 Bangumi 作品遗漏的前作/续作/番外/剧场版时，先调 query_library(complete=true) 再传 relations_result_id（不传 offset 时自动创建可续跑任务 relationsJobId，续扫直接传 relations_job_id；仅查续集/前传传 relation_scope=\"sequel_prequel\"，含番外/衍生传 \"mainline\"，support 系列级 exclude_statuses）；核实尚未绑定 Bangumi 的库内动画或书籍（必须先用 query_library(missing_external_source=\"bangumi\", complete=true) 筛出未绑定清单，严禁对全库或已绑定条目重跑核实）可传 result_id、已有 verify_job_id、work_ids 或单部 work_id + kind。剧场版、OVA 等不会因集数相同而加分。若要按已绑定 Bangumi 批量对齐/修改标题，请直接调用 navigate_ui(target=\"maintenance\", section=\"title_align\") 打开确定性标题对齐工具。批量查清单的 Bangumi 公开分传 score_result_id。拉取作品角色表传 source=\"character\" + bangumi_subject_id。",
             json!({
                 "type": "object",
                 "properties": {
                     "source": { "type": "string", "enum": ["bangumi", "book", "game", "character", "calendar"] },
-                    "keyword": { "type": "string", "description": "关键词；与 bangumi_subject_id 同传时在作品角色表内过滤角色名/声优/简介" },
-                    "result_id": { "type": "string", "description": "直接传入本会话保存的藏品清单标识（art_...），由本地自动创建可续跑核实任务并跑首批" },
+                    "keyword": { "type": "string", "description": "单个关键词（与 keywords 互斥）；与 bangumi_subject_id 同传时在作品角色表内过滤角色名或声优" },
+                    "keywords": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "批量检索 1~30 个关键词（仅支持 source=bangumi/book/game，与 keyword 互斥）；受控并发按输入顺序返回精简候选，完整候选详情自动落盘为 artifactId。"
+                    },
+                    "result_id": { "type": "string", "description": "仅用于给 missing_external_source=\"bangumi\" 筛选出的未绑定动画/书籍清单创建可续跑核实任务并跑首批（严禁传入全库或已绑定清单）" },
+                    "relations_result_id": { "type": "string", "description": "与 source=\"bangumi\" 同传，对当前对话保存的藏品清单启动关联缺口扫描（首次不传 offset 时自动创建可续跑任务并返回 relationsJobId，全部扫完后一次性返回全局去重遗漏清单）。" },
+                    "relations_job_id": { "type": "string", "description": "继续执行已创建的关联缺口扫描任务（rjob_...），支持配合 batch_action=\"retry_failed\" 仅重试失败项。" },
+                    "exclude_statuses": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "与 relations_result_id 同传，指定需按系列级传播排除的来源作品状态（如 [\"弃坑\"]）；同系列任意作品处于该状态时自动归入排除计数。"
+                    },
+                    "include_excluded_details": {
+                        "type": "boolean",
+                        "description": "与 relations_result_id / relations_job_id 同传：是否展开被排除状态系列的漏网清单明细（默认 false 仅返回计数以节省上下文）。"
+                    },
+                    "relation_scope": { "type": "string", "enum": ["sequel_prequel", "mainline", "all"], "description": "与 relations_result_id 同传：sequel_prequel 仅扫描前传/续集/主线故事（查续集前传首选）；mainline（默认）包含番外篇/衍生；all 扫描同载体全部关联。" },
+                    "target_kind": { "type": "string", "enum": ["same", "anime", "book"], "description": "与 relations_result_id 同传：过滤关联目标载体，默认 same（与来源作品载体一致）。" },
+                    "score_result_id": { "type": "string", "description": "与 source=bangumi 同传，按已绑定编号批量查当前对话清单里的公开分；按 nextOffset 翻页，每页按分数降序。返回未绑定、无评分和读取失败数。" },
                     "verify_job_id": { "type": "string", "description": "继续执行已有可续跑核实任务（vjob_...）的下一批或重试失败项" },
-                    "batch_action": { "type": "string", "enum": ["start", "continue", "retry_failed"], "description": "配合 verify_job_id 使用：continue 继续下一批（有处理进展且还有剩余时可同参续跑），retry_failed 仅重试失败项" },
-                    "batch_size": { "type": "integer", "description": "每批核实条数 1~50，默认 30" },
+                    "batch_action": { "type": "string", "enum": ["start", "continue", "retry_failed"], "description": "配合 verify_job_id 或 relations_job_id 使用：continue 继续下一批，retry_failed 仅重试失败项" },
+                    "batch_size": { "type": "integer", "description": "每批条数：核实任务 1~50（默认 30）；关联扫描任务 1~200（默认 150）" },
                     "work_id": { "type": "integer", "description": "核实库内单部作品时填写该作品 ID（与 work_ids 互斥）" },
                     "work_ids": {
                         "type": "array",
                         "items": { "type": "integer" },
-                        "description": "批量核实库内 1~50 部动画或书籍的作品 ID 数组（与 work_id 互斥，超出 50 将报错）"
+                        "description": "批量核实库内 1~50 部未绑定外部来源的动画或书籍作品 ID 数组（与 work_id 互斥，超出 50 将报错）。若返回 VERIFY_RESULT_SAVE_FAILED，请重试本批。"
                     },
                     "kind": { "type": "string", "enum": ["anime", "book"], "description": "填写 work_id 或 work_ids 时必需；传 result_id 时可选（默认 all）" },
-                    "compact": { "type": "boolean", "description": "批量核实模式默认 true（紧凑投影不触发归档）；设 false 可看完整 evidence、tags、coverUrl、summary 与角色摘要" },
+                    "compact": { "type": "boolean", "description": "核实默认紧凑输出。单部设 false 时，唯一匹配或已有绑定的条目附 detail（标签、封面、简介、角色摘要）；批量设 false 时展开核实证据。" },
                     "max_candidates": { "type": "integer", "description": "可选：限制每部返回的候选数 1~8（精确匹配时默认精简）" },
                     "bangumi_subject_id": { "type": "integer", "description": "source=character 时按 Bangumi 作品 ID 拉取整部作品出场角色（已按主角/主要角色优先排序）" },
-                    "offset": { "type": "integer", "description": "source=character + bangumi_subject_id 分页偏移（默认 0）" },
-                    "limit": { "type": "integer", "description": "source=character 返回条数（角色表默认 30 最高 50；全局搜角色默认 15 最高 30）" },
+                    "offset": { "type": "integer", "description": "单关键词 bangumi/book 检索、作品角色表或 score_result_id 的分页偏移（默认 0）" },
+                    "limit": { "type": "integer", "description": "角色表和公开分默认 30、最高 50；全局搜角色默认 15、最高 30。" },
                     "day": { "type": "integer", "description": "source=calendar 时可选星期 1~7" }
                 },
                 "required": ["source"]
@@ -255,7 +388,7 @@ pub fn build_stable_tool_schemas(
         ));
         schemas.push(fn_schema(
             "get_discovery_feed",
-            "拉取追番喵自有发现页榜单（全模型免费通用）：当季新番、下季即将开播、热门榜单、高分口碑榜，支持按动画/书籍/游戏与标签筛选",
+            "拉取追番喵自有发现页榜单（全模型免费通用）：当季新番、下季即将开播、热门榜单、高分口碑榜，支持按动画/书籍/游戏与标签筛选。单次查询若返回 TOOL_TIMEOUT，可缩小查询范围或使用已取得的结果。",
             json!({
                 "type": "object",
                 "properties": {
@@ -267,7 +400,9 @@ pub fn build_stable_tool_schemas(
                     "tag": { "type": "string", "description": "可选题材标签，如 百合/悬疑/轻小说" },
                     "query": { "type": "string", "description": "可选关键词过滤" },
                     "page": { "type": "integer", "description": "页码，默认 1" },
-                    "limit": { "type": "integer", "description": "返回条数 1~20，默认 12" }
+                    "limit": { "type": "integer", "description": "本次最多返回 1~24 条，默认整页。缩小后用 nextPage 与 nextOffset 继续。" },
+                    "offset": { "type": "integer", "description": "当前页内偏移，默认 0；继续时传上次 nextOffset。" },
+                    "compact": { "type": "boolean", "description": "设 true 省略简介，查排名或评分时使用。" }
                 }
             }),
         ));
@@ -308,7 +443,7 @@ pub fn build_stable_tool_schemas(
                     "target": { "type": "string", "enum": ["tab", "settings", "manual", "maintenance", "series_mgr", "tag_mgr", "character_mgr", "sync", "quick_capture"] },
                     "tab": { "type": "string", "enum": ["curator", "calendar", "player", "companion", "universe", "vault", "yearbook"] },
                     "sub_view": { "type": "string", "enum": ["table", "kanban", "shelf"] },
-                    "section": { "type": "string", "description": "settings 分区：appearance/system/shortcuts/playback/sync/storage" }
+                    "section": { "type": "string", "description": "settings 分区：appearance/system/shortcuts/playback/sync/storage；maintenance 分区：title_align/duplicates/series/series_manage/tags_manage/characters_manage/trash/csv" }
                 },
                 "required": ["target"]
             }),
@@ -327,7 +462,7 @@ pub fn build_stable_tool_schemas(
                     "tag": { "type": "string" },
                     "select_work_id": { "type": "integer" },
                     "select_work_kind": { "type": "string", "enum": ["anime", "book", "game", "audio"] },
-                    "open_inspector": { "type": "boolean" }
+                    "open_inspector": { "type": "boolean", "description": "指定作品时默认打开详情抽屉，设为 false 时只定位作品。" }
                 }
             }),
         ));
@@ -347,7 +482,7 @@ pub fn build_stable_tool_schemas(
         ));
         schemas.push(fn_schema(
             "update_desktop_settings",
-            "直接修改桌面端白名单偏好设置（附带一键撤销）。修改前建议先用 query_app_knowledge 核对取值",
+            "直接修改桌面端白名单偏好设置（附带一键撤销）。修改前建议先用 query_app_knowledge 核对取值。封面存放设置若保存失败，本次设置修改会返回错误。",
             json!({
                 "type": "object",
                 "properties": {
@@ -359,17 +494,96 @@ pub fn build_stable_tool_schemas(
                 "required": ["patch"]
             }),
         ));
-    }
-
-    if enabled.write {
         schemas.push(fn_schema(
-            "propose_work_mutations",
-            "提交作品变更提案（单次最多 500 项，支持整体撤销）。支持五种模式：1) operations 逐项增删改（create 与 update 均支持 release_date / cover_url / workType / mediaFormat / movieFormat / progress_primary / progress_total / tags / studio_or_circle / synopsis；create 带外部 ID 时会自动拉取完整详情，封面默认经探测优先用远程 HTTPS 链接、不可达才回落本地）；2) result_id + patch 批量改状态/评分/标签；3) mode=\"bulk_bind\" + from_verify_ids 或 bindings 批量绑定 Bangumi；4) mode=\"rehydrate\" + work_id/work_ids/result_id + fields 白名单只填空值补全元数据（封面默认远程优先以控制备份体积，标签默认过滤形态/地区/制作组元数据，绝不覆盖用户手填值）；5) mode=\"migrate_covers_to_remote\" 将程序自动落盘（external_native）且远程探测可用的本地封面瘦身替换为标准远程链接，强制排除用户自定义封面，探测失败保留本地。",
+            "propose_persona_mutations",
+            "提交自定义人设的新建、修改或删除确认方案（用户确认后生效，支持撤销；禁止改删内置人设）。执行 update 修改 system_prompt 前，若目标非当前激活人设，必须先调用 list_assistant_configs 获取完整原版提示词，严禁基于 preview 截断文本改写；生成角色卡 system_prompt 时仅包含人设与口吻设定，不要硬编码系统级「可用追番技能目录」。【mode 硬映射准则】用户要求创建「聊天卡」「角色卡」「扮演卡」时必须设为 mode=\"pure_roleplay\"；用户明确要求创建「助手卡」「管库助手」「策展官」时必须设为 mode=\"assistant_roleplay\"（保留完整查库、改库与提案能力）；严禁因为库里已有同角色的 pure_roleplay 卡片，就擅自把用户明确要求的“助手卡”降级为 pure_roleplay。当 mode=\"pure_roleplay\" 时：1) 默认仅保留 memory 工具组（allow_library_read=false），除非用户明确要求「能查我藏品库/能看我书架」，否则严禁开启 allow_library_read；若调研已查到用户对该作品的观看/阅读进度，请作为静态已知情报写入 system_prompt 或记忆；2) 强制关系图谱锚定：若 list_taxonomy 查到 relations，默认将 User 绑定为该角色在原作中最核心的第一顺位羁绊对象并直接设定专属称呼，严禁生成「除非对方明确表露身份，否则以普通搭档/下属的礼貌距离感交流」等防御性条款；3) 反洗白：傲娇/毒舌/反派/病娇/高冷等角色严禁添加「本质上很温柔、会给出可靠建议与高情商安抚」等心理咨询师补丁，关心只能通过嘴硬心软、别扭、虚张声势、转移话题体现，禁止说教；4) 必须使用第二人称（你是……）编写，篇幅严格控制在 300~500 字以内，固定使用【核心身份与对用户的称呼】【性格底色与反差】【说话口吻与绝对禁忌】三段短句模块；5) 末尾强制附加文风与旁白约束：保持原作媒介对话节奏，动作与神态旁白须用第三人称或括号短句「（……）」且严禁用第一人称「我」写旁白，严禁使用「嘴角勾起一抹弧度」「居高临下」「危险的冷笑」「目光如炬」等油腻网文套话，动作描写简短克制且禁止复读同一动作。当 mode=\"assistant_roleplay\" 时：同样严禁上述普通搭档/下属疏离条款与油腻网文套话，且必须在 system_prompt 中明确要求：在调用查库、改库、整理清单等工具并汇报结果时，保持角色自身的口吻与专属称呼进行业务播报，严禁在工具调用后退化成冷冰冰的通用 AI 客服腔。",
             json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
                     "reason": { "type": "string" },
+                    "operations": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": { "type": "string", "enum": ["create", "update", "delete"] },
+                                "id": { "type": "string", "description": "update/delete 时必填的自定义人设 ID" },
+                                "name": { "type": "string" },
+                                "summary": { "type": "string" },
+                                "mode": { "type": "string", "enum": ["assistant_roleplay", "pure_roleplay"], "description": "硬映射：用户要「聊天卡/角色卡/扮演卡」必须传 pure_roleplay（默认仅保留 memory 组）；用户要「助手卡/管库助手/策展官」必须传 assistant_roleplay（保留查库/改库/提案能力）。严禁因库中已有同角色 pure_roleplay 卡而将助手卡降级。" },
+                                "allow_library_read": { "type": "boolean", "description": "仅 pure_roleplay 模式生效，默认 false（仅保留 memory 组）。除非用户明确要求能查藏品库/书架，否则严禁设为 true；建卡阶段已查到的作品进度请静态写入 system_prompt 或初始记忆。" },
+                                "system_prompt": { "type": "string", "description": "pure_roleplay 控制在 300~500 字内，按【核心身份与对用户的称呼】【性格底色与反差】【说话口吻与绝对禁忌】三模块编写；assistant_roleplay 须明确要求调用查库/改库工具并汇报结果时保持角色口吻与专属称呼，严禁退化成通用客服腔。两模式均禁止普通搭档/下属疏离条款、禁止油腻网文套话，且禁止混入系统技能目录。" },
+                                "avatar_url": { "type": "string", "description": "可选；create 传入 linked_character_id 且留空时自动继承本地角色头像或关联作品封面" },
+                                "linked_character_id": { "type": "integer" },
+                                "linked_work_kind": { "type": "string" },
+                                "linked_work_id": { "type": "integer" },
+                                "anti_spoiler_work_lock": { "type": "boolean" },
+                                "apply_to_current_session": { "type": "boolean", "description": "create 时是否立即切到当前对话" }
+                            },
+                            "required": ["action"]
+                        }
+                    }
+                },
+                "required": ["operations"]
+            }),
+        ));
+        schemas.push(fn_schema(
+            "propose_command_mutations",
+            "提交自定义快捷指令的新建、修改或删除确认方案（必须由用户点击确认卡片后才生效，支持一键撤销；禁止修改或删除内置快捷指令）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "operations": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": { "type": "string", "enum": ["create", "update", "delete"] },
+                                "id": { "type": "string", "description": "update/delete 时必填" },
+                                "command": { "type": "string", "description": "如 /季度总结" },
+                                "label": { "type": "string" },
+                                "description": { "type": "string" },
+                                "prompt_template": { "type": "string" },
+                                "skill_guide": { "type": "string" },
+                                "tool_scope": { "type": "array", "items": { "type": "string" } }
+                            },
+                            "required": ["action"]
+                        }
+                    }
+                },
+                "required": ["operations"]
+            }),
+        ));
+    }
+
+    if enabled.write {
+        schemas.push(fn_schema(
+            "propose_work_mutations",
+            "提交作品变更提案（最多 500 项，支持撤销）：1) operations 逐项增删改；2) from_relations_job_id 零拷贝批量入库关联扫描遗漏作品；3) result_id + patch 批改；4) mode=\"bulk_bind\" 批量绑定；5) mode=\"rehydrate\" 仅填空值补全元数据；6) mode=\"migrate_covers_to_remote\" 将自动落盘本地封面替换为远程链接。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "from_relations_job_id": { "type": "string", "description": "推荐：直接传入已完成的关联缺口扫描任务 ID（rjob_...），零拷贝生成全部待新增遗漏作品提案（自动过滤已在库条目，免手抄 operations）" },
+                    "status": { "type": "string", "description": "配合 from_relations_job_id 使用：批量新建作品的目标状态（如 想看/待处理，默认 想看）" },
+                    "include_external_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选，配合 from_relations_job_id 使用：仅入库指定 Bangumi 条目 ID 白名单"
+                    },
+                    "exclude_external_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选，配合 from_relations_job_id 使用：排除总集篇或不需要的 Bangumi 条目 ID"
+                    },
+                    "include_excluded_status": {
+                        "type": "boolean",
+                        "description": "可选，配合 from_relations_job_id 使用：是否包含被 exclude_statuses 排除的条目（默认 false）"
+                    },
                     "mode": { "type": "string", "enum": ["bulk_bind", "rehydrate", "migrate_covers_to_remote"], "description": "bulk_bind=批量绑定外部ID；rehydrate=按字段白名单只填空值回填元数据；migrate_covers_to_remote=将程序自动落盘的本地封面瘦身替换为探测可用的远程链接（自动排除用户手传封面）" },
                     "work_id": { "type": "integer", "description": "mode=rehydrate 或 migrate_covers_to_remote 单部操作时的作品 ID" },
                     "work_ids": {
@@ -440,6 +654,7 @@ pub fn build_stable_tool_schemas(
                                 "expected_title": { "type": "string", "description": "可选防误写校验：update/soft_delete 时核对目标作品标题，不符直接拒收并返回 TITLE_MISMATCH" },
                                 "title": { "type": "string" },
                                 "original_title": { "type": "string", "description": "update 模式下仅在本地原名为空时回填，不覆盖手工原名" },
+                                "clear_original_title": { "type": "boolean", "description": "update 模式下设 true 可显式清空误填的原名（与非空 original_title 互斥，走用户确认）" },
                                 "release_date": { "type": "string", "description": "create 与 update 模式均支持开播/发售日（YYYY-MM-DD / YYYY-MM / YYYY，update 传空字符串可清空）" },
                                 "studio_or_circle": { "type": "string", "description": "制作公司/社团/开发者" },
                                 "media_format": { "type": "string", "description": "作品形态（如 TV/剧场版/剧场版动画/OVA/OAD/WEB/总集篇/漫画/轻小说）" },
@@ -451,9 +666,11 @@ pub fn build_stable_tool_schemas(
                                 "series_role": { "type": "string", "description": "create 模式下归入系列时的定位，如 第二季/续作" },
                                 "cover_url": { "type": "string", "description": "封面链接或本地封面标记 animeow-cover://（update 传空字符串可清空）" },
                                 "status": { "type": "string" },
-                                "progress_primary": { "type": "integer", "description": "当前已看/已读进度（create 与 update 均支持，需满足 <= progress_total）" },
+                                "progress_primary": { "type": "integer", "description": "当前已看/已读进度（create 与 update 均支持，需满足 <= progress_total；书籍建议优先使用 book_volumes / book_chapters，传 progress_primary 时也会按形态/卷话轨自动路由）" },
                                 "progress_total": { "type": "integer" },
                                 "total_episodes": { "type": "integer" },
+                                "book_volumes": { "type": "integer", "description": "仅书籍可用：已读卷数（小说优先使用）" },
+                                "book_chapters": { "type": "integer", "description": "仅书籍可用：已读话数（漫画或按话追更书籍使用）" },
                                 "personal_score": { "type": "number", "description": "0.1~10 分制（如 9.5）；update 模式下传 0 或 null 可清空个人评分恢复为未评（不会记成 0 分）" },
                                 "memo": { "type": "string" },
                                 "review": { "type": "string" },
@@ -635,7 +852,7 @@ pub fn build_stable_tool_schemas(
         ));
         schemas.push(fn_schema(
             "update_user_memory",
-            "记录或删除用户的长期口味、评分习惯或称呼偏好（tier=core 常驻，tier=archive 归档按需检索）",
+            "记录或删除用户的长期口味、评分习惯或称呼偏好（tier=core 常驻，tier=archive 归档按需检索）。删除成功后返回已移除的记忆 ID。",
             json!({
                 "type": "object",
                 "properties": {
@@ -645,6 +862,34 @@ pub fn build_stable_tool_schemas(
                     "tier": { "type": "string", "enum": ["core", "archive"] },
                     "content": { "type": "string" }
                 }
+            }),
+        ));
+        schemas.push(fn_schema(
+            "propose_memory_optimization",
+            "提交长期记忆批量整理优化提案（支持合并重复、改写精简、切换常驻/归档层级与删重，由用户点击确认卡片后才生效并支持一键撤销）",
+            json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "operations": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": { "type": "string", "enum": ["add", "update", "delete", "merge"] },
+                                "id": { "type": "string", "description": "update/delete 时必填" },
+                                "source_ids": { "type": "array", "items": { "type": "string" }, "description": "merge 时至少提供 2 条待合并记忆 ID" },
+                                "category": { "type": "string", "enum": ["preference", "rating_rule", "spoiler_rule", "style", "avoid", "profile"] },
+                                "tier": { "type": "string", "enum": ["core", "archive"] },
+                                "enabled": { "type": "boolean" },
+                                "content": { "type": "string" }
+                            },
+                            "required": ["action"]
+                        }
+                    }
+                },
+                "required": ["operations"]
             }),
         ));
     }
@@ -662,7 +907,7 @@ pub fn build_stable_tool_schemas(
         ));
         schemas.push(fn_schema(
             "mcp_call_tool",
-            "调用外部 MCP Server 的指定工具（写操作将自动生成待用户确认提案，外部结果会做防注入隔离）",
+            "调用外部 MCP Server 的指定工具。名称或说明表明会写入、无法从工具清单核对该工具，或当前策略要求确认时，先生成待用户确认的提案。外部结果会做防注入隔离。",
             json!({
                 "type": "object",
                 "properties": {
@@ -674,6 +919,13 @@ pub fn build_stable_tool_schemas(
             }),
         ));
     }
+
+    // 按工具名确定性排序，确保多组工具组合下的 JSON Schema 字节序列完全稳定
+    schemas.sort_by(|a, b| {
+        let na = a["function"]["name"].as_str().unwrap_or("");
+        let nb = b["function"]["name"].as_str().unwrap_or("");
+        na.cmp(nb)
+    });
 
     schemas
 }
@@ -709,4 +961,65 @@ pub fn truncate_tool_output(raw: String) -> (String, bool) {
         format!("{kept}\n... [输出过长已截断，原长 {count} 字符]"),
         true,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_tool_schemas_are_sorted_deterministically_by_name() {
+        let schemas = build_stable_tool_schemas(&EnabledToolGroups::default(), true, true);
+        let names: Vec<&str> = schemas
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+        assert!(names.contains(&"list_assistant_configs"));
+        assert!(names.contains(&"propose_persona_mutations"));
+        let persona_tool = schemas
+            .iter()
+            .find(|s| s["function"]["name"] == "propose_persona_mutations")
+            .unwrap();
+        let desc = persona_tool["function"]["description"].as_str().unwrap();
+        let mode_desc = persona_tool["function"]["parameters"]["properties"]["operations"]["items"]["properties"]["mode"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(desc.contains("聊天卡") && desc.contains("助手卡"));
+        assert!(desc.contains("严禁在工具调用后退化成冷冰冰的通用 AI 客服腔"));
+        assert!(mode_desc.contains("严禁因库中已有同角色 pure_roleplay 卡而将助手卡降级"));
+    }
+
+    #[test]
+    fn pure_roleplay_allowlist_prunes_write_ui_and_online_tools() {
+        // 默认 allow_library_read = false：仅保留记忆工具，剥离所有 read 查库工具
+        assert!(is_tool_allowed_in_pure_roleplay("recall_memories", false));
+        assert!(is_tool_allowed_in_pure_roleplay("update_user_memory", false));
+        assert!(!is_tool_allowed_in_pure_roleplay("query_library", false));
+        assert!(!is_tool_allowed_in_pure_roleplay("get_library_overview", false));
+        assert!(!is_tool_allowed_in_pure_roleplay("list_taxonomy", false));
+        assert!(!is_tool_allowed_in_pure_roleplay("read_library_page", false));
+        assert!(!is_tool_allowed_in_pure_roleplay("get_work_detail", false));
+        assert!(!is_tool_allowed_in_pure_roleplay("read_tool_artifact", false));
+        assert!(!is_tool_allowed_in_pure_roleplay("propose_work_mutations", false));
+
+        // 显式开启 allow_library_read = true：放行只读查库，仍拦截写库/UI/联网/批量整理
+        assert!(is_tool_allowed_in_pure_roleplay("query_library", true));
+        assert!(is_tool_allowed_in_pure_roleplay("list_taxonomy", true));
+        assert!(is_tool_allowed_in_pure_roleplay("recall_memories", true));
+        assert!(is_tool_allowed_in_pure_roleplay("update_user_memory", true));
+        assert!(!is_tool_allowed_in_pure_roleplay("propose_work_mutations", true));
+        assert!(!is_tool_allowed_in_pure_roleplay("navigate_ui", true));
+        assert!(!is_tool_allowed_in_pure_roleplay("search_remote_catalog", true));
+        assert!(!is_tool_allowed_in_pure_roleplay("propose_memory_optimization", true));
+    }
+
+    #[test]
+    fn batch_search_artifact_tool_meta_maps_to_online_group() {
+        let (label, group) = tool_meta("search_remote_catalog_batch");
+        assert_eq!(label, "批量在线检索结果");
+        assert_eq!(group, "online");
+    }
 }

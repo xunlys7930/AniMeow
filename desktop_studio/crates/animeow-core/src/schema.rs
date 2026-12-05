@@ -111,7 +111,7 @@ pub fn apply_sync_schema(conn: &Connection) -> Result<()> {
             id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
             title TEXT NOT NULL,
             coverUrl TEXT,
-            status TEXT NOT NULL DEFAULT '未看',
+            status TEXT NOT NULL DEFAULT '想看',
             rating INTEGER,
             ratingGrade TEXT,
             funRatingTier TEXT,
@@ -176,6 +176,9 @@ pub fn apply_sync_schema(conn: &Connection) -> Result<()> {
             episode INTEGER NOT NULL,
             status TEXT,
             recordDate TEXT,
+            recordSyncId TEXT,
+            originalRecordDate TEXT,
+            recordDateEditedAt INTEGER,
             FOREIGN KEY (animeId) REFERENCES animes(id) ON DELETE CASCADE
         );
         CREATE INDEX IF NOT EXISTS index_watch_records_animeId ON watch_records (animeId);
@@ -473,6 +476,9 @@ pub fn apply_sync_schema(conn: &Connection) -> Result<()> {
         ("animes", "seriesRole", "TEXT"),
         ("animes", "memo", "TEXT"),
         ("animes", "updatedAt", "INTEGER"),
+        ("watch_records", "recordSyncId", "TEXT"),
+        ("watch_records", "originalRecordDate", "TEXT"),
+        ("watch_records", "recordDateEditedAt", "INTEGER"),
         ("series", "linkedMediaJson", "TEXT"),
         ("characters", "anilistId", "INTEGER"),
         ("characters", "imageDisplayMode", "TEXT"),
@@ -502,7 +508,7 @@ pub fn apply_sync_schema(conn: &Connection) -> Result<()> {
         let defaults = [
             ("在看", 4280391411_i64, 0_i64),
             ("看完", 4283215696_i64, 1_i64),
-            ("未看", 4294936576_i64, 2_i64),
+            ("想看", 4294936576_i64, 2_i64),
             ("弃坑", 4294198070_i64, 3_i64),
         ];
         for (name, color, order) in defaults {
@@ -606,8 +612,8 @@ fn apply_local_schema(conn: &Connection) -> Result<()> {
             base_url TEXT NOT NULL,
             model TEXT NOT NULL,
             temperature REAL NOT NULL DEFAULT 0.4,
-            max_steps INTEGER NOT NULL DEFAULT 8,
-            max_turn_tokens INTEGER NOT NULL DEFAULT 60000,
+            max_steps INTEGER NOT NULL DEFAULT 16,
+            max_turn_tokens INTEGER NOT NULL DEFAULT 120000,
             supports_tools INTEGER NOT NULL DEFAULT 1,
             supports_reasoning INTEGER NOT NULL DEFAULT 0,
             enable_web_search INTEGER NOT NULL DEFAULT 0,
@@ -701,6 +707,22 @@ fn apply_local_schema(conn: &Connection) -> Result<()> {
             updated_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS agent_personas (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL,
+            summary TEXT NOT NULL DEFAULT '',
+            mode TEXT NOT NULL DEFAULT 'assistant_roleplay',
+            system_prompt TEXT NOT NULL DEFAULT '',
+            avatar_url TEXT,
+            linked_character_id INTEGER,
+            linked_work_kind TEXT,
+            linked_work_id INTEGER,
+            anti_spoiler_work_lock INTEGER NOT NULL DEFAULT 1,
+            allow_library_read INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS agent_tool_artifacts (
             id TEXT PRIMARY KEY NOT NULL,
             session_id TEXT NOT NULL,
@@ -754,6 +776,7 @@ fn apply_local_schema(conn: &Connection) -> Result<()> {
             probable_count INTEGER NOT NULL DEFAULT 0,
             no_match_count INTEGER NOT NULL DEFAULT 0,
             failed_count INTEGER NOT NULL DEFAULT 0,
+            ready_to_bind_count INTEGER,
             verify_ids_json TEXT NOT NULL DEFAULT '[]',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -804,6 +827,79 @@ fn apply_local_schema(conn: &Connection) -> Result<()> {
             available INTEGER NOT NULL,
             checked_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS agent_import_files (
+            id TEXT PRIMARY KEY NOT NULL,
+            session_id TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            file_ext TEXT NOT NULL,
+            file_sha256 TEXT NOT NULL,
+            sheet_name TEXT NOT NULL DEFAULT '',
+            total_rows INTEGER NOT NULL DEFAULT 0,
+            headers_json TEXT NOT NULL DEFAULT '[]',
+            profile_json TEXT NOT NULL DEFAULT '{}',
+            status TEXT NOT NULL DEFAULT 'ready',
+            error_message TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_import_files_session ON agent_import_files(session_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS agent_import_file_rows (
+            file_id TEXT NOT NULL,
+            row_index INTEGER NOT NULL,
+            raw_cells_json TEXT NOT NULL,
+            PRIMARY KEY (file_id, row_index),
+            FOREIGN KEY (file_id) REFERENCES agent_import_files(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS agent_import_jobs (
+            id TEXT PRIMARY KEY NOT NULL,
+            session_id TEXT NOT NULL,
+            file_id TEXT NOT NULL,
+            target_kind TEXT NOT NULL DEFAULT 'auto',
+            rules_json TEXT NOT NULL DEFAULT '{}',
+            overrides_json TEXT NOT NULL DEFAULT '{}',
+            status TEXT NOT NULL DEFAULT 'draft',
+            summary_json TEXT NOT NULL DEFAULT '{}',
+            error_message TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (file_id) REFERENCES agent_import_files(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_import_jobs_session ON agent_import_jobs(session_id, updated_at);
+
+        CREATE TABLE IF NOT EXISTS agent_import_job_items (
+            job_id TEXT NOT NULL,
+            row_index INTEGER NOT NULL,
+            category TEXT NOT NULL,
+            normalized_title TEXT NOT NULL DEFAULT '',
+            parsed_payload_json TEXT NOT NULL DEFAULT '{}',
+            matched_work_id INTEGER,
+            matched_kind TEXT,
+            match_reason TEXT,
+            diff_json TEXT,
+            edge_reason TEXT,
+            PRIMARY KEY (job_id, row_index),
+            FOREIGN KEY (job_id) REFERENCES agent_import_jobs(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_import_job_items_cat ON agent_import_job_items(job_id, category, row_index);
+
+        CREATE TABLE IF NOT EXISTS studio_title_align_batches (
+            id TEXT PRIMARY KEY NOT NULL,
+            status TEXT NOT NULL DEFAULT 'applied',
+            kind_filter TEXT NOT NULL DEFAULT 'all',
+            applied_count INTEGER NOT NULL DEFAULT 0,
+            rollback_snapshot_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            reverted_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_title_align_batches_created ON studio_title_align_batches(created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS bangumi_relations_cache (
+            subject_id INTEGER PRIMARY KEY NOT NULL,
+            payload_json TEXT NOT NULL,
+            fetched_at TEXT NOT NULL
+        );
         "#,
     )?;
     ensure_column(conn, "agent_profiles", "enable_web_search", "INTEGER NOT NULL DEFAULT 0")?;
@@ -818,6 +914,7 @@ fn apply_local_schema(conn: &Connection) -> Result<()> {
     ensure_column(conn, "agent_messages", "runtime_context", "TEXT")?;
     ensure_column(conn, "agent_messages", "stopped", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(conn, "agent_messages", "web_sources_json", "TEXT")?;
+    ensure_column(conn, "agent_messages", "attached_file_json", "TEXT")?;
     ensure_column(conn, "agent_proposals", "applied_count", "INTEGER")?;
     ensure_column(conn, "agent_proposals", "applied_indices_json", "TEXT")?;
     ensure_column(conn, "agent_proposals", "last_attempt_failed", "INTEGER NOT NULL DEFAULT 0")?;
@@ -828,6 +925,13 @@ fn apply_local_schema(conn: &Connection) -> Result<()> {
     ensure_column(conn, "agent_proposal_transitions", "applied_indices_json", "TEXT")?;
     ensure_column(conn, "agent_user_memories", "tier", "TEXT NOT NULL DEFAULT 'core'")?;
     ensure_column(conn, "agent_slash_commands", "skill_guide", "TEXT")?;
+    ensure_column(conn, "agent_import_jobs", "committed_count", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "agent_import_jobs", "committed_row_indices_json", "TEXT")?;
+    ensure_column(conn, "agent_import_jobs", "committed_work_refs_json", "TEXT")?;
+    ensure_column(conn, "agent_import_jobs", "rollback_snapshot_json", "TEXT")?;
+    ensure_column(conn, "agent_import_jobs", "verify_job_id", "TEXT")?;
+    ensure_column(conn, "agent_verify_jobs", "ready_to_bind_count", "INTEGER")?;
+    ensure_column(conn, "agent_personas", "allow_library_read", "INTEGER NOT NULL DEFAULT 0")?;
     Ok(())
 }
 

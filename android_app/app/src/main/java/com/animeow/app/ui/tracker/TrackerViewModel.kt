@@ -373,6 +373,50 @@ class TrackerViewModel(
         return null
     }
 
+    fun applyAgentFilter(request: com.animeow.app.data.agent.runtime.AgentLibraryFilterRequest) {
+        clearSelection()
+        if (request.clear) {
+            filters.value = TrackerFilterSelection()
+            viewModelScope.launch {
+                trackerPreferences.update {
+                    it.copy(
+                        lastSelectedStatus = "全部",
+                        lastSubjectType = "all",
+                        lastSortKey = LibrarySort.RECENT.storageKey,
+                        sortAscending = LibrarySort.RECENT.defaultAscending,
+                    )
+                }
+            }
+            return
+        }
+        val nextSort = request.sort?.let { LibrarySort.fromStorage(it) } ?: filters.value.base.sort
+        val nextAsc = request.ascending ?: if (request.sort != null) nextSort.defaultAscending else filters.value.base.sortAscending
+        val nextStatus = request.status ?: filters.value.base.status
+        val nextSubjectType = request.kind?.let(::normalizeSubjectTypeFilter) ?: filters.value.advanced.subjectType
+        val nextQuery = request.keyword ?: filters.value.base.query
+        val nextTags = request.tagId?.let { setOf(it) } ?: filters.value.advanced.tagIds
+        val nextYears = request.year?.let { setOf(it) } ?: filters.value.advanced.years
+        filters.value = TrackerFilterSelection(
+            base = BaseLibraryFilters(nextQuery, nextStatus, nextSort, nextAsc),
+            advanced = AdvancedLibraryFilters(
+                subjectType = nextSubjectType,
+                tagIds = nextTags,
+                matchAllTags = false,
+                years = nextYears,
+            ),
+        )
+        viewModelScope.launch {
+            trackerPreferences.update {
+                it.copy(
+                    lastSelectedStatus = nextStatus,
+                    lastSubjectType = nextSubjectType,
+                    lastSortKey = nextSort.storageKey,
+                    sortAscending = nextAsc,
+                )
+            }
+        }
+    }
+
     fun setSearchQuery(value: String) { filters.update { it.copy(base = it.base.copy(query = value)) } }
 
     fun setStatus(value: String) {

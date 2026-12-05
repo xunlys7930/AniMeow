@@ -55,7 +55,13 @@ function isProbableMatchItem(item: AgentVerifyJobItem): boolean {
   )
 }
 
+function isAlreadyBoundItem(item: AgentVerifyJobItem): boolean {
+  const existingId = item.localMeta?.existingExternalId
+  return typeof existingId === 'string' && existingId.trim().length > 0
+}
+
 function isReadyToBindItem(item: AgentVerifyJobItem): boolean {
+  if (isAlreadyBoundItem(item)) return false
   if (!item.chosenExternalId?.trim()) return false
   const dec = normalizeDecision(item.userDecision)
   if (dec === 'select') return true
@@ -74,6 +80,12 @@ export const AgentVerifyJobCard: React.FC<AgentVerifyJobCardProps> = ({
   const [expanded, setExpanded] = useState(false)
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [filterMode, setFilterMode] = useState<'review' | 'all' | 'failed'>('review')
+  const [lastIssueSummary, setLastIssueSummary] = useState<{
+    alreadyBoundCount: number
+    conflictCount: number
+    skippedCount: number
+    samples: string[]
+  } | null>(null)
 
   const job = detail?.job ?? summary
   const remaining = Math.max(0, job.totalCount - job.processedCount)
@@ -141,13 +153,40 @@ export const AgentVerifyJobCard: React.FC<AgentVerifyJobCardProps> = ({
     setBusyAction('propose')
     try {
       const res = await studioApi.agentCreateProposalFromVerifyJob(sessionId, job.id)
+      const alreadyBound = res.conflicts.filter((c) => c.code === 'ALREADY_BOUND')
+      const realConflicts = res.conflicts.filter((c) => c.code !== 'ALREADY_BOUND')
+      const issueReasons = [...realConflicts, ...alreadyBound, ...res.skipped]
+        .map((item) => item.reason?.trim())
+        .filter((r): r is string => Boolean(r))
+        .slice(0, 5)
+      if (alreadyBound.length > 0 || realConflicts.length > 0 || res.skipped.length > 0) {
+        setLastIssueSummary({
+          alreadyBoundCount: alreadyBound.length,
+          conflictCount: realConflicts.length,
+          skippedCount: res.skipped.length,
+          samples: issueReasons
+        })
+      } else {
+        setLastIssueSummary(null)
+      }
+
+      const parts: string[] = []
+      if (alreadyBound.length > 0) parts.push(`${alreadyBound.length} 条已有绑定`)
+      if (realConflicts.length > 0) parts.push(`${realConflicts.length} 条 ID 冲突`)
+      if (res.skipped.length > 0) parts.push(`${res.skipped.length} 条已跳过`)
+
       if (res.proposal) {
         onProposalCreated?.(res.proposal)
-        const extraSkip =
-          res.conflicts.length > 0 ? `（另有 ${res.conflicts.length} 条已存在绑定或冲突已跳过）` : ''
-        onToast?.(`已生成 ${res.validCount} 条外部 ID 绑定提案${extraSkip}，请在下方卡片核对确认`)
+        const extraSkip = parts.length > 0 ? `（另有 ${parts.join('、')}已略过）` : ''
+        const batchHint =
+          (res.remainingBindableCount ?? 0) > 0
+            ? `；还有 ${res.remainingBindableCount} 条将在本次确认后继续分批`
+            : ''
+        onToast?.(
+          `已生成 ${res.validCount} 条外部 ID 绑定提案${extraSkip}，请在下方卡片核对确认${batchHint}`
+        )
       } else {
-        onToast?.(`当前有 ${res.skipped.length} 条已跳过、${res.conflicts.length} 条冲突，无新增待绑定项`)
+        onToast?.(`当前有 ${parts.join('、') || '0 条可处理项'}，无新增待绑定项`)
       }
       await onChanged()
     } catch (e) {
@@ -174,9 +213,9 @@ export const AgentVerifyJobCard: React.FC<AgentVerifyJobCardProps> = ({
   }, [detail, filterMode])
 
   const readyToBindCount = useMemo(() => {
-    if (!detail) return job.exactCount
-    return detail.items.filter(isReadyToBindItem).length
-  }, [detail, job.exactCount])
+    if (detail) return detail.items.filter(isReadyToBindItem).length
+    return job.readyToBindCount ?? 0
+  }, [detail, job.readyToBindCount])
 
   return (
     <div
@@ -286,6 +325,43 @@ export const AgentVerifyJobCard: React.FC<AgentVerifyJobCardProps> = ({
           </button>
         )}
       </div>
+
+      {lastIssueSummary && (
+        <div
+          style={{
+            marginTop: 8,
+            padding: '6px 8px',
+            borderRadius: 'var(--radius-sm)',
+            background: 'var(--bg-canvas)',
+            border: '1px solid var(--border-subtle)',
+            fontSize: '0.8462rem',
+            color: 'var(--text-secondary)',
+            lineHeight: 1.5
+          }}
+        >
+          <div style={{ fontWeight: 600, marginBottom: lastIssueSummary.samples.length > 0 ? 4 : 0 }}>
+            未纳入本批提案：
+            {[
+              lastIssueSummary.alreadyBoundCount > 0
+                ? `${lastIssueSummary.alreadyBoundCount} 条已有外部绑定`
+                : null,
+              lastIssueSummary.conflictCount > 0
+                ? `${lastIssueSummary.conflictCount} 条 ID 冲突`
+                : null,
+              lastIssueSummary.skippedCount > 0
+                ? `${lastIssueSummary.skippedCount} 条已跳过`
+                : null
+            ]
+              .filter(Boolean)
+              .join('、')}
+          </div>
+          {lastIssueSummary.samples.map((reason, idx) => (
+            <div key={idx} style={{ color: 'var(--text-muted)' }}>
+              · {reason}
+            </div>
+          ))}
+        </div>
+      )}
 
       {expanded && detail && (
         <div style={{ marginTop: 10, borderTop: '1px solid var(--border-subtle)', paddingTop: 8 }}>

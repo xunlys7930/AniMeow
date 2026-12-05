@@ -1,16 +1,24 @@
 import React, { useMemo, useState } from 'react'
 import { studioApi } from '../../api'
-import type { AgentProposal, AgentProposalApplyResult } from '../../types'
+import {
+  isProposalAppliedStatus,
+  type AgentPersona,
+  type AgentProposal,
+  type AgentProposalApplyResult,
+  type ProposalStatus
+} from '../../types'
+import { extractProposalItemDetail } from './agentDrawerLogic'
 
 interface AgentProposalCardProps {
   proposal: AgentProposal
+  personas?: AgentPersona[]
   cardIndex?: number
   cardTotal?: number
   onUpdated: (proposal: AgentProposal, changedDomains?: string[]) => void
   onToast?: (msg: string) => void
 }
 
-const STATUS_META: Record<string, { label: string; cls: string }> = {
+const STATUS_META: Record<ProposalStatus, { label: string; cls: string }> = {
   pending: { label: '待确认', cls: 'is-pending' },
   applied: { label: '已执行', cls: 'is-applied' },
   auto_applied: { label: '已自动执行', cls: 'is-applied' },
@@ -47,6 +55,7 @@ function isProposalNonRevertible(proposal: AgentProposal): boolean {
 
 export const AgentProposalCard: React.FC<AgentProposalCardProps> = ({
   proposal,
+  personas,
   cardIndex,
   cardTotal,
   onUpdated,
@@ -57,16 +66,14 @@ export const AgentProposalCard: React.FC<AgentProposalCardProps> = ({
   )
   const [busy, setBusy] = useState(false)
   const [expanded, setExpanded] = useState(proposal.diffs.length <= 6)
+  const [expandedDetailIndices, setExpandedDetailIndices] = useState<Set<number>>(() => new Set())
   const [page, setPage] = useState(0)
   const [showSkipped, setShowSkipped] = useState(false)
   const [errMsg, setErrMsg] = useState<string | null>(null)
 
   const statusMeta = STATUS_META[proposal.status] ?? STATUS_META.pending
   const isPending = proposal.status === 'pending'
-  const isApplied =
-    proposal.status === 'applied' ||
-    proposal.status === 'auto_applied' ||
-    proposal.status === 'reverted'
+  const isApplied = isProposalAppliedStatus(proposal.status) || proposal.status === 'reverted'
   const nonRevertibleWarning = useMemo(() => isProposalNonRevertible(proposal), [proposal])
 
   const appliedSet = useMemo(() => {
@@ -241,8 +248,10 @@ export const AgentProposalCard: React.FC<AgentProposalCardProps> = ({
         {visibleDiffs.map((d) => {
           const checked = selected.has(d.index)
           const wasSkipped = Boolean(isPartialApplied && appliedSet && !appliedSet.has(d.index))
+          const detail = extractProposalItemDetail(proposal, d.index, personas)
+          const detailExpanded = expandedDetailIndices.has(d.index)
           return (
-            <label
+            <div
               key={d.index}
               className={`agent-diff-row ${(isPending && !checked) || wasSkipped ? 'is-unchecked' : ''}`}
             >
@@ -258,10 +267,27 @@ export const AgentProposalCard: React.FC<AgentProposalCardProps> = ({
                 <div className="agent-diff-target">
                   <span className="agent-diff-action">{d.actionLabel}</span>
                   <span>{d.targetLabel}</span>
+                  {detail && (
+                    <button
+                      type="button"
+                      className="agent-link-btn agent-diff-detail-toggle"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setExpandedDetailIndices((prev) => {
+                          const next = new Set(prev)
+                          if (next.has(d.index)) next.delete(d.index)
+                          else next.add(d.index)
+                          return next
+                        })
+                      }}
+                    >
+                      {detailExpanded ? '收起详情' : '查看详情'}
+                    </button>
+                  )}
                   {isPartialApplied && appliedSet && (
                     <span
                       style={{
-                        marginLeft: 'auto',
+                        marginLeft: detail ? 6 : 'auto',
                         fontSize: '0.8077rem',
                         color: wasSkipped ? 'var(--text-muted)' : 'var(--positive)'
                       }}
@@ -275,8 +301,35 @@ export const AgentProposalCard: React.FC<AgentProposalCardProps> = ({
                   <span className="agent-diff-arrow">→</span>
                   <span className="agent-diff-after">{d.after}</span>
                 </div>
+                {detail && detailExpanded && (
+                  <div className="agent-diff-detail">
+                    {detail.meta.length > 0 && (
+                      <div className="agent-diff-detail-meta">
+                        {detail.meta.map((line, i) => (
+                          <div key={i}>{line}</div>
+                        ))}
+                      </div>
+                    )}
+                    {detail.beforeText && (
+                      <div className="agent-diff-detail-block is-before">
+                        <div className="agent-diff-detail-label">
+                          {detail.beforeTitle ?? '修改前内容'}
+                        </div>
+                        <div className="agent-diff-detail-text">{detail.beforeText}</div>
+                      </div>
+                    )}
+                    {detail.afterText && (
+                      <div className="agent-diff-detail-block is-after">
+                        <div className="agent-diff-detail-label">
+                          {detail.afterTitle ?? '修改后内容'}
+                        </div>
+                        <div className="agent-diff-detail-text">{detail.afterText}</div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-            </label>
+            </div>
           )
         })}
       </div>
@@ -321,7 +374,7 @@ export const AgentProposalCard: React.FC<AgentProposalCardProps> = ({
             </button>
           </>
         )}
-        {(proposal.status === 'applied' || proposal.status === 'auto_applied') && proposal.canRevert && (
+        {isProposalAppliedStatus(proposal.status) && proposal.canRevert && (
           <button
             type="button"
             className="btn-ghost agent-btn-sm"

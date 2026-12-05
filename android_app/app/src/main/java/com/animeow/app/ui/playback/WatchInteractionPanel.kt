@@ -18,6 +18,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
@@ -32,7 +35,7 @@ import com.animeow.app.ui.icons.AppIcons
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun WatchInteractionPanel(model: WatchViewModel, modifier: Modifier = Modifier, hasPlayback: Boolean = false,
-    onShare: (WatchItem) -> Unit, onPost: (Long) -> Unit, onSeek: (Long) -> Unit, initialTab: String = "讨论") {
+    onShare: (WatchItem) -> Unit, onPost: (Long) -> Unit, onSeek: (Long) -> Unit, initialTab: String = "讨论", inWorkbench: Boolean = false, composing: Boolean = false) {
     val state by model.state.collectAsState()
     var tab by rememberSaveable { mutableStateOf(initialTab) }
     var report by remember { mutableStateOf<WatchItem?>(null) }
@@ -41,9 +44,9 @@ internal fun WatchInteractionPanel(model: WatchViewModel, modifier: Modifier = M
     LaunchedEffect(state.session) { report = null; deleting = null; moderating = null }
     LaunchedEffect(tab, state.admin, state.ready) { if (tab == "管理" && state.admin) model.loadReviews(); if (tab == "管理" && state.ready && !state.admin) tab = "讨论" }
     Column(modifier.imePadding()) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(state.program?.title ?: if (tab == "管理") "观看互动审核" else "弹幕与评论", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Text(
+        if (!composing) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = if (inWorkbench) 4.dp else 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            if (!inWorkbench) Text(state.program?.title ?: if (tab == "管理") "观看互动审核" else "弹幕与评论", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            if (!inWorkbench) Text(
                 state.program?.episodeTitle ?: if (tab == "管理") "处理弹幕、评论及举报" else "先确认作品与集数",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -107,7 +110,7 @@ internal fun WatchInteractionPanel(model: WatchViewModel, modifier: Modifier = M
             }
             else -> {
                 val danmaku = tab == "弹幕"
-                if (!danmaku) Row(Modifier.padding(horizontal = 12.dp)) {
+                if (!danmaku && !composing) Row(Modifier.padding(horizontal = 12.dp).horizontalScroll(rememberScrollState())) {
                     FilterChip(state.overall, { model.selectOverall(true) }, label = { Text("作品总讨论") })
                     Spacer(Modifier.width(8.dp))
                     FilterChip(!state.overall, { model.selectOverall(false) }, label = { Text("本集讨论") }, enabled = (state.program?.episodeId ?: 0) > 0)
@@ -145,7 +148,7 @@ internal fun WatchInteractionPanel(model: WatchViewModel, modifier: Modifier = M
                         }
                         if (danmaku && state.externalAvailable) item { Text("外部弹幕来自弹弹play开放弹幕网络 · www.dandanplay.com；此处可本地屏蔽，删除与举报仅适用于本应用内容。", style = MaterialTheme.typography.bodySmall) }
                     }
-                    WatchComposer(state, model, danmaku, hasPlayback)
+                    WatchComposer(state, model, danmaku, hasPlayback, inWorkbench)
                 }
             }
         }
@@ -236,7 +239,7 @@ internal fun WatchCommentCard(item: WatchItem, busy: Boolean, onReply: (() -> Un
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun WatchComposer(state: WatchUiState, model: WatchViewModel, danmaku: Boolean, hasPlayback: Boolean) {
+private fun WatchComposer(state: WatchUiState, model: WatchViewModel, danmaku: Boolean, hasPlayback: Boolean, inWorkbench: Boolean) {
     var spoiler by rememberSaveable { mutableStateOf(false) }
     var withTime by rememberSaveable { mutableStateOf(false) }
     var seconds by rememberSaveable { mutableStateOf("") }
@@ -244,9 +247,14 @@ private fun WatchComposer(state: WatchUiState, model: WatchViewModel, danmaku: B
     val canSend = state.ready && state.session != null && !state.busy &&
         state.draft.isNotBlank() && (hasPlayback || !danmaku || explicitTime != null) &&
         (danmaku || state.parent?.unavailable != true) && state.draft.length <= (if (danmaku) 120 else 2000)
-    Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
+    Surface(
+        modifier = if (inWorkbench) Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp) else Modifier,
+        color = if (inWorkbench) MaterialTheme.colorScheme.surfaceContainerLow else MaterialTheme.colorScheme.surface,
+        shape = if (inWorkbench) playbackTokens().card else androidx.compose.ui.graphics.RectangleShape,
+        tonalElevation = if (inWorkbench) 0.dp else 2.dp,
+    ) {
         Column(Modifier.fillMaxWidth()) {
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+            if (!inWorkbench) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
             Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (state.session == null) Text("登录 AniMeow 后可发送、回复和举报；可从“我的 → 账号与同步”登录后返回。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (state.uncertain) Text("上次发送结果待核实，重试会先核对原提交，不会自动重复发送。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -258,7 +266,12 @@ private fun WatchComposer(state: WatchUiState, model: WatchViewModel, danmaku: B
                 }
                 OutlinedTextField(state.draft, model::draft, Modifier.fillMaxWidth(), enabled = state.session != null && !state.busy,
                     shape = RoundedCornerShape(16.dp),
-                    label = { Text(if (danmaku) "发送弹幕（公开，最多 120 字）" else "写评论（公开，最多 2000 字）") }, maxLines = 3)
+                    label = { Text(when {
+                        inWorkbench && danmaku -> "发弹幕（公开）"
+                        inWorkbench -> "写评论（公开）"
+                        danmaku -> "发送弹幕（公开，最多 120 字）"
+                        else -> "写评论（公开，最多 2000 字）"
+                    }) }, maxLines = if (inWorkbench) 2 else 3)
                 FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -477,9 +490,37 @@ private fun WatchMatching(state: WatchUiState, model: WatchViewModel, modifier: 
 }
 
 @Composable
+internal fun PlaybackDanmakuSettings(model: WatchViewModel, modifier: Modifier) {
+    val state by model.state.collectAsState()
+    WatchSettings(state, model, modifier)
+}
+
+@Composable
+private fun DanmakuPreview(value: DanmakuSettings) {
+    val tokens = playbackTokens()
+    Text("弹幕预览", style = MaterialTheme.typography.labelLarge)
+    Surface(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 12.dp), color = tokens.drawer, shape = tokens.card,
+        contentColor = Color.White) {
+        Box(Modifier.fillMaxWidth().height(126.dp).clip(tokens.card).background(tokens.progress, alpha = 0.12f)) {
+            if (value.enabled) BoxWithConstraints(Modifier.fillMaxWidth().fillMaxHeight(value.area)
+                .background(Color.Black.copy(alpha = 0.22f)).clipToBounds().padding(horizontal = 8.dp)) {
+                repeat(value.density) { lane ->
+                    Text(if (lane % 2 == 0) "这句台词很喜欢" else "这一幕值得回看",
+                        Modifier.align(Alignment.TopStart)
+                            .offset(x = (maxWidth * ((lane % 3) * 0.16f)), y = maxHeight * (lane.toFloat() / value.density)),
+                        color = (if (lane % 2 == 0) Color.White else Color(0xFFF9E6AB)).copy(alpha = value.opacity),
+                        fontSize = value.size.sp, maxLines = 1, softWrap = false)
+                }
+            } else Text("弹幕已关闭", Modifier.align(Alignment.Center), style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
 private fun WatchSettings(state: WatchUiState, model: WatchViewModel, modifier: Modifier) {
     val value = state.settings
     Column(modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
+        DanmakuPreview(value)
         Row { Text("显示弹幕", Modifier.weight(1f)); Switch(value.enabled, { model.settings(value.copy(enabled = it)) }, Modifier.semantics { contentDescription = "显示弹幕" }) }
         Text("字号：${value.size.toInt()}"); Slider(value.size, { model.settings(value.copy(size = it)) }, Modifier.semantics { contentDescription = "弹幕字号" }, valueRange = 12f..30f)
         Text("透明度：${(value.opacity * 100).toInt()}%"); Slider(value.opacity, { model.settings(value.copy(opacity = it)) }, Modifier.semantics { contentDescription = "弹幕透明度" }, valueRange = .3f..1f)

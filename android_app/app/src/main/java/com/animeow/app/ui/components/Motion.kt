@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.grid.LazyGridItemScope
 import androidx.compose.foundation.lazy.staggeredgrid.LazyStaggeredGridItemScope
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.IntOffset
 import com.animeow.app.ui.theme.LocalMotionLevel
@@ -35,6 +36,7 @@ import kotlin.math.roundToInt
 val AniMeowStandardEasing: Easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
 val AniMeowEnterEasing: Easing = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1f)
 val AniMeowExitEasing: Easing = CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f)
+val AniMeowContinuityEasing: Easing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f)
 
 fun scaledMotionDurationMillis(baseDurationMillis: Int, motion: MotionLevel): Int =
     (baseDurationMillis * motion.durationScale).roundToInt().coerceAtLeast(0)
@@ -189,6 +191,17 @@ internal fun buildMotionItemSpecs(
     if (motion == MotionLevel.NONE) {
         return MotionItemSpecs(fadeInSpec = null, placementSpec = null, fadeOutSpec = null)
     }
+    if (motion == MotionLevel.REDUCED) {
+        val allowReducedFade = enableFade || enablePlacement
+        val fadeInSpec: FiniteAnimationSpec<Float>? = if (allowReducedFade) {
+            tween(scaledMotionDurationMillis(180, motion), easing = AniMeowEnterEasing)
+        } else null
+        val fadeOutSpec: FiniteAnimationSpec<Float>? = if (allowReducedFade) {
+            tween(scaledMotionDurationMillis(120, motion), easing = AniMeowExitEasing)
+        } else null
+        // 减弱动效模式下移除列表项位移动画，仅保留轻量淡入淡出。
+        return MotionItemSpecs(fadeInSpec = fadeInSpec, placementSpec = null, fadeOutSpec = fadeOutSpec)
+    }
     val fadeInSpec: FiniteAnimationSpec<Float>? = if (enableFade) {
         tween(scaledMotionDurationMillis(180, motion), easing = AniMeowEnterEasing)
     } else null
@@ -196,17 +209,11 @@ internal fun buildMotionItemSpecs(
         tween(scaledMotionDurationMillis(120, motion), easing = AniMeowExitEasing)
     } else null
     val placementSpec: FiniteAnimationSpec<IntOffset>? = if (enablePlacement) {
-        when (motion) {
-            MotionLevel.FULL -> spring(
-                stiffness = Spring.StiffnessMediumLow,
-                visibilityThreshold = IntOffset.VisibilityThreshold,
-            )
-            MotionLevel.REDUCED -> tween(
-                durationMillis = scaledMotionDurationMillis(220, motion),
-                easing = AniMeowStandardEasing,
-            )
-            MotionLevel.NONE -> null
-        }
+        spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMedium,
+            visibilityThreshold = IntOffset.VisibilityThreshold,
+        )
     } else null
     return MotionItemSpecs(fadeInSpec = fadeInSpec, placementSpec = placementSpec, fadeOutSpec = fadeOutSpec)
 }
@@ -219,7 +226,9 @@ fun LazyItemScope.motionAnimateItem(
 ): Modifier {
     val motion = LocalMotionLevel.current
     if (motion == MotionLevel.NONE || (!enableFade && !enablePlacement)) return modifier
-    val specs = buildMotionItemSpecs(motion, enableFade, enablePlacement)
+    val specs = remember(motion, enableFade, enablePlacement) {
+        buildMotionItemSpecs(motion, enableFade, enablePlacement)
+    }
     return modifier.animateItem(
         fadeInSpec = specs.fadeInSpec,
         placementSpec = specs.placementSpec,
@@ -235,7 +244,9 @@ fun LazyGridItemScope.motionAnimateItem(
 ): Modifier {
     val motion = LocalMotionLevel.current
     if (motion == MotionLevel.NONE || (!enableFade && !enablePlacement)) return modifier
-    val specs = buildMotionItemSpecs(motion, enableFade, enablePlacement)
+    val specs = remember(motion, enableFade, enablePlacement) {
+        buildMotionItemSpecs(motion, enableFade, enablePlacement)
+    }
     return modifier.animateItem(
         fadeInSpec = specs.fadeInSpec,
         placementSpec = specs.placementSpec,
@@ -251,7 +262,9 @@ fun LazyStaggeredGridItemScope.motionAnimateItem(
 ): Modifier {
     val motion = LocalMotionLevel.current
     if (motion == MotionLevel.NONE || (!enableFade && !enablePlacement)) return modifier
-    val specs = buildMotionItemSpecs(motion, enableFade, enablePlacement)
+    val specs = remember(motion, enableFade, enablePlacement) {
+        buildMotionItemSpecs(motion, enableFade, enablePlacement)
+    }
     return modifier.animateItem(
         fadeInSpec = specs.fadeInSpec,
         placementSpec = specs.placementSpec,

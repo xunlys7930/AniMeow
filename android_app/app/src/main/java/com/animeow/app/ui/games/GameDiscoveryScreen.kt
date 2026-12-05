@@ -1,19 +1,25 @@
 package com.animeow.app.ui.games
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.animeow.app.data.games.GameEntity
@@ -57,10 +63,11 @@ internal fun GameDiscoveryScreen(
     BoxWithConstraints(modifier.fillMaxSize()) {
         val columns = if (display.layout == DiscoveryResultLayout.GRID)
             com.animeow.app.data.games.effectiveGameColumns(display.gridColumns.coerceIn(2, 5), maxWidth.value - 24f, fontScale) else 1
+        val gameRows = remember(state.items, columns) { state.items.chunked(columns) }
         LazyColumn(
             state = listState,
-            contentPadding = PaddingValues(12.dp, 8.dp, 12.dp, maxOf(104.dp, com.animeow.app.ui.navigation.LocalFloatingNavigationInset.current + 16.dp)),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(8.dp, 6.dp, 8.dp, maxOf(104.dp, com.animeow.app.ui.navigation.LocalFloatingNavigationInset.current + 16.dp)),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             item {
                 com.animeow.app.ui.components.BrowseSearchField(
@@ -90,11 +97,18 @@ internal fun GameDiscoveryScreen(
             if (state.items.isEmpty() && state.loaded && !state.busy && state.error == null) item {
                 Text("没有找到匹配的游戏，试试其他关键词。", Modifier.padding(vertical = 24.dp))
             }
-            items(state.items.chunked(columns), key = { row -> row.joinToString(":") { it.catalogKey } }) { row ->
-                Row(Modifier.fillMaxWidth().then(motionAnimateItem()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(
+                items = gameRows,
+                key = { row -> row.joinToString(":") { it.catalogKey } },
+                contentType = { if (columns > 1) "game-discovery-grid" else "game-discovery-list" },
+            ) { row ->
+                Row(
+                    Modifier.fillMaxWidth().height(IntrinsicSize.Max).then(motionAnimateItem()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     row.forEach { game ->
                         val local = localById[game.catalogKey] ?: library.firstOrNull { sameCatalogGame(it, game) }
-                        GameDiscoveryCard(game, local != null, columns, busy, Modifier.weight(1f), display,
+                        GameDiscoveryCard(game, local != null, columns, busy, Modifier.weight(1f).fillMaxHeight(), display,
                             onOpen = { viewModel.open(local ?: game) },
                             onCollect = { if (local != null) viewModel.open(local) else viewModel.save(game) })
                     }
@@ -105,7 +119,7 @@ internal fun GameDiscoveryScreen(
                 com.animeow.app.ui.components.PageNavigationBar(
                     currentPage = state.page, totalPages = state.totalPages,
                     hasNext = state.hasMore, loading = state.busy,
-                    status = "服务器资料 · 共 ${state.total} 款",
+                    status = "在线游戏库 · 共 ${state.total} 款",
                     onPageSelected = { viewModel.loadDiscovery(page = it); scope.launch { listState.scrollToItem(0) } },
                 )
             }
@@ -130,11 +144,62 @@ private fun GameDiscoveryCard(game: GameEntity, added: Boolean, columns: Int, bu
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
     ) {
         if (columns > 1) {
-            GameCover(game, Modifier.fillMaxWidth().aspectRatio(2f / 3f))
+            Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f)) {
+                GameCover(game, Modifier.fillMaxSize())
+                if (display.showScore && game.score > 0) {
+                    Surface(
+                        modifier = Modifier.align(Alignment.BottomStart).padding(6.dp),
+                        color = Color.Black.copy(alpha = 0.68f),
+                        shape = RoundedCornerShape(6.dp),
+                    ) {
+                        Text(
+                            gameScore(game.score),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onCollect,
+                    enabled = !busy,
+                    modifier = Modifier.align(Alignment.TopEnd).size(36.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .background(if (added) MaterialTheme.colorScheme.primary.copy(alpha = 0.92f) else Color.Black.copy(alpha = 0.52f))
+                            .border(0.8.dp, Color.White.copy(alpha = 0.25f), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            if (added) AppIcons.Check else AppIcons.Add,
+                            contentDescription = if (added) "打开已收藏的《${game.title}》" else "收藏《${game.title}》",
+                            tint = if (added) MaterialTheme.colorScheme.onPrimary else Color.White,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                }
+            }
             GameDiscoveryInfo(game, added, columns, busy, display, onCollect)
-        } else Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            GameCover(game, Modifier.width(72.dp).aspectRatio(2f / 3f))
-            Box(Modifier.weight(1f)) { GameDiscoveryInfo(game, added, columns, busy, display, onCollect) }
+        } else {
+            Row(
+                Modifier.padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                GameCover(game, Modifier.width(56.dp).aspectRatio(2f / 3f))
+                Box(Modifier.weight(1f)) { GameDiscoveryInfo(game, added, columns, busy, display, onCollect) }
+                FilledTonalIconButton(onClick = onCollect, enabled = !busy, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        if (added) AppIcons.CheckCircle else AppIcons.Add,
+                        if (added) "打开已收藏的《${game.title}》" else "收藏《${game.title}》",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
         }
     }
 }
@@ -142,15 +207,47 @@ private fun GameDiscoveryCard(game: GameEntity, added: Boolean, columns: Int, bu
 @Composable
 private fun GameDiscoveryInfo(game: GameEntity, added: Boolean, columns: Int, busy: Boolean,
     display: DiscoveryDisplayConfig, onCollect: () -> Unit) {
-    Column(Modifier.fillMaxWidth().padding((10 * display.density.scale).dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(game.title, minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
-        Text(gamePlatforms(game.platforms).ifBlank { "平台待补充" }, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
-        if (display.showSource) Text(game.catalogSource, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (display.showScore) Text(if (game.score > 0) "评分 ${gameScore(game.score)}" else "暂无评分", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (display.showAirDate) Text(game.releaseDate.ifBlank { "日期待补充" }, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (display.showTags) Text(game.genre.ifBlank { "类型待补充" }, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (columns >= 4) IconButton(onClick = onCollect, enabled = !busy) { Icon(if (added) AppIcons.CheckCircle else AppIcons.Add, if (added) "打开已收藏的《${game.title}》" else "收藏《${game.title}》") }
-        else FilledTonalButton(onClick = onCollect, enabled = !busy) { Text(if (added) "已收藏" else "收藏", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+    val paddingModifier = if (columns > 1) {
+        Modifier.fillMaxWidth().padding(horizontal = (6 * display.density.scale).dp, vertical = (4 * display.density.scale).dp)
+    } else {
+        Modifier.fillMaxWidth()
+    }
+    val platformAndDate = buildList {
+        add(gamePlatforms(game.platforms).ifBlank { "平台待补充" })
+        if (display.showAirDate && game.releaseDate.isNotBlank()) add(game.releaseDate)
+    }.joinToString(" · ")
+    val tagsAndSource = buildList {
+        if (display.showTags && game.genre.isNotBlank()) add(game.genre)
+        if (display.showSource && game.catalogSource.isNotBlank()) add(game.catalogSource)
+        if (columns == 1 && display.showScore && game.score > 0) add("评分 ${gameScore(game.score)}")
+    }.joinToString(" · ")
+    Column(paddingModifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            game.title,
+            minLines = 2,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            fontWeight = FontWeight.SemiBold,
+            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 16.sp),
+        )
+        Text(
+            platformAndDate,
+            minLines = 1,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (display.showTags || display.showSource || (columns == 1 && display.showScore)) {
+            Text(
+                tagsAndSource.ifBlank { " " },
+                minLines = 1,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
     }
 }
 
@@ -162,7 +259,7 @@ private fun GameDiscoveryControls(sort: String, onApply: (String) -> Unit, onDis
     com.animeow.app.ui.components.StableModalBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("游戏发现筛选", style = MaterialTheme.typography.headlineSmall)
-            Text("资料来源：服务器已整理的游戏资料", style = MaterialTheme.typography.bodyMedium)
+            Text("资料来源：在线游戏资料库", style = MaterialTheme.typography.bodyMedium)
             Text("排序", style = MaterialTheme.typography.titleMedium)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf("heat" to "收藏热度", "score" to "评分", "date" to "发售日期").forEach { (key, label) ->

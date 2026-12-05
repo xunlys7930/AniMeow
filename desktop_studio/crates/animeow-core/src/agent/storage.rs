@@ -1,11 +1,30 @@
-﻿use crate::agent::providers::{mask_api_key, normalize_base_url};
+mod trajectory;
+pub use trajectory::{export_session_feedback_diagnostics, export_session_trajectory, load_session_trajectory};
+
+mod session_cleanup;
+pub use session_cleanup::{clear_session_messages, delete_session, truncate_session_from_message};
+
+mod messages;
+pub(super) use messages::session_contains_message;
+pub use messages::{
+    append_assistant_version, insert_message, load_session_messages, switch_message_version,
+    update_message_content,
+};
+
+mod proposals;
+
+pub use proposals::{
+    invalidate_pending_proposals_on_overwrite, load_proposal, load_proposals_by_batch_group,
+    load_session_proposals, mark_proposal_noop, read_proposal_statuses, read_proposal_statuses_paged,
+    save_proposal_record, set_proposal_batch_group,
+};
+
+use crate::agent::providers::{mask_api_key, normalize_base_url};
 use crate::agent::types::{
-    normalize_verify_decision, AgentMemory, AgentMessage, AgentPolicyConfig, AgentProfile,
-    AgentProposal, AgentRunEvent, AgentSession, AgentSlashCommand, AgentTrajectorySummary,
-    DiagnosticError, McpServerConfig, MemoryChangeEvent, MessageVersion, ProbeResult,
-    ProposalItemDiff, SaveAgentProfileInput, SaveMcpServerInput, SettingsUndoRecord, TokenUsage,
-    ToolCallRecord, ToolTraceItem, UiActionCommand, VerifyJobDetail, VerifyJobItem,
-    VerifyJobSummary, WebSourceCitation,
+    normalize_verify_decision, AgentConversationPersona, AgentConversationProvider, AgentMemory, AgentMessage, AgentPolicyConfig, AgentProfile,
+    AgentSession, AgentSlashCommand,
+    McpServerConfig, ProbeResult, SaveAgentProfileInput, SaveMcpServerInput, VerifyJobDetail,
+    VerifyJobItem, VerifyJobSummary,
 };
 use crate::dpapi::{decrypt_secret_dpapi, encrypt_secret_dpapi};
 use crate::repository::CuratorItem;
@@ -106,7 +125,7 @@ pub fn list_profiles(conn: &Connection, studio_data_dir: &Path) -> Result<Vec<Ag
             base_url: row.get(3)?,
             model: row.get(4)?,
             temperature: row.get(5)?,
-            max_steps: row.get::<_, i64>(6)?.clamp(2, 12) as u32,
+            max_steps: row.get::<_, i64>(6)?.clamp(2, 24) as u32,
             max_turn_tokens: row.get::<_, i64>(7)?.clamp(8000, 300_000) as u32,
             supports_tools: row.get::<_, i64>(8)? != 0,
             supports_reasoning: row.get::<_, i64>(9)? != 0,
@@ -167,8 +186,8 @@ pub fn save_profile(
     }
 
     let temperature = input.temperature.unwrap_or(0.4).clamp(0.0, 2.0);
-    let max_steps = input.max_steps.unwrap_or(8).clamp(2, 12);
-    let max_turn_tokens = input.max_turn_tokens.unwrap_or(60_000).clamp(8_000, 300_000);
+    let max_steps = input.max_steps.unwrap_or(16).clamp(2, 24);
+    let max_turn_tokens = input.max_turn_tokens.unwrap_or(120_000).clamp(8_000, 300_000);
     let supports_tools = input.supports_tools.unwrap_or(true);
     let supports_reasoning = input.supports_reasoning.unwrap_or(false);
     let enable_web_search = input.enable_web_search.unwrap_or(false);
@@ -251,7 +270,7 @@ pub fn update_profile_probe(
 
 pub fn delete_profile(conn: &Connection, studio_data_dir: &Path, profile_id: &str) -> Result<()> {
     conn.execute("DELETE FROM agent_profiles WHERE id = ?1", params![profile_id])?;
-    let _ = delete_profile_api_key(studio_data_dir, profile_id);
+    if let Err(err) = delete_profile_api_key(studio_data_dir, profile_id) { eprintln!("[animeow-agent] 清理模型档案密钥失败 ({profile_id}): {err}"); }
     // 若删掉了默认档案，自动把最近更新的一条设为默认
     let has_default: i64 = conn.query_row(
         "SELECT COUNT(*) FROM agent_profiles WHERE is_default = 1",
@@ -290,6 +309,56 @@ pub fn get_policy_config(conn: &Connection) -> Result<AgentPolicyConfig> {
     Ok(serde_json::from_str(&s).unwrap_or_default())
 }
 
+fn sanitize_starter_prompts(
+    items: Vec<crate::agent::types::AgentStarterPrompt>,
+    prefix: &str,
+) -> Vec<crate::agent::types::AgentStarterPrompt> {
+    let mut out = Vec::new();
+    for (idx, item) in items.into_iter().enumerate() {
+        let prompt: String = item.prompt.trim().chars().take(600).collect();
+        if prompt.is_empty() {
+            continue;
+        }
+        let raw_title: String = item.title.trim().chars().take(40).collect();
+        let title = if raw_title.is_empty() {
+            prompt.chars().take(18).collect()
+        } else {
+            raw_title
+        };
+        let raw_tag: String = item.tag.trim().chars().take(16).collect();
+        let tag = if raw_tag.is_empty() {
+            "自定义".to_string()
+        } else {
+            raw_tag
+        };
+        let desc: String = item.desc.trim().chars().take(80).collect();
+        let slash = item
+            .slash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(32).collect::<String>());
+        let raw_id = item.id.trim();
+        let id = if raw_id.is_empty() {
+            format!("{prefix}_{}", idx + 1)
+        } else {
+            raw_id.chars().take(48).collect()
+        };
+        out.push(crate::agent::types::AgentStarterPrompt {
+            id,
+            tag,
+            title,
+            desc,
+            prompt,
+            slash,
+        });
+        if out.len() >= 12 {
+            break;
+        }
+    }
+    out
+}
+
 pub fn save_policy_config(conn: &Connection, mut cfg: AgentPolicyConfig) -> Result<AgentPolicyConfig> {
     if !matches!(
         cfg.trust_mode.as_str(),
@@ -301,11 +370,17 @@ pub fn save_policy_config(conn: &Connection, mut cfg: AgentPolicyConfig) -> Resu
         cfg.cover_storage_policy = "remote".into();
     }
     cfg.auto_approve.max_items_per_auto_batch = cfg.auto_approve.max_items_per_auto_batch.clamp(1, 200);
-    cfg.auto_compact_tokens = cfg.auto_compact_tokens.clamp(8_000, 200_000);
+    cfg.auto_compact_tokens = cfg.auto_compact_tokens.clamp(8_000, 300_000);
     cfg.max_history_turns = cfg.max_history_turns.clamp(4, 30);
     if cfg.custom_instructions.chars().count() > 2000 {
         cfg.custom_instructions = cfg.custom_instructions.chars().take(2000).collect();
     }
+    cfg.assistant_starter_prompts = cfg
+        .assistant_starter_prompts
+        .map(|items| sanitize_starter_prompts(items, "asst"));
+    cfg.roleplay_starter_prompts = cfg
+        .roleplay_starter_prompts
+        .map(|items| sanitize_starter_prompts(items, "rp"));
     let json = serde_json::to_string(&cfg)?;
     let now = Utc::now().to_rfc3339();
     conn.execute(
@@ -506,6 +581,52 @@ pub fn update_session_meta(
         .ok_or_else(|| StudioError::InvalidInput("对话不存在".into()))
 }
 
+pub fn update_session_title_if_matches(
+    conn: &Connection,
+    session_id: &str,
+    expected_titles: &[&str],
+    new_title: &str,
+) -> Result<bool> {
+    let clean = new_title.trim();
+    if clean.is_empty() {
+        return Ok(false);
+    }
+    let current: Option<String> = conn
+        .query_row(
+            "SELECT title FROM agent_sessions WHERE id = ?1",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(cur_title) = current else {
+        return Ok(false);
+    };
+    if !expected_titles.iter().any(|t| *t == cur_title) {
+        return Ok(false);
+    }
+    let now = Utc::now().to_rfc3339();
+    let updated = conn.execute(
+        "UPDATE agent_sessions SET title = ?1, updated_at = ?2 WHERE id = ?3 AND title = ?4",
+        params![clean, now, session_id, cur_title],
+    )?;
+    Ok(updated > 0)
+}
+
+#[cfg(test)]
+#[test]
+fn update_session_title_if_matches_respects_manual_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::schema::init_local_db(&dir.path().join("desktop_local.db")).unwrap();
+    let sess = create_session(&db, Some("新对话"), None, None).unwrap();
+    assert!(update_session_title_if_matches(&db, &sess.id, &["新对话"], "十月新番排期整理").unwrap());
+    assert_eq!(get_session(&db, &sess.id).unwrap().unwrap().title, "十月新番排期整理");
+
+    // 用户手动改名后，不再被 AI 占位列表覆盖
+    update_session_meta(&db, &sess.id, Some("我的专属收藏"), None, None, None, None, None).unwrap();
+    assert!(!update_session_title_if_matches(&db, &sess.id, &["新对话", "十月新番排期整理"], "其他标题").unwrap());
+    assert_eq!(get_session(&db, &sess.id).unwrap().unwrap().title, "我的专属收藏");
+}
+
 pub fn save_session_compaction(
     conn: &Connection,
     session_id: &str,
@@ -513,48 +634,16 @@ pub fn save_session_compaction(
     compacted_up_to_msg_id: &str,
 ) -> Result<()> {
     let now = Utc::now().to_rfc3339();
-    conn.execute(
+    let updated = conn.execute(
         "UPDATE agent_sessions
          SET rolling_summary = ?1, compacted_up_to_msg_id = ?2, updated_at = ?3
          WHERE id = ?4",
         params![summary.trim(), compacted_up_to_msg_id, now, session_id],
     )?;
+    if updated == 0 {
+        return Err(StudioError::InvalidInput("找不到要保存摘要的会话".into()));
+    }
     Ok(())
-}
-
-pub fn clear_session_messages(conn: &Connection, session_id: &str) -> Result<()> {
-    let now = Utc::now().to_rfc3339();
-    conn.execute("DELETE FROM agent_proposals WHERE session_id = ?1", params![session_id])?;
-    conn.execute("DELETE FROM agent_messages WHERE session_id = ?1", params![session_id])?;
-    conn.execute("DELETE FROM agent_run_events WHERE session_id = ?1", params![session_id])?;
-    conn.execute("DELETE FROM agent_tool_artifacts WHERE session_id = ?1", params![session_id])?;
-    conn.execute("DELETE FROM agent_verify_jobs WHERE session_id = ?1", params![session_id])?;
-    conn.execute(
-        "UPDATE agent_sessions
-         SET rolling_summary = NULL, compacted_up_to_msg_id = NULL, updated_at = ?1
-         WHERE id = ?2",
-        params![now, session_id],
-    )?;
-    Ok(())
-}
-
-/// 删除指定消息及其之后的全部消息（用于「重新生成最后一条回复」或「修改某条问题并重发」）
-pub fn truncate_session_from_message(conn: &Connection, session_id: &str, message_id: &str) -> Result<usize> {
-    let rowid: Option<i64> = conn
-        .query_row(
-            "SELECT rowid FROM agent_messages WHERE session_id = ?1 AND id = ?2",
-            params![session_id, message_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(rid) = rowid else {
-        return Ok(0);
-    };
-    let deleted = conn.execute(
-        "DELETE FROM agent_messages WHERE session_id = ?1 AND rowid >= ?2",
-        params![session_id, rid],
-    )?;
-    Ok(deleted)
 }
 
 pub fn export_session_markdown(conn: &Connection, session_id: &str) -> Result<String> {
@@ -571,6 +660,14 @@ pub fn export_session_markdown(conn: &Connection, session_id: &str) -> Result<St
         match m.role.as_str() {
             "user" => {
                 md.push_str("### 我\n\n");
+                if let Some(ref f) = m.attached_file {
+                    md.push_str(&format!(
+                        "> 附加文件：{}（共 {} 行，{} 列）\n\n",
+                        f.file_name,
+                        f.total_rows,
+                        f.headers.len()
+                    ));
+                }
                 md.push_str(&m.content);
                 md.push_str("\n\n");
             }
@@ -745,348 +842,6 @@ pub fn touch_session_usage(
     Ok(())
 }
 
-pub fn delete_session(conn: &Connection, session_id: &str) -> Result<()> {
-    conn.execute("DELETE FROM agent_proposals WHERE session_id = ?1", params![session_id])?;
-    conn.execute("DELETE FROM agent_messages WHERE session_id = ?1", params![session_id])?;
-    conn.execute("DELETE FROM agent_run_events WHERE session_id = ?1", params![session_id])?;
-    conn.execute("DELETE FROM agent_tool_artifacts WHERE session_id = ?1", params![session_id])?;
-    conn.execute("DELETE FROM agent_verify_jobs WHERE session_id = ?1", params![session_id])?;
-    conn.execute("DELETE FROM agent_sessions WHERE id = ?1", params![session_id])?;
-    Ok(())
-}
-
-pub fn insert_message(conn: &Connection, msg: &AgentMessage) -> Result<()> {
-    let tool_calls_json = msg
-        .tool_calls
-        .as_ref()
-        .and_then(|v| serde_json::to_string(v).ok());
-    let tool_traces_json = if msg.tool_traces.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&msg.tool_traces).ok()
-    };
-    let ui_actions_json = if msg.ui_actions.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&msg.ui_actions).ok()
-    };
-    let settings_undo_json = msg
-        .settings_undo
-        .as_ref()
-        .and_then(|v| serde_json::to_string(v).ok());
-    let memory_events_json = if msg.memory_events.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&msg.memory_events).ok()
-    };
-    let diagnostic_error_json = msg
-        .diagnostic_error
-        .as_ref()
-        .and_then(|v| serde_json::to_string(v).ok());
-    let token_usage_json = msg
-        .token_usage
-        .as_ref()
-        .and_then(|v| serde_json::to_string(v).ok());
-    let proposal_ids_json = if msg.proposal_ids.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&msg.proposal_ids).ok()
-    };
-    let versions_json = if msg.versions.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&msg.versions).ok()
-    };
-    let web_sources_json = if msg.web_sources.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&msg.web_sources).ok()
-    };
-
-    conn.execute(
-        "INSERT INTO agent_messages (
-            id, session_id, role, content, reasoning_content, tool_calls_json, tool_call_id,
-            tool_name, tool_traces_json, ui_actions_json, settings_undo_json, memory_events_json,
-            proposal_id, proposal_ids_json, diagnostic_error_json, token_usage_json, versions_json, active_version_idx,
-            runtime_context, stopped, web_sources_json, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
-        params![
-            msg.id,
-            msg.session_id,
-            msg.role,
-            msg.content,
-            msg.reasoning_content,
-            tool_calls_json,
-            msg.tool_call_id,
-            msg.tool_name,
-            tool_traces_json,
-            ui_actions_json,
-            settings_undo_json,
-            memory_events_json,
-            msg.proposal_id,
-            proposal_ids_json,
-            diagnostic_error_json,
-            token_usage_json,
-            versions_json,
-            msg.active_version_idx as i64,
-            msg.runtime_context,
-            if msg.stopped { 1i64 } else { 0i64 },
-            web_sources_json,
-            msg.created_at
-        ],
-    )?;
-    Ok(())
-}
-
-pub fn load_session_messages(conn: &Connection, session_id: &str) -> Result<Vec<AgentMessage>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, session_id, role, content, reasoning_content, tool_calls_json, tool_call_id,
-                tool_name, tool_traces_json, ui_actions_json, settings_undo_json, memory_events_json,
-                proposal_id, proposal_ids_json, diagnostic_error_json, token_usage_json, versions_json, active_version_idx,
-                runtime_context, COALESCE(stopped, 0), web_sources_json, created_at
-         FROM agent_messages
-         WHERE session_id = ?1
-         ORDER BY rowid ASC",
-    )?;
-    let rows = stmt.query_map(params![session_id], |row| {
-        let tool_calls_json: Option<String> = row.get(5)?;
-        let tool_traces_json: Option<String> = row.get(8)?;
-        let ui_actions_json: Option<String> = row.get(9)?;
-        let settings_undo_json: Option<String> = row.get(10)?;
-        let mem_events_json: Option<String> = row.get(11)?;
-        let proposal_id: Option<String> = row.get(12)?;
-        let proposal_ids_json: Option<String> = row.get(13)?;
-        let mut proposal_ids = proposal_ids_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-            .unwrap_or_default();
-        if proposal_ids.is_empty() {
-            if let Some(ref pid) = proposal_id {
-                proposal_ids.push(pid.clone());
-            }
-        }
-        let diag_json: Option<String> = row.get(14)?;
-        let usage_json: Option<String> = row.get(15)?;
-        let versions_json: Option<String> = row.get(16)?;
-        let active_idx = row.get::<_, i64>(17).unwrap_or(0).max(0) as usize;
-        let stopped = row.get::<_, i64>(19).unwrap_or(0) != 0;
-        let web_sources_json: Option<String> = row.get(20)?;
-
-        Ok(AgentMessage {
-            id: row.get(0)?,
-            session_id: row.get(1)?,
-            role: row.get(2)?,
-            content: row.get(3)?,
-            reasoning_content: row.get(4)?,
-            tool_calls: tool_calls_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Vec<ToolCallRecord>>(s).ok()),
-            tool_call_id: row.get(6)?,
-            tool_name: row.get(7)?,
-            tool_traces: tool_traces_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Vec<ToolTraceItem>>(s).ok())
-                .unwrap_or_default(),
-            ui_actions: ui_actions_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Vec<UiActionCommand>>(s).ok())
-                .unwrap_or_default(),
-            settings_undo: settings_undo_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<SettingsUndoRecord>(s).ok()),
-            memory_events: mem_events_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Vec<MemoryChangeEvent>>(s).ok())
-                .unwrap_or_default(),
-            proposal_id,
-            proposal_ids,
-            diagnostic_error: diag_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<DiagnosticError>(s).ok()),
-            token_usage: usage_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<TokenUsage>(s).ok()),
-            versions: versions_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Vec<MessageVersion>>(s).ok())
-                .unwrap_or_default(),
-            active_version_idx: active_idx,
-            runtime_context: row.get(18)?,
-            stopped,
-            web_sources: web_sources_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Vec<WebSourceCitation>>(s).ok())
-                .unwrap_or_default(),
-            created_at: row.get(21)?,
-        })
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
-}
-
-fn message_to_version(msg: &AgentMessage) -> MessageVersion {
-    MessageVersion {
-        content: msg.content.clone(),
-        reasoning_content: msg.reasoning_content.clone(),
-        tool_traces: msg.tool_traces.clone(),
-        ui_actions: msg.ui_actions.clone(),
-        settings_undo: msg.settings_undo.clone(),
-        memory_events: msg.memory_events.clone(),
-        proposal_id: msg.proposal_id.clone(),
-        proposal_ids: msg.proposal_ids.clone(),
-        diagnostic_error: msg.diagnostic_error.clone(),
-        token_usage: msg.token_usage.clone(),
-        stopped: msg.stopped,
-        web_sources: msg.web_sources.clone(),
-        created_at: msg.created_at.clone(),
-    }
-}
-
-/// 无损重新生成：将新生成的回答追加为指定 assistant 消息的新微版本，旧版本完整保留可切换！
-pub fn append_assistant_version(
-    conn: &Connection,
-    session_id: &str,
-    message_id: &str,
-    new_ver: MessageVersion,
-) -> Result<AgentMessage> {
-    let msgs = load_session_messages(conn, session_id)?;
-    let mut target = msgs
-        .into_iter()
-        .find(|m| m.id == message_id && m.role == "assistant")
-        .ok_or_else(|| StudioError::InvalidInput("未找到要重新生成的回复消息".into()))?;
-
-    if target.versions.is_empty() {
-        target.versions.push(message_to_version(&target));
-    }
-    target.versions.push(new_ver.clone());
-    target.active_version_idx = target.versions.len() - 1;
-    apply_version_to_message(&mut target, &new_ver);
-    persist_message_versions_update(conn, &target)?;
-    Ok(target)
-}
-
-/// 切换某条 assistant 消息的当前展示版本（◀ 1/2 ▶）
-pub fn switch_message_version(
-    conn: &Connection,
-    session_id: &str,
-    message_id: &str,
-    version_idx: usize,
-) -> Result<AgentMessage> {
-    let msgs = load_session_messages(conn, session_id)?;
-    let mut target = msgs
-        .into_iter()
-        .find(|m| m.id == message_id && m.role == "assistant")
-        .ok_or_else(|| StudioError::InvalidInput("未找到对应回复消息".into()))?;
-    if version_idx >= target.versions.len() {
-        return Err(StudioError::InvalidInput("目标版本索引越界".into()));
-    }
-    let chosen = target.versions[version_idx].clone();
-    target.active_version_idx = version_idx;
-    apply_version_to_message(&mut target, &chosen);
-    persist_message_versions_update(conn, &target)?;
-    Ok(target)
-}
-
-fn apply_version_to_message(msg: &mut AgentMessage, ver: &MessageVersion) {
-    msg.content = ver.content.clone();
-    msg.reasoning_content = ver.reasoning_content.clone();
-    msg.tool_traces = ver.tool_traces.clone();
-    msg.ui_actions = ver.ui_actions.clone();
-    msg.settings_undo = ver.settings_undo.clone();
-    msg.memory_events = ver.memory_events.clone();
-    msg.proposal_id = ver.proposal_id.clone();
-    msg.proposal_ids = if !ver.proposal_ids.is_empty() {
-        ver.proposal_ids.clone()
-    } else {
-        ver.proposal_id.iter().cloned().collect()
-    };
-    msg.diagnostic_error = ver.diagnostic_error.clone();
-    msg.token_usage = ver.token_usage.clone();
-    msg.stopped = ver.stopped;
-    msg.web_sources = ver.web_sources.clone();
-}
-
-fn persist_message_versions_update(conn: &Connection, msg: &AgentMessage) -> Result<()> {
-    let tool_traces_json = if msg.tool_traces.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&msg.tool_traces).ok()
-    };
-    let ui_actions_json = if msg.ui_actions.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&msg.ui_actions).ok()
-    };
-    let settings_undo_json = msg
-        .settings_undo
-        .as_ref()
-        .and_then(|v| serde_json::to_string(v).ok());
-    let memory_events_json = if msg.memory_events.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&msg.memory_events).ok()
-    };
-    let proposal_ids_json = if msg.proposal_ids.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&msg.proposal_ids).ok()
-    };
-    let diagnostic_error_json = msg
-        .diagnostic_error
-        .as_ref()
-        .and_then(|v| serde_json::to_string(v).ok());
-    let token_usage_json = msg
-        .token_usage
-        .as_ref()
-        .and_then(|v| serde_json::to_string(v).ok());
-    let versions_json = serde_json::to_string(&msg.versions)?;
-    let web_sources_json = if msg.web_sources.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&msg.web_sources).ok()
-    };
-
-    conn.execute(
-        "UPDATE agent_messages
-         SET content = ?1,
-             reasoning_content = ?2,
-             tool_traces_json = ?3,
-             ui_actions_json = ?4,
-             settings_undo_json = ?5,
-             memory_events_json = ?6,
-             proposal_id = ?7,
-             proposal_ids_json = ?8,
-             diagnostic_error_json = ?9,
-             token_usage_json = ?10,
-             versions_json = ?11,
-             active_version_idx = ?12,
-             stopped = ?13,
-             web_sources_json = ?14
-         WHERE id = ?15",
-        params![
-            msg.content,
-            msg.reasoning_content,
-            tool_traces_json,
-            ui_actions_json,
-            settings_undo_json,
-            memory_events_json,
-            msg.proposal_id,
-            proposal_ids_json,
-            diagnostic_error_json,
-            token_usage_json,
-            versions_json,
-            msg.active_version_idx as i64,
-            if msg.stopped { 1i64 } else { 0i64 },
-            web_sources_json,
-            msg.id
-        ],
-    )?;
-    Ok(())
-}
-
 /// 会话分叉（Fork）：从任意消息节点复制上下文衍生一条全新的平行对话，原对话一字不丢！
 pub fn fork_session_from_message(
     conn: &Connection,
@@ -1160,7 +915,7 @@ pub fn fork_session_from_message(
             save_session_compaction(conn, &new_sess.id, sum, mapped_cutoff)?;
         }
     } else if let Some(ref sum) = src.rolling_summary {
-        let _ = update_session_meta(conn, &new_sess.id, None, None, None, None, None, Some(Some(sum)));
+        if let Err(err) = update_session_meta(conn, &new_sess.id, None, None, None, None, None, Some(Some(sum))) { eprintln!("[animeow-agent] 继承分叉会话摘要失败 ({}): {err}", new_sess.id); }
     }
 
     let result = get_session(conn, &new_sess.id)?
@@ -1183,9 +938,15 @@ pub fn save_tool_artifact(
     let id = format!("art_{}", &Uuid::new_v4().simple().to_string()[..12]);
     let char_len = full_content.chars().count();
     let head: String = full_content.chars().take(preview_chars).collect();
-    let preview = format!(
-        "{head}\n\n[超长输出归档通知: 完整输出共 {char_len} 字符已落盘为 `{id}`，如需查看后半段细节请调用 read_tool_artifact(artifact_id=\"{id}\", offset={preview_chars}, limit=3000)]"
-    );
+    let preview = if tool_name == "library_result" {
+        format!(
+            "{head}\n\n[藏品清单快照已落盘为 `{id}`，共 {char_len} 字符；如需分页回读请调用 read_library_page(result_id=\"{id}\", offset=0, limit=30)]"
+        )
+    } else {
+        format!(
+            "{head}\n\n[超长输出归档通知: 完整输出共 {char_len} 字符已落盘为 `{id}`，如需查看后半段细节请调用 read_tool_artifact(artifact_id=\"{id}\", offset={preview_chars}, limit=3000)]"
+        )
+    };
     let now = Utc::now().to_rfc3339();
     conn.execute(
         "INSERT INTO agent_tool_artifacts (id, session_id, tool_name, char_len, full_content, preview, created_at)
@@ -1193,6 +954,23 @@ pub fn save_tool_artifact(
         params![id, session_id, tool_name, char_len as i64, full_content, preview, now],
     )?;
     Ok((id, preview))
+}
+
+pub fn archive_compacted_history_artifact(
+    conn: &Connection,
+    session_id: &str,
+    full_content: &str,
+    summary_note: &str,
+) -> Result<String> {
+    let id = format!("art_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let char_len = full_content.chars().count();
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO agent_tool_artifacts (id, session_id, tool_name, char_len, full_content, preview, created_at)
+         VALUES (?1, ?2, 'compacted_history', ?3, ?4, ?5, ?6)",
+        params![id, session_id, char_len as i64, full_content, summary_note, now],
+    )?;
+    Ok(id)
 }
 
 pub fn read_tool_artifact(
@@ -1277,408 +1055,6 @@ pub fn load_verify_batch_bindings(
         StudioError::InvalidInput(format!("核实句柄 `{id}` 不存在或已过期，请重新批量核实。"))
     })?;
     Ok(serde_json::from_str(&content)?)
-}
-
-pub fn save_proposal_record(
-    conn: &Connection,
-    proposal: &AgentProposal,
-    rollback_snapshot: Option<&Value>,
-) -> Result<()> {
-    let ops_json = serde_json::to_string(&proposal.ops)?;
-    let diff_json = serde_json::to_string(&proposal.diffs)?;
-    let snap_json = rollback_snapshot.and_then(|v| serde_json::to_string(v).ok());
-    let applied_indices_json = proposal
-        .applied_indices
-        .as_ref()
-        .and_then(|v| serde_json::to_string(v).ok());
-    let overlap_json = if proposal.overlap_warnings.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&proposal.overlap_warnings).ok()
-    };
-    conn.execute(
-        "INSERT INTO agent_proposals (
-            id, session_id, kind, title, summary, status, ops_json, diff_preview_json,
-            rollback_snapshot_json, applied_count, applied_indices_json,
-            last_attempt_failed, last_error, batch_group_id, overlap_warnings_json,
-            created_at, applied_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
-        ON CONFLICT(id) DO UPDATE SET
-            status = excluded.status,
-            rollback_snapshot_json = COALESCE(excluded.rollback_snapshot_json, agent_proposals.rollback_snapshot_json),
-            applied_count = COALESCE(excluded.applied_count, agent_proposals.applied_count),
-            applied_indices_json = COALESCE(excluded.applied_indices_json, agent_proposals.applied_indices_json),
-            last_attempt_failed = excluded.last_attempt_failed,
-            last_error = excluded.last_error,
-            batch_group_id = COALESCE(excluded.batch_group_id, agent_proposals.batch_group_id),
-            overlap_warnings_json = COALESCE(excluded.overlap_warnings_json, agent_proposals.overlap_warnings_json),
-            applied_at = excluded.applied_at",
-        params![
-            proposal.id,
-            proposal.session_id,
-            proposal.kind,
-            proposal.title,
-            proposal.summary,
-            proposal.status,
-            ops_json,
-            diff_json,
-            snap_json,
-            proposal.applied_count.map(|n| n as i64),
-            applied_indices_json,
-            if proposal.last_attempt_failed { 1i64 } else { 0i64 },
-            proposal.last_error,
-            proposal.batch_group_id,
-            overlap_json,
-            proposal.created_at,
-            proposal.applied_at
-        ],
-    )?;
-    Ok(())
-}
-
-/// 覆盖恢复主库后使所有历史待确认提案失效，防止跨库同 ID 误写
-pub fn invalidate_pending_proposals_on_overwrite(conn: &Connection) -> Result<usize> {
-    let changed = conn.execute(
-        "UPDATE agent_proposals SET status = 'expired' WHERE status = 'pending'",
-        [],
-    )?;
-    Ok(changed)
-}
-
-pub fn set_proposal_batch_group(conn: &Connection, proposal_id: &str, batch_group_id: &str) -> Result<()> {
-    conn.execute(
-        "UPDATE agent_proposals SET batch_group_id = ?1 WHERE id = ?2",
-        params![batch_group_id, proposal_id],
-    )?;
-    Ok(())
-}
-
-pub fn mark_proposal_noop(conn: &Connection, proposal_id: &str, note: Option<&str>) -> Result<()> {
-    conn.execute(
-        "UPDATE agent_proposals
-         SET status = 'noop', last_attempt_failed = 0, last_error = ?1, applied_count = 0
-         WHERE id = ?2 AND status = 'pending'",
-        params![note, proposal_id],
-    )?;
-    Ok(())
-}
-
-pub fn load_proposals_by_batch_group(conn: &Connection, batch_group_id: &str) -> Result<Vec<AgentProposal>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, session_id, kind, title, summary, status, ops_json, diff_preview_json,
-                rollback_snapshot_json, created_at, applied_at, applied_count, applied_indices_json,
-                last_attempt_failed, last_error, batch_group_id, overlap_warnings_json
-         FROM agent_proposals
-         WHERE batch_group_id = ?1
-         ORDER BY applied_at DESC, created_at DESC",
-    )?;
-    let rows = stmt.query_map(params![batch_group_id], |row| {
-        let ops_json: String = row.get(6)?;
-        let diff_json: String = row.get(7)?;
-        let snap_json: Option<String> = row.get(8)?;
-        let status: String = row.get(5)?;
-        let applied_count: Option<usize> = row.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as usize);
-        let applied_indices: Option<Vec<usize>> = row
-            .get::<_, Option<String>>(12)?
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Vec<usize>>(s).ok());
-        let overlap_warnings: Vec<String> = row
-            .get::<_, Option<String>>(16)?
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-            .unwrap_or_default();
-        let can_revert = crate::agent::types::is_proposal_applied_status(&status) && snap_json.is_some();
-        Ok(AgentProposal {
-            id: row.get(0)?,
-            session_id: row.get(1)?,
-            kind: row.get(2)?,
-            title: row.get(3)?,
-            summary: row.get(4)?,
-            can_revert,
-            status,
-            ops: serde_json::from_str(&ops_json).unwrap_or(Value::Null),
-            diffs: serde_json::from_str::<Vec<ProposalItemDiff>>(&diff_json).unwrap_or_default(),
-            applied_count,
-            applied_indices,
-            last_attempt_failed: row.get::<_, i64>(13).unwrap_or(0) != 0,
-            last_error: row.get(14)?,
-            batch_group_id: row.get(15)?,
-            overlap_warnings,
-            created_at: row.get(9)?,
-            applied_at: row.get(10)?,
-        })
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
-}
-
-pub fn load_proposal(conn: &Connection, proposal_id: &str) -> Result<Option<(AgentProposal, Option<Value>)>> {
-    let row = conn
-        .query_row(
-            "SELECT id, session_id, kind, title, summary, status, ops_json, diff_preview_json,
-                    rollback_snapshot_json, created_at, applied_at, applied_count, applied_indices_json,
-                    last_attempt_failed, last_error, batch_group_id, overlap_warnings_json
-             FROM agent_proposals
-             WHERE id = ?1",
-            params![proposal_id],
-            |row| {
-                let ops_json: String = row.get(6)?;
-                let diff_json: String = row.get(7)?;
-                let snap_json: Option<String> = row.get(8)?;
-                let snap_val: Option<Value> = snap_json
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok());
-                let status: String = row.get(5)?;
-                let can_revert =
-                    crate::agent::types::is_proposal_applied_status(&status) && snap_val.is_some();
-                let applied_count: Option<usize> = row.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as usize);
-                let applied_indices: Option<Vec<usize>> = row
-                    .get::<_, Option<String>>(12)?
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<Vec<usize>>(s).ok());
-                let overlap_warnings: Vec<String> = row
-                    .get::<_, Option<String>>(16)?
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-                    .unwrap_or_default();
-                Ok((
-                    AgentProposal {
-                        id: row.get(0)?,
-                        session_id: row.get(1)?,
-                        kind: row.get(2)?,
-                        title: row.get(3)?,
-                        summary: row.get(4)?,
-                        status,
-                        ops: serde_json::from_str(&ops_json).unwrap_or(Value::Null),
-                        diffs: serde_json::from_str::<Vec<ProposalItemDiff>>(&diff_json)
-                            .unwrap_or_default(),
-                        can_revert,
-                        applied_count,
-                        applied_indices,
-                        last_attempt_failed: row.get::<_, i64>(13).unwrap_or(0) != 0,
-                        last_error: row.get(14)?,
-                        batch_group_id: row.get(15)?,
-                        overlap_warnings,
-                        created_at: row.get(9)?,
-                        applied_at: row.get(10)?,
-                    },
-                    snap_val,
-                ))
-            },
-        )
-        .optional()?;
-    Ok(row)
-}
-
-pub fn load_session_proposals(conn: &Connection, session_id: &str) -> Result<Vec<AgentProposal>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, session_id, kind, title, summary, status, ops_json, diff_preview_json,
-                rollback_snapshot_json, created_at, applied_at, applied_count, applied_indices_json,
-                last_attempt_failed, last_error, batch_group_id, overlap_warnings_json
-         FROM agent_proposals
-         WHERE session_id = ?1
-         ORDER BY created_at ASC",
-    )?;
-    let rows = stmt.query_map(params![session_id], |row| {
-        let ops_json: String = row.get(6)?;
-        let diff_json: String = row.get(7)?;
-        let snap_json: Option<String> = row.get(8)?;
-        let status: String = row.get(5)?;
-        let applied_count: Option<usize> = row.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as usize);
-        let applied_indices: Option<Vec<usize>> = row
-            .get::<_, Option<String>>(12)?
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Vec<usize>>(s).ok());
-        let overlap_warnings: Vec<String> = row
-            .get::<_, Option<String>>(16)?
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-            .unwrap_or_default();
-        Ok(AgentProposal {
-            id: row.get(0)?,
-            session_id: row.get(1)?,
-            kind: row.get(2)?,
-            title: row.get(3)?,
-            summary: row.get(4)?,
-            can_revert: crate::agent::types::is_proposal_applied_status(&status) && snap_json.is_some(),
-            status,
-            ops: serde_json::from_str(&ops_json).unwrap_or(Value::Null),
-            diffs: serde_json::from_str::<Vec<ProposalItemDiff>>(&diff_json).unwrap_or_default(),
-            applied_count,
-            applied_indices,
-            last_attempt_failed: row.get::<_, i64>(13).unwrap_or(0) != 0,
-            last_error: row.get(14)?,
-            batch_group_id: row.get(15)?,
-            overlap_warnings,
-            created_at: row.get(9)?,
-            applied_at: row.get(10)?,
-        })
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
-}
-
-pub fn read_proposal_statuses(conn: &Connection, session_id: &str, id: Option<&str>) -> Result<Vec<Value>> {
-    read_proposal_statuses_paged(conn, session_id, id, 0, 50)
-}
-
-pub fn read_proposal_statuses_paged(
-    conn: &Connection,
-    session_id: &str,
-    id: Option<&str>,
-    offset: usize,
-    limit: usize,
-) -> Result<Vec<Value>> {
-    let include_details = id.is_some();
-    let page_limit = limit.clamp(1, 100);
-    let mut stmt = conn.prepare(
-        "SELECT id, title, status, json_array_length(ops_json),
-                coalesce(applied_count, case when status in ('applied', 'auto_applied') then json_array_length(rollback_snapshot_json) end),
-                last_attempt_failed, rollback_snapshot_json, created_at, applied_at, diff_preview_json, applied_indices_json,
-                last_error, batch_group_id, overlap_warnings_json
-         FROM agent_proposals
-         WHERE session_id = ?1 AND (?2 IS NULL OR id = ?2)
-         ORDER BY created_at DESC, id DESC LIMIT 10",
-    )?;
-    let rows = stmt.query_map(params![session_id, id], |row| {
-        let status: String = row.get(2)?;
-        let items: usize = row.get(3)?;
-        let applied: Option<usize> = row.get(4)?;
-        let state = if crate::agent::types::is_proposal_applied_status(&status)
-            && applied.is_some_and(|n| n < items)
-        {
-            "partially_applied"
-        } else {
-            status.as_str()
-        };
-        let title: String = row.get(1)?;
-        let snap_raw: Option<String> = row.get(6)?;
-        let created_at: String = row.get(7)?;
-        let applied_at: Option<String> = row.get(8)?;
-        let diff_raw: Option<String> = row.get(9)?;
-        let applied_indices_raw: Option<String> = row.get(10)?;
-        let last_error: Option<String> = row.get(11)?;
-        let batch_group_id: Option<String> = row.get(12)?;
-        let overlap_warnings: Vec<String> = row
-            .get::<_, Option<String>>(13)?
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-            .unwrap_or_default();
-        let applied_indices: Option<Vec<usize>> = applied_indices_raw
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Vec<usize>>(s).ok());
-        let applied_set: Option<std::collections::HashSet<usize>> = applied_indices
-            .as_ref()
-            .map(|v| v.iter().copied().collect());
-        let can_revert = crate::agent::types::is_proposal_applied_status(&status)
-            && snap_raw.as_deref().is_some_and(|s| !s.trim().is_empty());
-        let confirmed_by = match status.as_str() {
-            "auto_applied" => Some("auto"),
-            "applied" | "reverted" => Some("user"),
-            _ => None,
-        };
-        let all_items_applied = applied.is_some_and(|a| a >= items);
-        let applied_indices_inline = applied_indices.as_ref().and_then(|v| {
-            if all_items_applied && v.len() > 10 {
-                None
-            } else if v.len() <= 200 {
-                Some(v.clone())
-            } else {
-                None
-            }
-        });
-        let mut entry = json!({
-            "proposalId": row.get::<_, String>(0)?,
-            "title": title.chars().take(120).collect::<String>(),
-            "status": state,
-            "itemCount": items,
-            "appliedCount": applied,
-            "appliedIndices": applied_indices_inline,
-            "allItemsApplied": all_items_applied,
-            "skippedCount": applied.map(|a| items.saturating_sub(a)),
-            "lastAttemptFailed": row.get::<_, bool>(5)?,
-            "lastError": last_error,
-            "batchGroupId": batch_group_id,
-            "overlapWarnings": overlap_warnings,
-            "createdAt": created_at,
-            "appliedAt": applied_at,
-            "confirmedBy": confirmed_by,
-            "canRevert": can_revert,
-        });
-        if include_details {
-            if let Some(mut diffs) = diff_raw
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .and_then(|v| v.as_array().cloned())
-            {
-                let total_diffs = diffs.len();
-                // 若存在逐项执行回执，优先把实际已执行的条目排在前面，避免 80 项中勾第 70 项被前 50 项截断
-                if let Some(ref aset) = applied_set {
-                    diffs.sort_by_key(|d| {
-                        let idx = d["index"].as_u64().unwrap_or(0) as usize;
-                        (!aset.contains(&idx), idx)
-                    });
-                }
-                let item_details: Vec<Value> = diffs
-                    .into_iter()
-                    .skip(offset)
-                    .take(page_limit)
-                    .map(|d| {
-                        let idx = d["index"].as_u64().unwrap_or(0) as usize;
-                        let item_status = if let Some(ref aset) = applied_set {
-                            if aset.contains(&idx) { "applied" } else { "unselected" }
-                        } else if crate::agent::types::is_proposal_applied_status(&status)
-                            && applied == Some(items)
-                        {
-                            "applied"
-                        } else if status == "reverted" {
-                            "reverted"
-                        } else {
-                            status.as_str()
-                        };
-                        json!({
-                            "index": d["index"],
-                            "target": d["targetLabel"],
-                            "action": d["actionLabel"],
-                            "before": d["before"],
-                            "after": d["after"],
-                            "executionStatus": item_status,
-                        })
-                    })
-                    .collect();
-                let shown = item_details.len();
-                entry["items"] = json!(item_details);
-                entry["itemsTotal"] = json!(total_diffs);
-                entry["itemsOffset"] = json!(offset);
-                entry["hasMoreItems"] = json!(offset + shown < total_diffs);
-            }
-        }
-        if let Some(arr) = snap_raw
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .and_then(|v| v.as_array().cloned())
-        {
-            let affected_series: Vec<Value> = arr
-                .iter()
-                .filter_map(|op| {
-                    let sid = op.get("series_id")?.as_i64()?;
-                    let sname = op.get("series_name").and_then(Value::as_str).unwrap_or("");
-                    Some(json!({ "seriesId": sid, "seriesName": sname }))
-                })
-                .collect();
-            if !affected_series.is_empty() {
-                entry["affectedSeries"] = json!(affected_series);
-            }
-        }
-        Ok(entry)
-    })?;
-    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
 pub fn summarize_session_runtime_stats(conn: &Connection, session_id: &str) -> Result<Value> {
@@ -2058,7 +1434,7 @@ pub fn ensure_builtin_slash_commands(conn: &Connection) -> Result<()> {
             "角色与关系图谱建档规程",
             "拉取目标作品出场角色、梳理人物关系并生成可一键写入关系画布的提案",
             "请按 `/建关系` 规程检查目标作品角色，必要时在线拉取主要角色并生成角色与人物关系建档提案。",
-            "## 角色与关系图谱建档规程（Skill）\n1. 调 `get_work_detail` 获取作品 `id`、`externalId`（Bangumi ID）及现有角色列表。\n2. 若缺少角色且有 `externalId`，调 `search_remote_catalog(source=\"character\", bangumi_subject_id=...)` 拉取官方角色名、头像和声优。\n3. 梳理 5～12 位核心角色及其两两关系（师徒/挚友/宿敌/搭档等），用 `propose_character_mutations` 一次性提交清晰提案；用户确认后可调用 `focus_canvas(mode=\"characters\")` 展示图谱。",
+            "## 角色与关系图谱建档规程（Skill）\n1. 调 `get_work_detail` 获取作品 `id`、`externalId`（Bangumi ID）及现有角色列表。\n2. 若缺少角色且有 `externalId`，调 `search_remote_catalog(source=\"character\", bangumi_subject_id=...)` 拉取官方角色名、头像和声优。\n3. 大批量任务先明确个人评分或公开评分，按每批 2～3 部处理，优先选还没有角色的作品（除非用户也要求补全已有角色的作品）。\n4. 每部梳理 5～12 位核心角色及有依据的人物关系，已有中文名优先使用，未查到就保留原名。用 `propose_character_mutations` 按批提交提案；用户确认后可调用 `focus_canvas(mode=\"characters\")` 展示图谱。",
             &["read", "online", "write", "ui"],
         ),
         (
@@ -2082,6 +1458,8 @@ pub fn ensure_builtin_slash_commands(conn: &Connection) -> Result<()> {
                 skill_guide = CASE
                     WHEN agent_slash_commands.skill_guide IS NULL
                       OR agent_slash_commands.skill_guide LIKE '%必须先用 `query_library` 核实未在库中！%'
+                      OR (agent_slash_commands.id = 'builtin-characters'
+                          AND agent_slash_commands.skill_guide LIKE '%一次性提交清晰提案%')
                     THEN excluded.skill_guide
                     ELSE agent_slash_commands.skill_guide
                 END",
@@ -2362,7 +1740,7 @@ pub fn update_mcp_server_status(
 
 pub fn delete_mcp_server(conn: &Connection, studio_data_dir: &Path, server_id: &str) -> Result<()> {
     conn.execute("DELETE FROM agent_mcp_servers WHERE id = ?1", params![server_id])?;
-    let _ = delete_profile_api_key(studio_data_dir, &mcp_vault_key(server_id));
+    if let Err(err) = delete_profile_api_key(studio_data_dir, &mcp_vault_key(server_id)) { eprintln!("[animeow-agent] 清理外部插件密钥失败 ({server_id}): {err}"); }
     Ok(())
 }
 
@@ -2370,6 +1748,38 @@ pub fn delete_mcp_server(conn: &Connection, studio_data_dir: &Path, server_id: &
 // ============================================================================
 // 追番喵 AI 全链路运行记录与导出（Append-Only Event Log -> JSONL / Markdown）
 // ============================================================================
+
+
+pub const PROPOSAL_EVENT_APPLIED: &str = "proposal_applied";
+pub const PROPOSAL_EVENT_APPLY_FAILED: &str = "proposal_apply_failed";
+pub const PROPOSAL_EVENT_REJECTED: &str = "proposal_rejected";
+pub const PROPOSAL_EVENT_REVERTED: &str = "proposal_reverted";
+
+/// 提案生命周期事件类型的单一判定源，用于从 `total_runs` 统计中排除提案执行记录。
+pub fn is_proposal_lifecycle_event_type(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        PROPOSAL_EVENT_APPLIED
+            | PROPOSAL_EVENT_APPLY_FAILED
+            | PROPOSAL_EVENT_REJECTED
+            | PROPOSAL_EVENT_REVERTED
+    )
+}
+
+/// 在主库事务已提交（或已回滚）后，向本地 `agent_run_events` 写入提案生命周期事件。
+pub fn record_proposal_lifecycle_event(
+    conn: &Connection,
+    session_id: &str,
+    proposal_id: &str,
+    event_type: &str,
+    title: &str,
+    status: &str,
+    payload: &Value,
+) -> Result<()> {
+    let run_id = format!("proposal:{proposal_id}");
+    record_run_event(conn, &run_id, session_id, 0, event_type, title, status, 0, payload)
+}
+
 
 #[allow(clippy::too_many_arguments)]
 pub fn record_run_event(
@@ -2405,290 +1815,271 @@ pub fn record_run_event(
     Ok(())
 }
 
-pub fn load_session_trajectory(
+pub fn load_last_conversation_provider(
     conn: &Connection,
     session_id: &str,
-) -> Result<AgentTrajectorySummary> {
-    let sess = get_session(conn, session_id)?;
-    let session_title = sess
-        .as_ref()
-        .map(|s| s.title.clone())
-        .unwrap_or_else(|| "当前对话".into());
-
-    let mut stmt = conn.prepare(
-        "SELECT id, run_id, session_id, step, event_type, title, status, duration_ms, payload_json, created_at
-         FROM agent_run_events
-         WHERE session_id = ?1
-         ORDER BY id ASC",
-    )?;
-    let rows = stmt.query_map(params![session_id], |row| {
-        let pjson: String = row.get(8)?;
-        Ok(AgentRunEvent {
-            id: row.get(0)?,
-            run_id: row.get(1)?,
-            session_id: row.get(2)?,
-            step: row.get::<_, i64>(3)?.max(0) as u32,
-            event_type: row.get(4)?,
-            title: crate::agent::providers::redact_credentials(&row.get::<_, String>(5)?),
-            status: row.get(6)?,
-            duration_ms: row.get::<_, i64>(7)?.max(0) as u64,
-            payload: serde_json::from_str(&crate::agent::providers::redact_credentials(&pjson)).unwrap_or(Value::Null),
-            created_at: row.get(9)?,
-        })
-    })?;
-
-    let mut events = Vec::new();
-    let mut run_ids = std::collections::HashSet::<String>::new();
-    let mut total_llm_steps = 0usize;
-    let mut total_tool_calls = 0usize;
-    let mut failed_tool_calls = 0usize;
-    let mut guard_triggers = 0usize;
-    let mut total_prompt_tokens = 0u64;
-    let mut total_cached_tokens = 0u64;
-    let mut total_completion_tokens = 0u64;
-    let mut total_duration_ms = 0u64;
-
-    for r in rows {
-        let ev = r?;
-        run_ids.insert(ev.run_id.clone());
-        match ev.event_type.as_str() {
-            "llm_step" => {
-                total_llm_steps += 1;
-                total_prompt_tokens += ev
-                    .payload
-                    .get("promptTokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                total_cached_tokens += ev
-                    .payload
-                    .get("cachedTokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                total_completion_tokens += ev
-                    .payload
-                    .get("completionTokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-            }
-            "tool_call" => {
-                total_tool_calls += 1;
-                if ev.status != "ok" {
-                    failed_tool_calls += 1;
-                }
-            }
-            "guard" | "compaction" => {
-                guard_triggers += 1;
-            }
-            "run_end" | "run_error" => {
-                total_duration_ms += ev.duration_ms;
-            }
-            _ => {}
+) -> Result<Option<AgentConversationProvider>> {
+    let payload: Option<String> = conn.query_row(
+        "SELECT payload_json FROM agent_run_events
+         WHERE session_id = ?1 AND event_type = 'run_start'
+         ORDER BY id DESC LIMIT 1",
+        params![session_id],
+        |row| row.get(0),
+    ).optional()?;
+    let Some(payload) = payload else { return Ok(None) };
+    let data: Value = match serde_json::from_str(&payload) {
+        Ok(data) => data,
+        Err(err) => {
+            eprintln!("[animeow-agent] 无法读取旧会话的模型记录: {err}");
+            return Ok(None);
         }
-        events.push(ev);
-    }
-
-    Ok(AgentTrajectorySummary {
-        session_id: session_id.to_string(),
-        session_title,
-        total_runs: run_ids.len(),
-        total_llm_steps,
-        total_tool_calls,
-        failed_tool_calls,
-        guard_triggers,
-        total_prompt_tokens,
-        total_cached_tokens,
-        total_completion_tokens,
-        total_duration_ms,
-        events,
-    })
-}
-
-/// 导出追番喵 AI 运行记录的 JSONL 原始数据或 Markdown 报告。
-pub fn export_session_trajectory(
-    conn: &Connection,
-    session_id: &str,
-    format: &str,
-) -> Result<String> {
-    let traj = load_session_trajectory(conn, session_id)?;
-    if format.eq_ignore_ascii_case("jsonl") {
-        let mut lines = Vec::with_capacity(traj.events.len() + 1);
-        lines.push(
-            serde_json::json!({
-                "type": "trajectory_meta",
-                "format": "animeow-agent-trace-jsonl-v1",
-                "sessionId": traj.session_id,
-                "sessionTitle": traj.session_title,
-                "exportedAt": Utc::now().to_rfc3339(),
-                "summary": {
-                    "totalRuns": traj.total_runs,
-                    "totalLlmSteps": traj.total_llm_steps,
-                    "totalToolCalls": traj.total_tool_calls,
-                    "failedToolCalls": traj.failed_tool_calls,
-                    "guardTriggers": traj.guard_triggers,
-                    "totalPromptTokens": traj.total_prompt_tokens,
-                    "totalCachedTokens": traj.total_cached_tokens,
-                    "totalCompletionTokens": traj.total_completion_tokens,
-                    "totalDurationMs": traj.total_duration_ms,
-                }
-            })
-            .to_string(),
-        );
-        for ev in &traj.events {
-            lines.push(serde_json::to_string(ev)?);
-        }
-        return Ok(lines.join("\n"));
-    }
-
-    // Markdown 运行报告
-    let cache_pct = if traj.total_prompt_tokens > 0 {
-        (traj.total_cached_tokens as f64 / traj.total_prompt_tokens as f64) * 100.0
-    } else {
-        0.0
     };
-    let mut md = format!(
-        "# AI 运行报告：{}\n\n\
-         > 导出时间：{} · 会话 ID：`{}`\n\n\
-         ## 全局指标概览\n\n\
-         | 指标 | 数值 |\n\
-         | :--- | :--- |\n\
-         | 对话运行轮数（Runs） | {} |\n\
-         | LLM 推理步数 | {} |\n\
-         | 工具调用总数 / 失败数 | {} / {} |\n\
-         | 护栏与压缩触发次数 | {} |\n\
-         | 累计输入 Token / 缓存命中 | {} / {} ({:.1}%) |\n\
-         | 累计输出 Token | {} |\n\
-         | 累计总耗时 | {:.2}s |\n\n\
-         ## 详细执行时间线\n\n",
-        traj.session_title,
-        Utc::now().to_rfc3339(),
-        traj.session_id,
-        traj.total_runs,
-        traj.total_llm_steps,
-        traj.total_tool_calls,
-        traj.failed_tool_calls,
-        traj.guard_triggers,
-        traj.total_prompt_tokens,
-        traj.total_cached_tokens,
-        cache_pct,
-        traj.total_completion_tokens,
-        traj.total_duration_ms as f64 / 1000.0,
-    );
-
-    let mut last_run = String::new();
-    for ev in &traj.events {
-        if ev.run_id != last_run {
-            last_run = ev.run_id.clone();
-            md.push_str(&format!("### Run `{}`\n\n", &last_run[..last_run.len().min(8)]));
+    Ok(data["baseUrl"].as_str().filter(|url| !url.is_empty()).map(|url| {
+        AgentConversationProvider {
+            name: data["profileName"].as_str().or_else(|| data["model"].as_str())
+                .unwrap_or("原模型").to_string(),
+            provider_id: data["providerId"].as_str().map(str::to_string),
+            base_url: url.to_string(),
+            profile_id: data["profileId"].as_str().map(str::to_string),
         }
-        let status_tag = match ev.status.as_str() {
-            "error" => "[ERROR]",
-            "warn" => "[WARN]",
-            _ => "[OK]",
-        };
-        md.push_str(&format!(
-            "- **{status_tag} [Step {} · {}]** {}（`{}ms` · `{}`）\n",
-            ev.step, ev.event_type, ev.title, ev.duration_ms, ev.created_at
-        ));
-        if let Some(obj) = ev.payload.as_object() {
-            if !obj.is_empty() {
-                let mut preview = obj.clone();
-                let mut truncated = false;
-                for value in preview.values_mut() {
-                    if let Some(s) = value.as_str().filter(|s| s.chars().count() > 1000) {
-                        *value = Value::String(s.chars().take(1000).collect());
-                        truncated = true;
-                    }
-                }
-                if truncated {
-                    preview.insert("reportPreviewTruncated".into(), Value::Bool(true));
-                }
-                let pretty = serde_json::to_string_pretty(&preview).unwrap_or_default();
-                md.push_str("  ```json\n");
-                for line in pretty.lines() {
-                    md.push_str("  ");
-                    md.push_str(line);
-                    md.push('\n');
-                }
-                md.push_str("  ```\n");
-            }
-        }
-    }
-
-    Ok(md)
+    }))
 }
 
-/// 反馈用精简脱敏诊断导出：严禁包含会话标题、用户提问、作品名、私评、工具入参或结果预览。
-/// 仅保留软件版本、各步事件类型、工具名、状态、耗时、错误分类和用量来源。
-pub fn export_session_feedback_diagnostics(
+#[cfg(test)]
+#[test]
+fn conversation_provider_uses_latest_run_and_accepts_legacy_trajectory() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::schema::init_local_db(&dir.path().join("desktop_local.db")).unwrap();
+    let session = create_session(&db, Some("旧档案"), None, None).unwrap();
+    assert!(load_last_conversation_provider(&db, &session.id).unwrap().is_none());
+    record_run_event(&db, "one", &session.id, 0, "run_start", "旧记录", "ok", 0,
+        &json!({"baseUrl": "https://one.example/v1/", "model": "模型一"})).unwrap();
+    let legacy = load_last_conversation_provider(&db, &session.id).unwrap().unwrap();
+    assert_eq!(legacy.name, "模型一");
+    assert_eq!(legacy.base_url, "https://one.example/v1/");
+    assert_eq!(legacy.provider_id, None);
+    record_run_event(&db, "two", &session.id, 0, "run_start", "新记录", "ok", 0,
+        &json!({"baseUrl": "https://two.example/v1", "profileId": "prof_2", "profileName": "模型二", "providerId": "openai"})).unwrap();
+    let current = load_last_conversation_provider(&db, &session.id).unwrap().unwrap();
+    assert_eq!(current.name, "模型二");
+    assert_eq!(current.provider_id.as_deref(), Some("openai"));
+    assert_eq!(current.profile_id.as_deref(), Some("prof_2"));
+    clear_session_messages(&db, &session.id).unwrap();
+    assert!(load_last_conversation_provider(&db, &session.id).unwrap().is_none());
+}
+
+pub fn load_last_conversation_persona(
     conn: &Connection,
     session_id: &str,
-    app_version: &str,
-) -> Result<String> {
-    let traj = load_session_trajectory(conn, session_id)?;
-    let sanitized_events: Vec<Value> = traj
-        .events
-        .iter()
-        .map(|ev| {
-            let p = &ev.payload;
-            let tool_name = p.get("tool").or_else(|| p.get("name")).and_then(Value::as_str);
-            let error_code = p.get("code").or_else(|| p.get("reason")).and_then(Value::as_str);
-            let usage_source = p.get("usageSource").and_then(Value::as_str);
-            let request_kind = p.get("requestKind").and_then(Value::as_str);
-            let prompt_tokens = p.get("promptTokens").and_then(Value::as_u64);
-            let cached_tokens = p.get("cachedTokens").and_then(Value::as_u64);
-            let completion_tokens = p.get("completionTokens").and_then(Value::as_u64);
-            let mut obj = serde_json::Map::new();
-            obj.insert("runId".into(), json!(&ev.run_id[..ev.run_id.len().min(8)]));
-            obj.insert("step".into(), json!(ev.step));
-            obj.insert("eventType".into(), json!(ev.event_type));
-            obj.insert("status".into(), json!(ev.status));
-            obj.insert("durationMs".into(), json!(ev.duration_ms));
-            obj.insert("createdAt".into(), json!(ev.created_at));
-            if let Some(t) = tool_name {
-                obj.insert("tool".into(), json!(t));
-            }
-            if let Some(c) = error_code {
-                obj.insert("category".into(), json!(c));
-            }
-            if let Some(us) = usage_source {
-                obj.insert("usageSource".into(), json!(us));
-            }
-            if let Some(rk) = request_kind {
-                obj.insert("requestKind".into(), json!(rk));
-            }
-            if let Some(pt) = prompt_tokens {
-                obj.insert("promptTokens".into(), json!(pt));
-            }
-            if let Some(ct) = cached_tokens {
-                obj.insert("cachedTokens".into(), json!(ct));
-            }
-            if let Some(ot) = completion_tokens {
-                obj.insert("completionTokens".into(), json!(ot));
-            }
-            Value::Object(obj)
-        })
-        .collect();
-
-    let report = json!({
-        "format": "animeow-feedback-diagnostics-v1",
-        "privacyNotice": "已自动移除会话标题、聊天正文、作品名称、私人备注及工具入参/输出预览，仅保留排障所需的技术指标。",
-        "appVersion": app_version,
-        "exportedAt": Utc::now().to_rfc3339(),
-        "summary": {
-            "totalRuns": traj.total_runs,
-            "totalLlmSteps": traj.total_llm_steps,
-            "totalToolCalls": traj.total_tool_calls,
-            "failedToolCalls": traj.failed_tool_calls,
-            "guardTriggers": traj.guard_triggers,
-            "totalPromptTokens": traj.total_prompt_tokens,
-            "totalCachedTokens": traj.total_cached_tokens,
-            "totalCompletionTokens": traj.total_completion_tokens,
-            "totalDurationMs": traj.total_duration_ms,
-        },
-        "events": sanitized_events,
-    });
-    Ok(serde_json::to_string_pretty(&report)?)
+) -> Result<Option<AgentConversationPersona>> {
+    let payload: Option<String> = conn
+        .query_row(
+            "SELECT payload_json FROM agent_run_events
+         WHERE session_id = ?1 AND event_type = 'run_start'
+         ORDER BY id DESC LIMIT 1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(payload) = payload else {
+        return Ok(None);
+    };
+    let data: Value = match serde_json::from_str(&payload) {
+        Ok(data) => data,
+        Err(err) => {
+            eprintln!("[animeow-agent] 无法读取旧会话的人设记录: {err}");
+            return Ok(None);
+        }
+    };
+    let Some(pid) = data["persona"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let mode = data["personaMode"]
+        .as_str()
+        .and_then(crate::agent::types::PersonaMode::parse)
+        .unwrap_or(crate::agent::types::PersonaMode::AssistantRoleplay);
+    let name = data["personaName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::agent::personas::builtin_persona_display_name(pid).to_string());
+    let fingerprint = data["personaFingerprint"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| pid.to_string());
+    Ok(Some(AgentConversationPersona {
+        id: pid.to_string(),
+        name,
+        mode,
+        fingerprint,
+    }))
 }
+
+#[cfg(test)]
+#[test]
+fn conversation_persona_tracks_latest_run_and_clears() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::schema::init_local_db(&dir.path().join("desktop_local.db")).unwrap();
+    let session = create_session(&db, Some("人设记录测试"), None, None).unwrap();
+    assert!(load_last_conversation_persona(&db, &session.id).unwrap().is_none());
+    record_run_event(
+        &db,
+        "r1",
+        &session.id,
+        0,
+        "run_start",
+        "旧记录",
+        "ok",
+        0,
+        &json!({"persona": "otaku_friend"}),
+    )
+    .unwrap();
+    let legacy = load_last_conversation_persona(&db, &session.id).unwrap().unwrap();
+    assert_eq!(legacy.id, "otaku_friend");
+    assert_eq!(legacy.name, "二次元老友");
+    record_run_event(
+        &db,
+        "r2",
+        &session.id,
+        0,
+        "run_start",
+        "新记录",
+        "ok",
+        0,
+        &json!({
+            "persona": "persona_abc",
+            "personaName": "芙莉莲",
+            "personaMode": "pure_roleplay",
+            "personaFingerprint": "fp1234567890abcd"
+        }),
+    )
+    .unwrap();
+    let latest = load_last_conversation_persona(&db, &session.id).unwrap().unwrap();
+    assert_eq!(latest.id, "persona_abc");
+    assert_eq!(latest.name, "芙莉莲");
+    assert_eq!(latest.mode, crate::agent::types::PersonaMode::PureRoleplay);
+    assert_eq!(latest.fingerprint, "fp1234567890abcd");
+    clear_session_messages(&db, &session.id).unwrap();
+    assert!(load_last_conversation_persona(&db, &session.id).unwrap().is_none());
+}
+#[cfg(test)]
+#[test]
+fn message_attached_file_roundtrips_and_exports_clean_markdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::schema::init_local_db(&dir.path().join("desktop_local.db")).unwrap();
+    let session = create_session(&db, Some("附件测试"), None, None).unwrap();
+    let msg = AgentMessage {
+        id: "msg_att_1".into(),
+        session_id: session.id.clone(),
+        role: "user".into(),
+        content: "帮我按评分导入".into(),
+        reasoning_content: None,
+        tool_calls: None,
+        tool_call_id: None,
+        tool_name: None,
+        tool_traces: vec![],
+        ui_actions: vec![],
+        settings_undo: None,
+        memory_events: vec![],
+        proposal_id: None,
+        proposal_ids: vec![],
+        diagnostic_error: None,
+        token_usage: None,
+        versions: vec![],
+        active_version_idx: 0,
+        runtime_context: Some("\n\n[已附加导入文件] file_id: file_abc".into()),
+        stopped: false,
+        web_sources: vec![],
+        attached_file: Some(crate::agent::types::AttachedImportFileMeta {
+            file_id: "file_abc".into(),
+            file_name: "番剧清单.xlsx".into(),
+            file_ext: "xlsx".into(),
+            sheet_name: "2026秋".into(),
+            total_rows: 128,
+            headers: vec!["标题".into(), "评分".into(), "状态".into()],
+        }),
+        created_at: "2026-11-25T10:00:00Z".into(),
+    };
+    insert_message(&db, &msg).unwrap();
+    let loaded = load_session_messages(&db, &session.id).unwrap();
+    assert_eq!(loaded.len(), 1);
+    let att = loaded[0].attached_file.as_ref().expect("应读回附加文件元数据");
+    assert_eq!(att.file_name, "番剧清单.xlsx");
+    assert_eq!(att.total_rows, 128);
+    assert_eq!(loaded[0].content, "帮我按评分导入");
+    let md = export_session_markdown(&db, &session.id).unwrap();
+    assert!(md.contains("附加文件：番剧清单.xlsx（共 128 行，3 列）"));
+    assert!(!md.contains("file_abc"));
+}
+
+#[cfg(test)]
+#[test]
+fn starter_prompts_policy_roundtrips_separately_and_sanitizes_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::schema::init_local_db(&dir.path().join("desktop_local.db")).unwrap();
+
+    // 旧版 JSON 缺少 starter prompts 字段时默认反序列化为 None
+    let legacy: AgentPolicyConfig = serde_json::from_str(
+        r#"{"trustMode":"balanced","enabledGroups":{"read":true,"online":true,"ui":true,"write":true,"memory":true,"mcp":false},"defaultAntiSpoiler":true,"personaId":"curator","customInstructions":""}"#,
+    )
+    .unwrap();
+    assert!(legacy.assistant_starter_prompts.is_none());
+    assert!(legacy.roleplay_starter_prompts.is_none());
+
+    let mut cfg = AgentPolicyConfig::default();
+    let mut asst_list = (0..15)
+        .map(|i| crate::agent::types::AgentStarterPrompt {
+            id: String::new(),
+            tag: if i == 0 { String::new() } else { "整理".into() },
+            title: if i == 0 { String::new() } else { format!("助手开场{i}") },
+            desc: "说明".into(),
+            prompt: format!("测试发送内容 {i}"),
+            slash: if i == 1 { Some(" /整理 ".into()) } else { Some("   ".into()) },
+        })
+        .collect::<Vec<_>>();
+    asst_list.push(crate::agent::types::AgentStarterPrompt {
+        id: "empty_should_drop".into(),
+        tag: "空".into(),
+        title: "空提示词".into(),
+        desc: String::new(),
+        prompt: "   ".into(),
+        slash: None,
+    });
+    cfg.assistant_starter_prompts = Some(asst_list);
+    cfg.roleplay_starter_prompts = Some(vec![crate::agent::types::AgentStarterPrompt {
+        id: "rp_custom".into(),
+        tag: "早安".into(),
+        title: "早安打招呼".into(),
+        desc: "角色陪伴".into(),
+        prompt: "早安呀，今天准备看哪一集？".into(),
+        slash: None,
+    }]);
+
+    let saved = save_policy_config(&db, cfg).unwrap();
+    let loaded = get_policy_config(&db).unwrap();
+    assert_eq!(saved.assistant_starter_prompts, loaded.assistant_starter_prompts);
+    assert_eq!(saved.roleplay_starter_prompts, loaded.roleplay_starter_prompts);
+
+    let asst = loaded.assistant_starter_prompts.unwrap();
+    assert_eq!(asst.len(), 12);
+    assert_eq!(asst[0].id, "asst_1");
+    assert_eq!(asst[0].tag, "自定义");
+    assert_eq!(asst[0].title, "测试发送内容 0");
+    assert_eq!(asst[1].slash.as_deref(), Some("/整理"));
+    assert!(asst[0].slash.is_none());
+
+    let rp = loaded.roleplay_starter_prompts.unwrap();
+    assert_eq!(rp.len(), 1);
+    assert_eq!(rp[0].id, "rp_custom");
+}
+
+#[allow(dead_code)]
+fn _starter_test_anchor_dummy() {
+}
+
 
 /// 将前端当前筛选结果保存为本会话的 `library_result` 快照，返回 `art_<12hex>` 供助手直接读取与批改
 pub fn save_filter_snapshot(
@@ -2730,8 +2121,9 @@ pub fn create_verify_job_from_items(
     tx.execute(
         "INSERT INTO agent_verify_jobs (
             id, session_id, result_id, kind, status, total_count, processed_count,
-            exact_count, probable_count, no_match_count, failed_count, verify_ids_json, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, 'running', ?5, 0, 0, 0, 0, 0, '[]', ?6, ?6)",
+            exact_count, probable_count, no_match_count, failed_count, ready_to_bind_count,
+            verify_ids_json, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, 'running', ?5, 0, 0, 0, 0, 0, 0, '[]', ?6, ?6)",
         params![id, session_id, result_id, kind, filtered.len() as i64, now],
     )?;
     for it in &filtered {
@@ -2767,33 +2159,48 @@ pub fn get_verify_job_summary(conn: &Connection, job_id: &str) -> Result<Option<
     let row = conn
         .query_row(
             "SELECT id, session_id, result_id, kind, status, total_count, processed_count,
-                    exact_count, probable_count, no_match_count, failed_count, verify_ids_json,
-                    created_at, updated_at
+                    exact_count, probable_count, no_match_count, failed_count, ready_to_bind_count,
+                    verify_ids_json, created_at, updated_at
              FROM agent_verify_jobs WHERE id = ?1",
             [job_id],
             |r| {
-                let vids_raw: String = r.get(11)?;
+                let vids_raw: String = r.get(12)?;
                 let verify_ids: Vec<String> = serde_json::from_str(&vids_raw).unwrap_or_default();
-                Ok(VerifyJobSummary {
-                    id: r.get(0)?,
-                    session_id: r.get(1)?,
-                    result_id: r.get(2)?,
-                    kind: r.get(3)?,
-                    status: r.get(4)?,
-                    total_count: r.get::<_, i64>(5).unwrap_or(0).max(0) as usize,
-                    processed_count: r.get::<_, i64>(6).unwrap_or(0).max(0) as usize,
-                    exact_count: r.get::<_, i64>(7).unwrap_or(0).max(0) as usize,
-                    probable_count: r.get::<_, i64>(8).unwrap_or(0).max(0) as usize,
-                    no_match_count: r.get::<_, i64>(9).unwrap_or(0).max(0) as usize,
-                    failed_count: r.get::<_, i64>(10).unwrap_or(0).max(0) as usize,
-                    verify_ids,
-                    created_at: r.get(12)?,
-                    updated_at: r.get(13)?,
-                })
+                let ready_opt: Option<i64> = r.get(11)?;
+                Ok((
+                    VerifyJobSummary {
+                        id: r.get(0)?,
+                        session_id: r.get(1)?,
+                        result_id: r.get(2)?,
+                        kind: r.get(3)?,
+                        status: r.get(4)?,
+                        total_count: r.get::<_, i64>(5).unwrap_or(0).max(0) as usize,
+                        processed_count: r.get::<_, i64>(6).unwrap_or(0).max(0) as usize,
+                        exact_count: r.get::<_, i64>(7).unwrap_or(0).max(0) as usize,
+                        probable_count: r.get::<_, i64>(8).unwrap_or(0).max(0) as usize,
+                        no_match_count: r.get::<_, i64>(9).unwrap_or(0).max(0) as usize,
+                        failed_count: r.get::<_, i64>(10).unwrap_or(0).max(0) as usize,
+                        ready_to_bind_count: ready_opt.unwrap_or(0).max(0) as usize,
+                        verify_ids,
+                        created_at: r.get(13)?,
+                        updated_at: r.get(14)?,
+                    },
+                    ready_opt.is_none(),
+                ))
             },
         )
         .optional()?;
-    Ok(row)
+    let Some((mut summary, needs_backfill)) = row else {
+        return Ok(None);
+    };
+    if needs_backfill {
+        let items = load_verify_job_items(conn, job_id, None)?;
+        summary.ready_to_bind_count = items
+            .iter()
+            .filter(|it| crate::agent::types::is_verify_item_ready_to_bind(it))
+            .count();
+    }
+    Ok(Some(summary))
 }
 
 pub fn list_session_verify_jobs(conn: &Connection, session_id: &str) -> Result<Vec<VerifyJobSummary>> {
@@ -2853,6 +2260,19 @@ pub fn get_verify_job_detail(conn: &Connection, job_id: &str) -> Result<Option<V
     Ok(Some(VerifyJobDetail { job, items }))
 }
 
+pub(crate) fn verify_job_item_is_current(conn: &Connection, item: &VerifyJobItem) -> Result<bool> {
+    let current = conn.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM agent_verify_job_items
+            WHERE job_id = ?1 AND kind = ?2 AND work_id = ?3
+              AND status = ?4 AND updated_at = ?5
+        )",
+        params![item.job_id, item.kind, item.work_id, item.status, item.updated_at],
+        |row| row.get(0),
+    )?;
+    Ok(current)
+}
+
 pub fn update_verify_job_item_result(
     conn: &Connection,
     job_id: &str,
@@ -2901,9 +2321,13 @@ pub fn refresh_verify_job_counters(
     let mut probable = 0usize;
     let mut no_match = 0usize;
     let mut failed = 0usize;
+    let mut ready_to_bind = 0usize;
     for it in &items {
         if it.status != "pending" {
             processed += 1;
+        }
+        if crate::agent::types::is_verify_item_ready_to_bind(it) {
+            ready_to_bind += 1;
         }
         match it.status.as_str() {
             "exact" | "selected" => exact += 1,
@@ -2933,8 +2357,8 @@ pub fn refresh_verify_job_counters(
         "UPDATE agent_verify_jobs
          SET status = ?1, total_count = ?2, processed_count = ?3, exact_count = ?4,
              probable_count = ?5, no_match_count = ?6, failed_count = ?7,
-             verify_ids_json = ?8, updated_at = ?9
-         WHERE id = ?10",
+             ready_to_bind_count = ?8, verify_ids_json = ?9, updated_at = ?10
+         WHERE id = ?11",
         params![
             status,
             total as i64,
@@ -2943,6 +2367,7 @@ pub fn refresh_verify_job_counters(
             probable as i64,
             no_match as i64,
             failed as i64,
+            ready_to_bind as i64,
             serde_json::to_string(&vids)?,
             now,
             job_id
@@ -3005,11 +2430,11 @@ pub fn resolve_verify_job_item_decision(
                 if let Some(arr) = target.candidates.as_array() {
                     for c in arr {
                         if let Some(cid) = c.get("externalId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                            let _ = conn.execute(
+                            conn.execute(
                                 "INSERT OR IGNORE INTO agent_verify_rejections (kind, work_id, source, external_id, created_at)
                                  VALUES (?1, ?2, 'bangumi', ?3, ?4)",
                                 params![kind, work_id, cid, now],
-                            );
+                            )?;
                         }
                     }
                 }
@@ -3065,7 +2490,28 @@ pub fn summarize_active_session_handles(conn: &Connection, session_id: &str) -> 
         }) {
             let list: Vec<String> = rows
                 .flatten()
-                .map(|(id, prev)| format!("{id}（{prev}）"))
+                .map(|(id, prev)| {
+                    let clean_prev = prev
+                        .lines()
+                        .find(|l| {
+                            let t = l.trim();
+                            !t.is_empty()
+                                && !t.contains("read_tool_artifact")
+                                && !t.contains("超长输出归档通知")
+                                && !t.contains("藏品清单快照已落盘")
+                        })
+                        .map(|s| s.trim().chars().take(80).collect::<String>())
+                        .unwrap_or_default();
+                    if clean_prev.is_empty() {
+                        format!(
+                            "{id}（请调用 read_library_page(result_id=\"{id}\", offset=0, limit=30) 分页读取）"
+                        )
+                    } else {
+                        format!(
+                            "{id}（{clean_prev}；请调用 read_library_page(result_id=\"{id}\", offset=0, limit=30) 分页读取）"
+                        )
+                    }
+                })
                 .collect();
             if !list.is_empty() {
                 lines.push(format!("- 可继续使用的清单快照：{}", list.join("；")));
@@ -3081,15 +2527,114 @@ pub fn summarize_active_session_handles(conn: &Connection, session_id: &str) -> 
             ));
         }
     }
-    // 待确认提案
+    // 最近 5 份批量在线检索结果（search_remote_catalog_batch）
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, full_content FROM agent_tool_artifacts
+         WHERE session_id = ?1 AND tool_name = 'search_remote_catalog_batch'
+         ORDER BY created_at DESC LIMIT 5",
+    ) {
+        if let Ok(rows) = stmt.query_map([session_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            let mut batch_notes = Vec::<String>::new();
+            for (id, content) in rows.flatten() {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&content) {
+                    let source = parsed
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("bangumi");
+                    let kind = parsed
+                        .get("searchedKind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("anime");
+                    let count = parsed.get("count").and_then(Value::as_u64).unwrap_or(0);
+                    let sample_kws: Vec<&str> = parsed
+                        .get("results")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|r| r.get("keyword").and_then(Value::as_str))
+                                .take(4)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let kw_hint = if sample_kws.is_empty() {
+                        String::new()
+                    } else {
+                        format!("，含「{}」等", sample_kws.join("、"))
+                    };
+                    batch_notes.push(format!(
+                        "{id}（{source}/{kind} 共 {count} 词{kw_hint}；回读 read_tool_artifact(artifact_id=\"{id}\", offset=0, limit=3000)）"
+                    ));
+                } else {
+                    batch_notes.push(format!(
+                        "{id}（回读 read_tool_artifact(artifact_id=\"{id}\", offset=0, limit=3000)）"
+                    ));
+                }
+            }
+            if !batch_notes.is_empty() {
+                lines.push(format!("- 已缓存的批量在线检索结果（勿重复重搜）：{}", batch_notes.join("；")));
+            }
+        }
+    }
+    // 已解析导入文件与 Dry-Run 预演任务句柄
+    lines.extend(crate::agent::file_import::summarize_session_import_handles(conn, session_id));
+    // 待确认提案与最近已处理提案事实
     if let Ok(props) = load_session_proposals(conn, session_id) {
         let pendings: Vec<String> = props
             .iter()
-            .filter(|p| p.status == "pending")
+            .filter(|p| p.status.is_pending())
             .map(|p| format!("{}（{}，{}项）", p.id, p.title, p.diffs.len()))
             .collect();
         if !pendings.is_empty() {
             lines.push(format!("- 仍待确认的提案：{}", pendings.join("；")));
+        }
+        let recent_settled: Vec<String> = props
+            .iter()
+            .filter(|p| !p.status.is_pending())
+            .take(3)
+            .map(|p| {
+                format!(
+                    "{}（{}，状态={}，生效 {}/{} 项）",
+                    p.id,
+                    p.title,
+                    p.status.as_str(),
+                    p.applied_count.unwrap_or(0),
+                    p.diffs.len()
+                )
+            })
+            .collect();
+        if !recent_settled.is_empty() {
+            lines.push(format!("- 最近已处理提案：{}", recent_settled.join("；")));
+        }
+    }
+    // 最近 2 份压缩归档的完整对话原文（含超长用户输入与助手回复）
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, preview FROM agent_tool_artifacts
+         WHERE session_id = ?1 AND tool_name = 'compacted_history'
+         ORDER BY created_at DESC LIMIT 2",
+    ) {
+        if let Ok(rows) = stmt.query_map([session_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            let archives: Vec<String> = rows
+                .flatten()
+                .map(|(id, note)| {
+                    let clean_note = note.trim();
+                    if clean_note.is_empty() {
+                        format!(
+                            "{id}（如需核对较早轮次用户原始输入或助手完整回复，请调用 read_tool_artifact(artifact_id=\"{id}\", offset=0, limit=3000)）"
+                        )
+                    } else {
+                        format!(
+                            "{id}（{clean_note}；如需核对原清单明细或完整回复，请调用 read_tool_artifact(artifact_id=\"{id}\", offset=0, limit=3000)）"
+                        )
+                    }
+                })
+                .collect();
+            if !archives.is_empty() {
+                lines.push(format!("- 已归档较早对话原文：{}", archives.join("；")));
+            }
         }
     }
     if lines.is_empty() {
@@ -3217,4 +2762,72 @@ pub fn save_cached_cover_probe(conn: &Connection, url: &str, available: bool) ->
         params![url, if available { 1i64 } else { 0i64 }, now],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod handle_summary_tests {
+    use super::*;
+    use crate::agent::types::{AgentProposal, ProposalItemDiff, ProposalStatus};
+
+    #[test]
+    fn summarize_active_session_handles_includes_batch_search_and_settled_proposals() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::schema::init_local_db(&dir.path().join("local.db")).unwrap();
+        let sess = create_session(&conn, Some("句柄测试"), None, None).unwrap();
+
+        let batch_payload = serde_json::json!({
+            "mode": "batch_keyword_search_full",
+            "source": "bangumi",
+            "searchedKind": "anime",
+            "count": 2,
+            "results": [
+                { "keyword": "摇曳露营△" },
+                { "keyword": "街角魔族 2丁目" }
+            ]
+        })
+        .to_string();
+        let (batch_art_id, _) = save_tool_artifact(
+            &conn,
+            &sess.id,
+            "search_remote_catalog_batch",
+            &batch_payload,
+            0,
+        )
+        .unwrap();
+
+        let prop = AgentProposal {
+            id: "prop-settled-1".into(),
+            session_id: sess.id.clone(),
+            kind: "work_mutations".into(),
+            title: "批量加入 100 部缺漏动画".into(),
+            summary: "已入库".into(),
+            status: ProposalStatus::Applied,
+            ops: serde_json::json!([]),
+            diffs: vec![ProposalItemDiff {
+                index: 0,
+                target_label: "测试".into(),
+                action_label: "新增作品".into(),
+                before: "无".into(),
+                after: "有".into(),
+            }],
+            can_revert: true,
+            applied_count: Some(1),
+            applied_indices: Some(vec![0]),
+            last_attempt_failed: false,
+            last_error: None,
+            batch_group_id: None,
+            overlap_warnings: vec![],
+            created_at: Utc::now().to_rfc3339(),
+            applied_at: Some(Utc::now().to_rfc3339()),
+        };
+        save_proposal_record(&conn, &prop, None).unwrap();
+
+        let block = summarize_active_session_handles(&conn, &sess.id)
+            .unwrap()
+            .expect("should produce active handles block");
+        assert!(block.contains(&batch_art_id));
+        assert!(block.contains("摇曳露营△"));
+        assert!(block.contains("prop-settled-1"));
+        assert!(block.contains("状态=applied"));
+    }
 }

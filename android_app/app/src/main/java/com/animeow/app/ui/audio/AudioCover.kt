@@ -14,12 +14,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
+import com.animeow.app.ui.components.coverCrossfadeMillis
 import com.animeow.app.ui.icons.AppIcon as Icon
 import com.animeow.app.ui.icons.AppIcons
+import com.animeow.app.ui.theme.LocalMotionLevel
 
 @Composable
 internal fun AudioCover(url: String, modifier: Modifier = Modifier) {
     val context = LocalContext.current
+    val crossfadeMs = coverCrossfadeMillis(LocalMotionLevel.current)
     var retry by remember(url) { mutableIntStateOf(0) }
     Box(
         modifier
@@ -43,7 +46,13 @@ internal fun AudioCover(url: String, modifier: Modifier = Modifier) {
                 )
             }
         } else SubcomposeAsyncImage(
-            model = remember(url, retry) { ImageRequest.Builder(context).data(url).setParameter("audio-cover-retry", retry).build() },
+            model = remember(url, retry, crossfadeMs) {
+                ImageRequest.Builder(context)
+                    .data(url)
+                    .setParameter("audio-cover-retry", retry)
+                    .apply { if (crossfadeMs > 0) crossfade(crossfadeMs) else crossfade(false) }
+                    .build()
+            },
             contentDescription = "音声封面", modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop,
             loading = { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) } },
             error = { Box(Modifier.fillMaxSize().clickable(onClickLabel = "重试加载封面") { retry++ }, contentAlignment = Alignment.Center) {

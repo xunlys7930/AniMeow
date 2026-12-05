@@ -338,23 +338,38 @@ internal class BangumiUploadService(
                 try {
                     for ((index, row) in selected.withIndex()) {
                         currentCoroutineContext().ensureActive()
+                        if (index > 0 && !shouldStop()) delay(rowDelayMs)
                         if (shouldStop()) break
                         current = results.getJSONObject(index)
                         itemIndex = index
                         if (!unchanged(preview.account, row.local)) {
                             current.put("state", "skipped").put("message", "对比期间本机记录有新改动，请重新读取对比")
-                            save(); continue
+                            save()
+                            current = null
+                            itemIndex = null
+                            continue
                         }
                         remote.verifyAccount(preview.account)
                         val checking = JSONObject(fields[index].toString()).apply {
                             val values = downloads[index]
                             for (key in values.keys()) put(key, values.get(key))
                         }
-                        val prepared = preparedSnapshot(row, checking, remote.prepare(preview.account, row, checking, privateNew))
+                        val prepared = try {
+                            preparedSnapshot(row, checking, remote.prepare(preview.account, row, checking, privateNew))
+                        } catch (error: BangumiPreparationSkipped) {
+                            current.put("state", "skipped").put("message", error.message)
+                            save()
+                            current = null
+                            itemIndex = null
+                            continue
+                        }
                         current.put("before", prepared)
                         if (!unchanged(preview.account, row.local)) {
                             current.put("state", "skipped").put("message", "准备期间本机记录已变化，请重新对比")
-                            save(); continue
+                            save()
+                            current = null
+                            itemIndex = null
+                            continue
                         }
                         current.put("state", "in_flight"); save()
                         val result = if (fields[index].length() > 0) {
@@ -386,7 +401,6 @@ internal class BangumiUploadService(
                             if (!unchanged(preview.account, row.local)) current.put("message", "本次所选修改已上传；本机随后又有新改动，如需同步请重新对比")
                         }
                         save(); current = null; itemIndex = null
-                        if (index < selected.lastIndex && !shouldStop()) delay(rowDelayMs)
                     }
                     report.put("state", if (shouldStop()) "stopped" else "finished")
                     save()

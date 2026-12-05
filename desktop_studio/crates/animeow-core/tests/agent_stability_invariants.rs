@@ -2,18 +2,22 @@ use animeow_core::agent::knowledge::search_app_knowledge;
 use animeow_core::agent::registry::build_stable_tool_schemas;
 use animeow_core::agent::tools_read::{exec_get_library_overview, exec_query_library};
 use animeow_core::agent::storage::{
-    create_session, create_verify_job_from_items, get_verify_job_detail, load_proposal,
-    load_work_field_sources, read_proposal_statuses_paged, record_work_field_source,
-    refresh_verify_job_counters, resolve_verify_job_item_decision, save_tool_artifact,
-    update_verify_job_item_result,
+    clear_session_messages, create_session, create_verify_job_from_items,
+    export_session_trajectory, get_verify_job_detail, load_proposal, load_session_trajectory,
+    load_work_field_sources, read_proposal_statuses_paged, record_run_event,
+    record_work_field_source, refresh_verify_job_counters, resolve_verify_job_item_decision,
+    save_tool_artifact, update_verify_job_item_result, PROPOSAL_EVENT_APPLIED,
+    PROPOSAL_EVENT_APPLY_FAILED, PROPOSAL_EVENT_REJECTED, PROPOSAL_EVENT_REVERTED,
 };
 use animeow_core::agent::tools_write::{
-    commit_proposal, commit_proposal_as_auto, create_bulk_bind_proposal,
-    create_tag_mutations_proposal, create_work_mutations_proposal, revert_proposal,
+    commit_proposal, commit_proposal_as_auto, commit_proposals_batch, create_bulk_bind_proposal,
+    create_tag_mutations_proposal, create_work_mutations_proposal, reject_proposal,
+    revert_proposal, revert_proposals_batch,
 };
 use animeow_core::agent::types::{
-    collect_verify_job_bindable_entries, is_proposal_applied_status, is_verify_item_ready_to_bind,
-    normalize_verify_decision, EnabledToolGroups,
+    collect_verify_job_bindable_entries, is_proposal_applied_status, is_verify_item_already_bound,
+    is_verify_item_ready_to_bind, normalize_verify_decision, AgentProposal, EnabledToolGroups,
+    ProposalStatus,
 };
 use animeow_core::repository::query_curator_items;
 use animeow_core::schema::{init_local_db, init_sync_db};
@@ -204,11 +208,11 @@ fn auto_applied_status_invariants_across_details_and_revert() {
     .unwrap();
 
     let applied = commit_proposal_as_auto(&mut sync, &local, &prop.id).unwrap();
-    assert_eq!(applied.proposal.status, "auto_applied");
+    assert_eq!(applied.proposal.status, ProposalStatus::AutoApplied);
     assert!(applied.proposal.can_revert);
 
     let (loaded, _) = load_proposal(&local, &prop.id).unwrap().unwrap();
-    assert_eq!(loaded.status, "auto_applied");
+    assert_eq!(loaded.status, ProposalStatus::AutoApplied);
     assert!(loaded.can_revert);
 
     // 清空 applied_indices_json 模拟无索引记录的兼容行，验证明细仍正确判为 applied
@@ -227,7 +231,7 @@ fn auto_applied_status_invariants_across_details_and_revert() {
 
     // 正常撤销后，主库值与本地来源标记一并恢复
     let reverted = revert_proposal(&mut sync, &local, &prop.id).unwrap();
-    assert_eq!(reverted.proposal.status, "reverted");
+    assert_eq!(reverted.proposal.status, ProposalStatus::Reverted);
     assert!(!reverted.proposal.can_revert);
     assert!(load_work_field_sources(&local, "anime", 301).unwrap().is_empty());
 }
@@ -384,6 +388,161 @@ fn verify_job_decisions_and_bindable_collection_stay_consistent() {
     .unwrap();
     assert_eq!(outcome.valid_count, 2);
     assert!(outcome.proposal.is_some());
+}
+
+#[test]
+fn verify_job_skips_already_bound_items_from_ready_list() {
+    let dir = tempdir().unwrap();
+    let sync = init_sync_db(&dir.path().join("sync.db")).unwrap();
+    let local = init_local_db(&dir.path().join("local.db")).unwrap();
+    let sess = create_session(&local, Some("已绑定过滤回归"), None, Some("curator")).unwrap();
+
+    seed_anime(&sync, 411, "已绑定精确命中番", "2024-01-01", "");
+    sync.execute(
+        "UPDATE animes SET externalSource = 'bangumi', externalId = '999411' WHERE id = 411",
+        [],
+    )
+    .unwrap();
+    seed_anime(&sync, 412, "未绑定精确命中番", "2024-04-01", "");
+
+    let items = query_curator_items(&sync, &local).unwrap();
+    let job = create_verify_job_from_items(&local, &sess.id, "art_bound_filter", "anime", &items)
+        .unwrap();
+
+    update_verify_job_item_result(
+        &local,
+        &job.id,
+        "anime",
+        411,
+        "exact",
+        Some("exact_match"),
+        1.0,
+        Some("999411"),
+        Some("Bound Orig"),
+        &json!([{ "externalId": "999411", "title": "已绑定精确命中番" }]),
+        None,
+    )
+    .unwrap();
+    update_verify_job_item_result(
+        &local,
+        &job.id,
+        "anime",
+        412,
+        "exact",
+        Some("exact_match"),
+        1.0,
+        Some("999412"),
+        Some("Unbound Orig"),
+        &json!([{ "externalId": "999412", "title": "未绑定精确命中番" }]),
+        None,
+    )
+    .unwrap();
+
+    let detail = get_verify_job_detail(&local, &job.id).unwrap().unwrap();
+    let item_411 = detail.items.iter().find(|i| i.work_id == 411).unwrap();
+    let item_412 = detail.items.iter().find(|i| i.work_id == 412).unwrap();
+    assert!(is_verify_item_already_bound(item_411));
+    assert!(!is_verify_item_ready_to_bind(item_411));
+    assert!(!is_verify_item_already_bound(item_412));
+    assert!(is_verify_item_ready_to_bind(item_412));
+
+    let bindings = collect_verify_job_bindable_entries(&detail);
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0]["work_id"], 412);
+    assert_eq!(bindings[0]["external_id"], "999412");
+
+    // 刷新计数后，summary.ready_to_bind_count 必须排除已绑定条目（仅计 1 条），与展开态一致
+    let summary_after = refresh_verify_job_counters(&local, &job.id, None).unwrap();
+    assert_eq!(summary_after.exact_count, 2);
+    assert_eq!(summary_after.ready_to_bind_count, 1);
+
+    // 模拟升级前存量历史任务（ready_to_bind_count IS NULL），get_verify_job_summary 必须惰性回算一致结果
+    local
+        .execute(
+            "UPDATE agent_verify_jobs SET ready_to_bind_count = NULL WHERE id = ?1",
+            [&job.id],
+        )
+        .unwrap();
+    let legacy_summary = animeow_core::agent::storage::get_verify_job_summary(&local, &job.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy_summary.ready_to_bind_count, bindings.len());
+}
+
+#[test]
+fn verify_boundary_filters_already_bound_and_navigates_to_title_align() {
+    let dir = tempdir().unwrap();
+    let sync = init_sync_db(&dir.path().join("sync.db")).unwrap();
+    let local = init_local_db(&dir.path().join("local.db")).unwrap();
+
+    for id in 1..=10 {
+        seed_anime(&sync, id, &format!("已绑定动画{id}"), "2024-01-01", "");
+        sync.execute(
+            "UPDATE animes SET externalSource = 'bangumi', externalId = ?1 WHERE id = ?2",
+            rusqlite::params![format!("{}", 10000 + id), id],
+        )
+        .unwrap();
+    }
+    seed_anime(&sync, 11, "未绑定动画11", "2024-04-01", "");
+    seed_anime(&sync, 12, "未绑定动画12", "2024-07-01", "");
+
+    let items = query_curator_items(&sync, &local).unwrap();
+    let (unbound, skipped) =
+        animeow_core::agent::orchestrator::filter_unbound_bangumi_verify_items(&items, "anime");
+    assert_eq!(skipped, 10);
+    assert_eq!(unbound.len(), 2);
+    assert!(unbound.iter().all(|it| it.external_id.is_none()));
+
+    let bound_only: Vec<_> = items
+        .iter()
+        .filter(|it| it.external_id.is_some())
+        .cloned()
+        .collect();
+    let (unbound_only_bound, skipped_only_bound) =
+        animeow_core::agent::orchestrator::filter_unbound_bangumi_verify_items(
+            &bound_only,
+            "anime",
+        );
+    assert_eq!(skipped_only_bound, 10);
+    assert!(unbound_only_bound.is_empty());
+
+    // 验证 registry.rs 与 prompt.rs 同步收紧，无矛盾描述
+    let schemas = animeow_core::agent::registry::build_stable_tool_schemas(
+        &animeow_core::agent::types::EnabledToolGroups::default(),
+        false,
+        false,
+    );
+    let search_tool = schemas
+        .iter()
+        .find(|s| s["function"]["name"] == "search_remote_catalog")
+        .unwrap();
+    let search_desc = search_tool["function"]["description"].as_str().unwrap();
+    let result_id_desc = search_tool["function"]["parameters"]["properties"]["result_id"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(search_desc.contains("missing_external_source"));
+    assert!(search_desc.contains("title_align"));
+    assert!(result_id_desc.contains("missing_external_source"));
+
+    let sys_prompt = animeow_core::agent::prompt::build_static_system_prompt(
+        &animeow_core::agent::types::AgentPolicyConfig::default(),
+        None,
+        &[],
+        &[],
+        true,
+    );
+    assert!(sys_prompt.contains("missing_external_source"));
+    assert!(sys_prompt.contains("title_align"));
+
+    // 验证 navigate_ui 支持直达标题对齐分区
+    let (res, cmd) = animeow_core::agent::tools_ui::exec_navigate_ui(&json!({
+        "target": "maintenance",
+        "section": "title_align"
+    }))
+    .unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(cmd.payload["target"], "maintenance");
+    assert_eq!(cmd.payload["section"], "title_align");
 }
 
 #[test]
@@ -762,4 +921,293 @@ fn batch_result_id_patch_personal_score_null_clears_and_reverts_cleanly() {
             .map(|(s, _)| s.as_str()),
         Some("user")
     );
+}
+
+#[test]
+fn proposal_lifecycle_events_and_export_cover_all_paths_without_polluting_runs() {
+    let dir = tempdir().unwrap();
+    let mut sync = init_sync_db(&dir.path().join("sync.db")).unwrap();
+    let local = init_local_db(&dir.path().join("local.db")).unwrap();
+    let sess = create_session(&local, Some("提案生命周期轨迹测试"), None, Some("curator")).unwrap();
+
+    seed_anime(&sync, 1001, "作品一", "", "");
+    seed_anime(&sync, 1002, "作品二", "", "");
+    seed_anime(&sync, 1003, "作品三", "", "");
+    seed_anime(&sync, 1004, "作品四", "", "");
+
+    // 模拟 1 轮真实对话推理，作为 total_runs 基线
+    record_run_event(
+        &local,
+        "run_real_001",
+        &sess.id,
+        0,
+        "run_start",
+        "用户发起整理",
+        "ok",
+        0,
+        &json!({"userMessage": "补全日期"}),
+    )
+    .unwrap();
+    record_run_event(
+        &local,
+        "run_real_001",
+        &sess.id,
+        1,
+        "llm_step",
+        "LLM 推理",
+        "ok",
+        120,
+        &json!({"promptTokens": 100, "completionTokens": 40}),
+    )
+    .unwrap();
+    record_run_event(
+        &local,
+        "run_real_001",
+        &sess.id,
+        1,
+        "run_end",
+        "轮次结束",
+        "ok",
+        150,
+        &json!({}),
+    )
+    .unwrap();
+
+    // 1) 部分勾选应用 + 撤销
+    let (prop_partial, _) = create_work_mutations_proposal(
+        &sync,
+        &local,
+        &sess.id,
+        &json!({
+            "title": "部分应用并撤销提案",
+            "operations": [
+                {"action": "update", "kind": "anime", "work_id": 1001, "release_date": "2024-01-01"},
+                {"action": "update", "kind": "anime", "work_id": 1002, "release_date": "2024-02-01"}
+            ]
+        }),
+    )
+    .unwrap();
+    let partial_res = commit_proposal(&mut sync, &local, &prop_partial.id, Some(&[0])).unwrap();
+    assert_eq!(partial_res.applied_count, 1);
+    revert_proposal(&mut sync, &local, &prop_partial.id).unwrap();
+
+    // 2) 执行失败并回滚主库
+    let (prop_fail, _) = create_work_mutations_proposal(
+        &sync,
+        &local,
+        &sess.id,
+        &json!({
+            "title": "冲突失败提案",
+            "operations": [
+                {"action": "update", "kind": "anime", "work_id": 1003, "release_date": "2024-03-01"}
+            ]
+        }),
+    )
+    .unwrap();
+    sync.execute(
+        "UPDATE animes SET airDate = '2025-05-05', updatedAt = 1763600000000 WHERE id = 1003",
+        [],
+    )
+    .unwrap();
+    assert!(commit_proposal(&mut sync, &local, &prop_fail.id, None).is_err());
+
+    // 3) 拒绝提案
+    let (prop_reject, _) = create_work_mutations_proposal(
+        &sync,
+        &local,
+        &sess.id,
+        &json!({
+            "title": "被拒绝的提案",
+            "operations": [
+                {"action": "update", "kind": "anime", "work_id": 1004, "release_date": "2024-04-01"}
+            ]
+        }),
+    )
+    .unwrap();
+    reject_proposal(&local, &prop_reject.id).unwrap();
+
+    // 4) 整项确认生效
+    let (prop_apply, _) = create_work_mutations_proposal(
+        &sync,
+        &local,
+        &sess.id,
+        &json!({
+            "title": "确认生效提案",
+            "operations": [
+                {"action": "update", "kind": "anime", "work_id": 1004, "release_date": "2024-04-01"}
+            ]
+        }),
+    )
+    .unwrap();
+    commit_proposal(&mut sync, &local, &prop_apply.id, None).unwrap();
+
+    // 校验轨迹摘要：total_runs 必须保持为 1，不被提案事件污染
+    let traj = load_session_trajectory(&local, &sess.id).unwrap();
+    assert_eq!(traj.total_runs, 1, "提案生命周期事件不得抬高 total_runs");
+
+    let event_types: Vec<&str> = traj.events.iter().map(|e| e.event_type.as_str()).collect();
+    assert_eq!(
+        event_types
+            .iter()
+            .filter(|&&t| t == PROPOSAL_EVENT_APPLIED)
+            .count(),
+        2,
+        "部分应用与整项应用应各记 1 条 proposal_applied，且撤销后不得删除历史 applied 记录"
+    );
+    assert_eq!(
+        event_types
+            .iter()
+            .filter(|&&t| t == PROPOSAL_EVENT_REVERTED)
+            .count(),
+        1
+    );
+    assert_eq!(
+        event_types
+            .iter()
+            .filter(|&&t| t == PROPOSAL_EVENT_APPLY_FAILED)
+            .count(),
+        1
+    );
+    assert_eq!(
+        event_types
+            .iter()
+            .filter(|&&t| t == PROPOSAL_EVENT_REJECTED)
+            .count(),
+        1
+    );
+    let fail_ev = traj
+        .events
+        .iter()
+        .find(|e| e.event_type == PROPOSAL_EVENT_APPLY_FAILED)
+        .unwrap();
+    assert_eq!(fail_ev.status, "error");
+    assert!(fail_ev.run_id.starts_with("proposal:"));
+
+    // 校验 Markdown 导出包含提案总表与时间线
+    let md = export_session_trajectory(&local, &sess.id, "markdown").unwrap();
+    assert!(md.contains("## 提案状态与执行记录"));
+    assert!(md.contains("部分应用并撤销提案"));
+    assert!(md.contains("冲突失败提案"));
+    assert!(md.contains("被拒绝的提案"));
+    assert!(md.contains("确认生效提案"));
+    assert!(md.contains("1 / 1"));
+    assert!(md.contains("### 提案生命周期"));
+
+    // 校验 JSONL 导出元信息包含 proposals 且 totalRuns == 1
+    let jsonl = export_session_trajectory(&local, &sess.id, "jsonl").unwrap();
+    let first_line = jsonl.lines().next().unwrap();
+    let meta: serde_json::Value = serde_json::from_str(first_line).unwrap();
+    assert_eq!(meta["summary"]["totalRuns"], 1);
+    assert_eq!(meta["proposals"].as_array().unwrap().len(), 4);
+
+    // 模拟升级前历史会话（无 proposal_* 轨迹事件，仅存 agent_proposals）：仍可直接导出提案总表
+    local
+        .execute("DELETE FROM agent_run_events WHERE session_id = ?1", [&sess.id])
+        .unwrap();
+    let md_legacy = export_session_trajectory(&local, &sess.id, "markdown").unwrap();
+    assert!(md_legacy.contains("确认生效提案"));
+
+    // 清空对话后：agent_run_events 与提案均应清理
+    clear_session_messages(&local, &sess.id).unwrap();
+    let after_clear = load_session_trajectory(&local, &sess.id).unwrap();
+    assert!(after_clear.events.is_empty());
+    let md_after_clear = export_session_trajectory(&local, &sess.id, "markdown").unwrap();
+    assert!(md_after_clear.contains("当前会话暂无变更提案记录"));
+}
+
+#[test]
+fn batch_commit_and_revert_record_lifecycle_events_without_polluting_runs() {
+    let dir = tempdir().unwrap();
+    let mut sync = init_sync_db(&dir.path().join("sync.db")).unwrap();
+    let local = init_local_db(&dir.path().join("local.db")).unwrap();
+    let sess = create_session(&local, Some("批量提案轨迹测试"), None, Some("curator")).unwrap();
+
+    seed_anime(&sync, 1101, "批处理甲", "", "");
+    seed_anime(&sync, 1102, "批处理乙", "", "");
+
+    let (p1, _) = create_work_mutations_proposal(
+        &sync,
+        &local,
+        &sess.id,
+        &json!({
+            "title": "批量一",
+            "operations": [{"action": "update", "kind": "anime", "work_id": 1101, "release_date": "2024-06-01"}]
+        }),
+    )
+    .unwrap();
+    let (p2, _) = create_work_mutations_proposal(
+        &sync,
+        &local,
+        &sess.id,
+        &json!({
+            "title": "批量二",
+            "operations": [{"action": "update", "kind": "anime", "work_id": 1102, "release_date": "2024-07-01"}]
+        }),
+    )
+    .unwrap();
+
+    let batch_res = commit_proposals_batch(&mut sync, &local, &[p1.id.clone(), p2.id.clone()], false).unwrap();
+    assert_eq!(batch_res.applied_proposals, 2);
+    let rev_res = revert_proposals_batch(&mut sync, &local, &batch_res.batch_group_id).unwrap();
+    assert_eq!(rev_res.reverted_proposals, 2);
+
+    let traj = load_session_trajectory(&local, &sess.id).unwrap();
+    assert_eq!(traj.total_runs, 0);
+    assert_eq!(
+        traj.events.iter().filter(|e| e.event_type == PROPOSAL_EVENT_APPLIED).count(),
+        2
+    );
+    assert_eq!(
+        traj.events.iter().filter(|e| e.event_type == PROPOSAL_EVENT_REVERTED).count(),
+        2
+    );
+}
+
+#[test]
+fn proposal_status_json_backward_compat_and_dirty_db_fallback() {
+    let dir = tempdir().unwrap();
+    let local = init_local_db(&dir.path().join("local.db")).unwrap();
+    let sess = create_session(&local, Some("状态兼容测试"), None, None).unwrap();
+
+    for (raw, expected) in [
+        ("pending", ProposalStatus::Pending),
+        ("applied", ProposalStatus::Applied),
+        ("auto_applied", ProposalStatus::AutoApplied),
+        ("noop", ProposalStatus::Noop),
+        ("rejected", ProposalStatus::Rejected),
+        ("reverted", ProposalStatus::Reverted),
+        ("unconfirmed", ProposalStatus::Unconfirmed),
+        ("expired", ProposalStatus::Expired),
+    ] {
+        let legacy_json = json!({
+            "id": format!("p_{raw}"),
+            "sessionId": sess.id,
+            "kind": "work_mutations",
+            "title": "兼容测试",
+            "summary": "兼容测试",
+            "status": raw,
+            "ops": [],
+            "diffs": [],
+            "canRevert": expected.is_applied(),
+            "createdAt": "2026-11-25T00:00:00Z",
+            "appliedAt": null
+        });
+        let decoded: AgentProposal = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(decoded.status, expected);
+        let reencoded = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(reencoded["status"], raw);
+    }
+
+    // 模拟历史脏状态字符串落库，验证 load_proposal 不 panic 也不误判为 Pending/Applied
+    local
+        .execute(
+            "INSERT INTO agent_proposals (id, session_id, kind, title, summary, status, ops_json, diff_preview_json, created_at)
+             VALUES ('p_dirty', ?1, 'work_mutations', '脏状态', '脏状态', 'legacy_unknown', '[]', '[]', '2026-11-25T00:00:00Z')",
+            [&sess.id],
+        )
+        .unwrap();
+    let (loaded, _) = load_proposal(&local, "p_dirty").unwrap().unwrap();
+    assert_eq!(loaded.status, ProposalStatus::Unconfirmed);
+    assert!(!loaded.status.is_applied());
+    assert!(!loaded.status.is_pending());
 }

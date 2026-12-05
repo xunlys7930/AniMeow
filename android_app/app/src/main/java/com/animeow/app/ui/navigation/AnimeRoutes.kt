@@ -12,6 +12,7 @@ import com.animeow.app.ui.theme.DetailModule
 import com.animeow.app.ui.anime.EpisodeInfoScreen
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavHostController
+import com.animeow.app.ui.components.LocalAnimeSharedTransitionState
 import com.animeow.app.ui.navigation.appComposable as composable
 
 internal fun NavGraphBuilder.animeRoutes(
@@ -29,10 +30,12 @@ internal fun NavGraphBuilder.animeRoutes(
         arguments = listOf(
             navArgument("animeId") { type = NavType.LongType },
         ),
-    ) {
+    ) { entry ->
+        val detailId = entry.arguments?.getLong("animeId") ?: 0L
         // Opened from the playback history list: leaving the detail must return to that list,
         // so finish this instance instead of falling back to the library tab.
         val detailContext = androidx.compose.ui.platform.LocalContext.current
+        val sharedTransitionState = LocalAnimeSharedTransitionState.current
         fun finishOrNavigateUp() {
             val activity = detailContext as? android.app.Activity
             if (returnToPlaybackHistory && activity != null) activity.finish() else navController.navigateUp()
@@ -49,11 +52,17 @@ internal fun NavGraphBuilder.animeRoutes(
                 onHiddenDetailModulesChanged = onHiddenDetailModulesChanged,
                 onDetailCardStyleSelected = onDetailCardStyleSelected,
                 onManageCharacters = { navController.navigate(CHARACTERS_ROUTE) },
-                onAnimeOpen = { navController.navigate("anime/$it") },
+                onAnimeOpen = {
+                    sharedTransitionState?.clearOrigin(it)
+                    navController.navigate("anime/$it")
+                },
                 onSeriesOpen = { navController.navigate("series/$it") },
                 onTagOpen = { navController.navigate("tags/$it") },
                 onCharacterOpen = { characterId -> navController.navigate("$CHARACTERS_ROUTE?characterId=$characterId") },
                 onOpenLegadoSync = { navController.navigate(LEGADO_SYNC_ROUTE) },
+                onOpenNovelia = { title -> navController.navigate(noveliaRoute(title, detailId)) },
+                onOpenWatchDate = { date -> navController.navigate(calendarWatchDateRoute(date)) },
+                onAskAgent = { kind, animeId -> navController.navigate(agentChatRoute(kind, animeId)) },
             )
         } else {
             AnimeDetailScreen(
@@ -65,11 +74,17 @@ internal fun NavGraphBuilder.animeRoutes(
                 onHiddenDetailModulesChanged = onHiddenDetailModulesChanged,
                 onDetailCardStyleSelected = onDetailCardStyleSelected,
                 onManageCharacters = { navController.navigate(CHARACTERS_ROUTE) },
-                onAnimeOpen = { navController.navigate("anime/$it") },
+                onAnimeOpen = {
+                    sharedTransitionState?.clearOrigin(it)
+                    navController.navigate("anime/$it")
+                },
                 onSeriesOpen = { navController.navigate("series/$it") },
                 onTagOpen = { navController.navigate("tags/$it") },
                   onCharacterOpen = { characterId -> navController.navigate("$CHARACTERS_ROUTE?characterId=$characterId") },
                 onOpenLegadoSync = { navController.navigate(LEGADO_SYNC_ROUTE) },
+                onOpenNovelia = { title -> navController.navigate(noveliaRoute(title, detailId)) },
+                onOpenWatchDate = { date -> navController.navigate(calendarWatchDateRoute(date)) },
+                onAskAgent = { kind, animeId -> navController.navigate(agentChatRoute(kind, animeId)) },
             )
         }
     }
@@ -82,6 +97,8 @@ internal fun NavGraphBuilder.animeRoutes(
     ) { entry ->
         EpisodeInfoScreen(
             onBack = navController::navigateUp,
+            settings = settings,
+            onOpenWatchDate = { date -> navController.navigate(calendarWatchDateRoute(date)) },
             initialEpisode = entry.arguments?.getInt("episode")?.takeIf { it > 0 },
         )
     }

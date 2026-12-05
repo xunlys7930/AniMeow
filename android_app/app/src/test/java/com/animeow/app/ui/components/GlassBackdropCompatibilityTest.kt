@@ -10,6 +10,9 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
@@ -51,6 +54,59 @@ class GlassBackdropCompatibilityTest {
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun android12LiquidSelectionUsesItsSupportedBlurPath() =
         drawGlass(GlassQuality.LIQUID, withBackdrop = true, expectsCapture = true)
+
+    @Test
+    @Config(sdk = [36])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun staticBackdropSourceSkipsRedundantRecordsUntilInvalidationKeyChanges() {
+        Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            var invalidationKey by mutableIntStateOf(1)
+            lateinit var backdrop: GlassBackdrop
+            activity.setContent {
+                CompositionLocalProvider(LocalGlassQuality provides GlassQuality.LIQUID) {
+                    backdrop = rememberGlassBackdrop()
+                    Box {
+                        Box(
+                            Modifier.size(240.dp, 64.dp).glassBackdropSource(
+                                backdrop = backdrop,
+                                staticSource = true,
+                                invalidationKey = invalidationKey,
+                            ),
+                        )
+                        Box(
+                            Modifier.size(240.dp, 64.dp)
+                                .glassBackdropEffect(backdrop, 0.8f, 22, Color.White),
+                        )
+                    }
+                }
+            }
+            controller.visible()
+            val root = activity.window.decorView
+            root.measure(
+                View.MeasureSpec.makeMeasureSpec(480, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY),
+            )
+            root.layout(0, 0, 480, 320)
+            shadowOf(Looper.getMainLooper()).idle()
+            val bitmap = Bitmap.createBitmap(480, 320, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            root.draw(canvas)
+            assertTrue(backdrop.ready)
+            assertEquals(1, backdrop.recordCount)
+
+            // Same size and invalidationKey on second draw should reuse the recorded layer.
+            root.draw(canvas)
+            assertEquals(1, backdrop.recordCount)
+
+            // Changing invalidationKey should trigger re-record on next draw.
+            invalidationKey = 2
+            shadowOf(Looper.getMainLooper()).idle()
+            root.draw(canvas)
+            assertEquals(2, backdrop.recordCount)
+            bitmap.recycle()
+        }
+    }
 
     private fun drawGlass(quality: GlassQuality, withBackdrop: Boolean = false, expectsCapture: Boolean = false) {
         Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->

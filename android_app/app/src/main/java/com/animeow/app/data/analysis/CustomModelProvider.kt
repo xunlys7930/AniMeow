@@ -34,3 +34,18 @@ internal fun customModelProviderFor(endpoint: String): CustomModelProvider {
     return customModelProviders.firstOrNull { it.endpoint.isNotEmpty() && it.endpoint == base }
         ?: customModelProviders.last()
 }
+
+internal fun validateCustomModelApiKey(apiKey: String): String {
+    val clean = apiKey.trim()
+    if (clean.isEmpty()) return ""
+    require(!clean.startsWith("Bearer ", ignoreCase = true)) {
+        "API Key 无需包含 Bearer 前缀，请仅粘贴密钥本身"
+    }
+    require(clean.all { it.code in 0x21..0x7E }) {
+        "API Key 格式不正确：包含中文、空格或换行，可能误粘贴了其他文本，请清空后重新粘贴"
+    }
+    return clean
+}
+
+internal fun isValidCustomModelApiKeyInput(apiKey: String): Boolean =
+    apiKey.isBlank() || runCatching { validateCustomModelApiKey(apiKey) }.isSuccess

@@ -1007,3 +1007,250 @@ fn series_tags_and_characters_management_with_canvas_graph() {
     delete_character(&mut sync_conn, c1).unwrap();
     assert!(list_characters_manage(&sync_conn).unwrap().is_empty());
 }
+
+#[test]
+fn per_item_merge_decisions_and_status_progression_preserve_local_only() {
+    use animeow_core::backup::restore_native_backup_with_decisions;
+    use animeow_core::merger::MergeItemDecision;
+    use animeow_core::studio_features::preview_backup_diff;
+    use std::collections::HashMap;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sync_db_path = tmp.path().join("sync.db");
+    let paths = BackupPaths::from_studio_root(tmp.path());
+
+    // 1. 构造远端（云端）库并导出备份：
+    //    - 作品 A：在看 / 0 集（测试“本机未看 vs 云端在看”且集数为 0 时也能更新）
+    //    - 作品 B：看完 / 12 集 / 评分 90
+    //    - 作品 C：仅云端新增（将被选择跳过）
+    let remote_db_path = tmp.path().join("remote.db");
+    let remote_conn = animeow_core::schema::init_sync_db(&remote_db_path).unwrap();
+    remote_conn
+        .execute(
+            "INSERT INTO animes (id, title, subjectType, status, watchedEpisodes, totalEpisodes, rating)
+             VALUES (1, '作品A', 'anime', '在看', 0, 12, NULL),
+                    (2, '作品B', 'anime', '看完', 12, 12, 90),
+                    (3, '作品C-跳过', 'anime', '想看', 0, 12, NULL)",
+            [],
+        )
+        .unwrap();
+    let remote_zip = tmp.path().join("remote.animeow.zip");
+    export_native_backup(&remote_conn, &remote_zip, &paths, false, false).unwrap();
+
+    // 2. 构造本机库：
+    //    - 作品 A：想看 / 0 集
+    //    - 作品 B：在看 / 5 集 / 评分 80
+    //    - 作品 D：仅本机独有（任何合并操作都不应删除）
+    let mut sync_conn = animeow_core::schema::init_sync_db(&sync_db_path).unwrap();
+    sync_conn
+        .execute(
+            "INSERT INTO animes (id, title, subjectType, status, watchedEpisodes, totalEpisodes, rating)
+             VALUES (10, '作品A', 'anime', '想看', 0, 12, NULL),
+                    (11, '作品B', 'anime', '在看', 5, 12, 80),
+                    (12, '作品D-仅本机', 'anime', '在看', 3, 24, NULL)",
+            [],
+        )
+        .unwrap();
+
+    let diffs = preview_backup_diff(&sync_conn, &remote_zip).unwrap();
+    let diff_a = diffs.iter().find(|d| d.title == "作品A").unwrap();
+    let diff_b = diffs.iter().find(|d| d.title == "作品B").unwrap();
+    let diff_c = diffs.iter().find(|d| d.title == "作品C-跳过").unwrap();
+    assert_eq!(diff_a.diff_type, "changed");
+    assert_eq!(diff_b.diff_type, "changed");
+    assert_eq!(diff_c.diff_type, "only_remote");
+
+    // 3. 逐条决策：作品A 采用云端，作品B 保留本机，作品C 跳过不导入
+    let mut decisions = HashMap::new();
+    decisions.insert(diff_a.item_key.clone(), MergeItemDecision::UseRemote);
+    decisions.insert(diff_b.item_key.clone(), MergeItemDecision::KeepLocal);
+    decisions.insert(diff_c.item_key.clone(), MergeItemDecision::Skip);
+
+    restore_native_backup_with_decisions(
+        &mut sync_conn,
+        &remote_zip,
+        &paths,
+        RestoreSelection::default(),
+        RestoreStrategy::MergeKeepLocal,
+        &decisions,
+    )
+    .unwrap();
+
+    let status_a: String = sync_conn
+        .query_row("SELECT status FROM animes WHERE title = '作品A'", [], |r| r.get(0))
+        .unwrap();
+    let (status_b, eps_b): (String, i64) = sync_conn
+        .query_row(
+            "SELECT status, watchedEpisodes FROM animes WHERE title = '作品B'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let count_c: i64 = sync_conn
+        .query_row(
+            "SELECT COUNT(*) FROM animes WHERE title = '作品C-跳过'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let count_d: i64 = sync_conn
+        .query_row(
+            "SELECT COUNT(*) FROM animes WHERE title = '作品D-仅本机'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    assert_eq!(status_a, "在看", "作品A 应按云端决策更新为在看");
+    assert_eq!((status_b.as_str(), eps_b), ("在看", 5), "作品B 应严格保留本机进度");
+    assert_eq!(count_c, 0, "作品C 应被跳过不导入");
+    assert_eq!(count_d, 1, "仅本机独有的作品D 绝不能被删除");
+
+    // 4. 再次对剩余冲突（作品B）执行“冲突项全用云端并合并”，依然保留作品D（仅本机）
+    let mut second_decisions = HashMap::new();
+    second_decisions.insert(diff_b.item_key.clone(), MergeItemDecision::UseRemote);
+    second_decisions.insert(diff_c.item_key.clone(), MergeItemDecision::Skip);
+    restore_native_backup_with_decisions(
+        &mut sync_conn,
+        &remote_zip,
+        &paths,
+        RestoreSelection::default(),
+        RestoreStrategy::MergeKeepLocal,
+        &second_decisions,
+    )
+    .unwrap();
+
+    let (status_b2, eps_b2): (String, i64) = sync_conn
+        .query_row(
+            "SELECT status, watchedEpisodes FROM animes WHERE title = '作品B'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let count_d2: i64 = sync_conn
+        .query_row(
+            "SELECT COUNT(*) FROM animes WHERE title = '作品D-仅本机'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!((status_b2.as_str(), eps_b2), ("看完", 12));
+    assert_eq!(count_d2, 1, "二次云端优先合并后，本机独有作品D 仍须保留");
+}
+
+#[test]
+fn series_merge_rejects_deleted_target_and_keeps_linked_members() {
+    use animeow_core::studio_features::{batch_assign_series, delete_series, list_series_manage, merge_series};
+
+    let tmp = TempDir::new().unwrap();
+    let mut sync = init_sync_db(&tmp.path().join("sync.db")).unwrap();
+    let game = create_curator_item(&sync, &NewCuratorItemInput {
+        kind: "game".into(),
+        title: "测试游戏".into(),
+        ..Default::default()
+    }).unwrap();
+    batch_assign_series(&mut sync, &[("game".into(), game)], "源系列", Some("原作")).unwrap();
+    let source_id = list_series_manage(&sync).unwrap()[0].id;
+    sync.execute("INSERT INTO series (name) VALUES ('已删除目标')", []).unwrap();
+    let target_id = sync.last_insert_rowid();
+    delete_series(&mut sync, target_id).unwrap();
+
+    let error = merge_series(&mut sync, source_id, target_id).unwrap_err();
+    assert!(error.to_string().contains("目标系列已不存在"));
+    let series = list_series_manage(&sync).unwrap();
+    assert_eq!(series.len(), 1);
+    assert_eq!(series[0].id, source_id);
+    assert_eq!(series[0].members[0].id, game);
+    assert_eq!(series[0].members[0].series_role.as_deref(), Some("原作"));
+}
+
+#[test]
+fn duplicate_merge_rejects_trashed_keep_for_every_carrier() {
+    use animeow_core::companion_ext::soft_delete_curator_item;
+    use animeow_core::repository::query_curator_items;
+    use animeow_core::studio_features::merge_duplicate_group;
+
+    let tmp = TempDir::new().unwrap();
+    let mut sync = init_sync_db(&tmp.path().join("sync.db")).unwrap();
+    let local = init_local_db(&tmp.path().join("local.db")).unwrap();
+    for kind in ["anime", "book", "game", "audio"] {
+        let make = |title: &str| create_curator_item(&sync, &NewCuratorItemInput {
+            kind: kind.into(),
+            title: title.into(),
+            ..Default::default()
+        }).unwrap();
+        let keep = make("已移入回收站");
+        let drop = make("在库条目");
+        soft_delete_curator_item(&sync, kind, keep).unwrap();
+
+        let result = merge_duplicate_group(&mut sync, kind, keep, &[drop]);
+        assert!(result.is_err(), "{kind} accepted a deleted keep item");
+        let items = query_curator_items(&sync, &local).unwrap();
+        assert!(items.iter().any(|item| item.kind == kind && item.id == drop));
+    }
+}
+
+#[test]
+fn duplicate_merge_rejects_a_drop_from_another_carrier_before_writes() {
+    use animeow_core::repository::query_curator_items;
+    use animeow_core::studio_features::merge_duplicate_group;
+
+    let tmp = TempDir::new().unwrap();
+    let mut sync = init_sync_db(&tmp.path().join("sync.db")).unwrap();
+    let local = init_local_db(&tmp.path().join("local.db")).unwrap();
+    let make = |kind: &str, title: &str| create_curator_item(&sync, &NewCuratorItemInput {
+        kind: kind.into(),
+        title: title.into(),
+        ..Default::default()
+    }).unwrap();
+    let keep = make("anime", "保留动画");
+    let allowed_drop = make("anime", "动画重复项");
+    let wrong_drop = make("book", "独立书籍");
+
+    let result = merge_duplicate_group(&mut sync, "anime", keep, &[allowed_drop, wrong_drop]);
+    assert!(result.is_err());
+    let items = query_curator_items(&sync, &local).unwrap();
+    assert!(items.iter().any(|item| item.kind == "anime" && item.id == allowed_drop));
+    assert!(items.iter().any(|item| item.kind == "book" && item.id == wrong_drop));
+}
+
+#[test]
+fn duplicate_merge_accepts_legacy_book_subject_types() {
+    use animeow_core::studio_features::merge_duplicate_group;
+
+    let tmp = TempDir::new().unwrap();
+    let mut sync = init_sync_db(&tmp.path().join("sync.db")).unwrap();
+    sync.execute_batch(
+        "INSERT INTO animes (id, title, subjectType) VALUES
+         (21, '测试书籍保留项', 'manga'), (22, '测试书籍重复项', 'novel');",
+    ).unwrap();
+
+    assert_eq!(merge_duplicate_group(&mut sync, "book", 21, &[22]).unwrap(), 1);
+    let keep_removed: bool = sync.query_row(
+        "SELECT deletedAt IS NOT NULL FROM animes WHERE id = 21", [], |r| r.get(0),
+    ).unwrap();
+    let drop_removed: bool = sync.query_row(
+        "SELECT deletedAt IS NOT NULL FROM animes WHERE id = 22", [], |r| r.get(0),
+    ).unwrap();
+    assert!(!keep_removed);
+    assert!(drop_removed);
+}
+
+#[test]
+fn csv_reimport_skips_existing_audio_without_merging_other_carriers() {
+    use animeow_core::studio_features::import_works_from_csv;
+
+    let tmp = TempDir::new().unwrap();
+    let mut sync = init_sync_db(&tmp.path().join("sync.db")).unwrap();
+    let rows = "载体,标题\n音声,测试同名作品\n";
+    let first = import_works_from_csv(&mut sync, rows).unwrap();
+    assert_eq!(first.imported, 1);
+    let second = import_works_from_csv(&mut sync, "载体,标题\n音声,测试同名作品\n游戏,测试同名作品\n").unwrap();
+    assert_eq!(second.skipped_duplicates, 1);
+    assert_eq!(second.imported, 1);
+    let counts: (i64, i64) = sync.query_row(
+        "SELECT (SELECT COUNT(*) FROM audio_works), (SELECT COUNT(*) FROM games)",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(counts, (1, 1));
+}

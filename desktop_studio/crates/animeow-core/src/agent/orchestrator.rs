@@ -1,47 +1,64 @@
-use crate::agent::llm_client::stream_chat_completion;
-use crate::agent::mcp::{
-    invoke_mcp_tool, test_and_list_mcp_tools, tool_looks_mutating, wrap_untrusted_mcp_output,
+mod assistant_config_dispatch;
+mod catalog_dispatch;
+mod compaction;
+mod library_dispatch;
+mod library_proposal_dispatch;
+mod mcp_dispatch;
+mod memory_dispatch;
+mod online_timeout;
+mod settings_dispatch;
+mod ui_dispatch;
+mod web_dispatch;
+mod work_detail_dispatch;
+mod work_proposal_dispatch;
+
+use catalog_dispatch::{dispatch_discovery_feed, dispatch_remote_catalog};
+use online_timeout::{online_tool_timeout_outcome, prefetched_timeout_outcome, STEP_TOOL_TIMEOUT_SECS};
+pub use catalog_dispatch::filter_unbound_bangumi_verify_items;
+use compaction::{
+    clear_compaction_cooldown, compact_session_context_with_usage, is_compaction_in_cooldown,
+    record_compaction_cooldown,
 };
+pub use compaction::{compact_session_context, finalize_compaction_summary};
+
+use crate::agent::context_budget::{
+    build_soft_budget_reminder, build_soft_step_reminder, build_wrap_up_prompt,
+    prune_oversized_historical_tool_messages, resolve_compaction_keep_turns, WrapUpReason,
+};
+use crate::agent::llm_client::stream_chat_completion;
+use crate::agent::personas::{build_linked_work_anti_spoiler_note, resolve_effective_persona};
 use crate::agent::prompt::{
-    assemble_history_messages, build_static_system_prompt, build_trailing_runtime_reminder,
-    estimate_messages_tokens, estimate_tokens,
+    append_turn_tail_notes, assemble_history_messages, build_static_system_prompt_with_persona,
+    build_trailing_runtime_reminder, estimate_messages_tokens, estimate_tokens,
+    should_apply_assistant_roleplay_anchor, ASSISTANT_ROLEPLAY_RECENCY_ANCHOR,
+    PURE_ROLEPLAY_RECENCY_ANCHOR,
 };
 use crate::agent::providers::{detect_web_search_mode, WebSearchMode};
 use crate::agent::registry::{
-    build_stable_tool_schemas, canonical_call_signature, tool_meta, ARTIFACT_PREVIEW_CHARS,
-    ARTIFACT_SPILL_THRESHOLD_CHARS,
+    build_stable_tool_schemas, canonical_call_signature, is_tool_allowed_in_pure_roleplay,
+    tool_meta, ARTIFACT_PREVIEW_CHARS, ARTIFACT_SPILL_THRESHOLD_CHARS,
 };
 use crate::agent::storage::{
-    append_assistant_version, create_verify_job_from_items, get_policy_config, get_profile,
-    get_session, insert_message, list_mcp_servers, list_memories, list_slash_commands,
-    load_library_result, load_mcp_auth_token, load_profile_api_key, load_proposal,
-    load_session_messages, load_skill_guide, read_proposal_statuses_paged,
-    read_tool_artifact, recall_memories_local_with_tier, record_run_event, save_policy_config,
-    save_session_compaction, save_tool_artifact, save_verify_batch_result,
-    summarize_active_session_handles, summarize_session_runtime_stats, touch_session_usage,
+    append_assistant_version,
+    get_policy_config, get_profile, get_session, insert_message, list_mcp_servers, list_memories,
+    list_slash_commands, load_profile_api_key,
+    load_proposal, load_session_messages, load_skill_guide, read_proposal_statuses_paged,
+    read_tool_artifact, record_run_event,
+    save_tool_artifact,
+    summarize_session_runtime_stats, touch_session_usage,
+    update_session_meta, update_session_title_if_matches,
 };
 use crate::agent::tools_read::{
     build_library_brief_line, compute_cover_baseline_stats, exec_find_external_id_usage,
-    exec_get_discovery_feed, exec_get_library_overview, exec_get_work_detail_with_dir,
-    exec_list_taxonomy, exec_query_app_knowledge, exec_query_library, exec_run_library_diagnostics,
-    exec_search_remote_catalog, filter_library_with_local, library_record_page_with_local,
-    run_verify_job_batch,
-    scan_nonstandard_release_dates, validate_query_library_args, verify_bangumi_batch,
-    verify_bangumi_work, LocalWorkVerifyTarget, BANGUMI_BATCH_MAX_IDS,
+    exec_list_taxonomy, exec_query_app_knowledge, exec_run_library_diagnostics,
+    scan_nonstandard_release_dates,
 };
 use crate::agent::tools_ui::{
-    build_desktop_settings_update, exec_apply_library_filter, exec_focus_canvas, exec_navigate_ui,
-    exec_update_user_memory,
+    exec_apply_library_filter, exec_focus_canvas, exec_navigate_ui,
 };
-use crate::agent::tools_web::{exec_deepseek_fetch_webpage, exec_deepseek_web_search};
 use crate::agent::tools_write::{
-    cancel_pending_proposal, commit_proposal_as_auto, create_bulk_bind_proposal,
-    create_character_mutations_proposal, create_mcp_call_proposal,
-    create_merge_duplicates_proposal, create_migrate_covers_to_remote_proposal,
-    create_rehydrate_metadata_proposal, create_series_mutations_proposal,
-    create_tag_mutations_proposal, create_work_mutations_proposal,
-    enrich_create_args_from_bangumi_with_policy, recover_proposal_writes,
-    should_auto_approve_work_proposal,
+    cancel_pending_proposal,
+    recover_proposal_writes,
 };
 use crate::agent::types::{
     AgentMessage, AgentStreamEnvelope, AgentStreamEvent, DiagnosticError, MemoryChangeEvent,
@@ -58,7 +75,10 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const TURN_TOTAL_TIMEOUT_SECS: u64 = 180;
+const TURN_TOTAL_TIMEOUT_SECS: u64 = 600;
+const TURN_SOFT_WRAP_UP_SECS: u64 = 540;
+const STEP_LLM_TIMEOUT_SECS: u64 = 150;
+const COMPACTION_TIMEOUT_SECS: u64 = 20;
 const CONSECUTIVE_ERROR_CAP: u32 = 3;
 const MAX_PROPOSALS_PER_TURN: usize = 6;
 
@@ -73,12 +93,25 @@ fn classify_error_code(msg: &str) -> &'static str {
         "NOT_FOUND_LOCAL"
     } else if msg.contains("已锁定核实对象") {
         "LOCKED_BY_TARGET"
+    } else if msg.contains("保存核实结果失败") {
+        "VERIFY_RESULT_SAVE_FAILED"
     } else if msg.contains("变更方案数量上限") || msg.contains("已生成一份变更方案") {
         "PROPOSAL_LIMIT_REACHED"
     } else if msg.contains("read_library_page") {
         "WRONG_TOOL"
-    } else if msg.contains("429") || msg.contains("限流") {
+    } else if msg.contains("429") || msg.contains("限流") || msg.contains("较频繁") {
         "RATE_LIMITED"
+    } else if msg.contains("外部资料源连接失败")
+        || msg.contains("无法连接")
+        || msg.contains("检索超时")
+        || msg.contains("timed out")
+        || msg.contains("timeout")
+        || msg.contains("HTTP 502")
+        || msg.contains("HTTP 503")
+        || msg.contains("HTTP 504")
+        || msg.contains("资料服务繁忙")
+    {
+        "NETWORK_ERROR"
     } else if msg.contains("已过期") || msg.contains("已变化") {
         "STALE_REVISION"
     } else if msg.contains("未授权") || msg.contains("权限") {
@@ -219,15 +252,50 @@ pub async fn run_agent_turn<FEmit>(
             .map(|list| list.iter().any(|s| s.enabled))
             .unwrap_or(false);
 
-        let library_brief = if policy.enabled_groups.read {
+        let mut session_meta = get_session(&local, &input.session_id).ok().flatten();
+        let resolved_persona = resolve_effective_persona(
+            &local,
+            &policy,
+            session_meta.as_ref().map(|s| s.persona_id.as_str()),
+        );
+        let allow_read_in_turn = policy.enabled_groups.read
+            && (!resolved_persona.mode.is_pure_roleplay() || resolved_persona.allow_library_read);
+        let library_brief = if allow_read_in_turn {
             build_library_brief_line(&sync, &local)
+        } else if resolved_persona.mode.is_pure_roleplay() {
+            String::new()
         } else {
             "已关闭读取藏品库".into()
         };
-        let context = if policy.enabled_groups.read { input.context_chip.as_ref() } else { None };
-        let trailing_reminder = build_trailing_runtime_reminder(&policy, context, &library_brief);
+        let context = if allow_read_in_turn {
+            input.context_chip.as_ref()
+        } else {
+            None
+        };
+        let mut trailing_reminder = build_trailing_runtime_reminder(&policy, context, &library_brief);
+        if resolved_persona.anti_spoiler_work_lock {
+            if let Some(note) = build_linked_work_anti_spoiler_note(&sync, &resolved_persona) {
+                trailing_reminder.push_str(&format!("\n{note}"));
+            }
+        }
+        if let Some(ref f) = input.attached_file {
+            let sheet_lbl = if f.sheet_name.trim().is_empty() {
+                "默认"
+            } else {
+                f.sheet_name.trim()
+            };
+            trailing_reminder.push_str(&format!(
+                "\n\n[已附加导入文件] file_id: {} | 文件名: {} | 工作表: {} | 总行数: {} | 表头: {}",
+                f.file_id,
+                f.file_name,
+                sheet_lbl,
+                f.total_rows,
+                f.headers.join(", ")
+            ));
+        }
 
-        let (user_msg, history, regen_prior_note) = if let Some(ref regen_mid) = regenerate_id {
+        let (user_msg, history, regen_prior_note, was_untitled, placeholder_title) =
+            if let Some(ref regen_mid) = regenerate_id {
             // 无损重新生成：不插入新 user 消息，截取该 assistant 消息之前的历史上下文重跑
             let all_msgs = load_session_messages(&local, &input.session_id).unwrap_or_default();
             let cutoff = all_msgs
@@ -258,7 +326,7 @@ pub async fn run_agent_turn<FEmit>(
                     continue;
                 }
                 if let Ok(Some((prop, _))) = load_proposal(&local, pid) {
-                    if crate::agent::types::is_proposal_applied_status(&prop.status) {
+                    if prop.status.is_applied() {
                         prior_applied_notes.push(format!(
                             "提案 {}「{}」已执行（{} 项，可撤销）",
                             prop.id,
@@ -290,10 +358,13 @@ pub async fn run_agent_turn<FEmit>(
                     prior_applied_notes.join("；")
                 ))
             };
-            (last_user, history_before, regen_note)
+            (last_user, history_before, regen_note, false, String::new())
         } else {
             // 正常发送：解析可选 `/` 快捷技能指令并追加写入新 user 消息（附带本轮运行态上下文快照以保住跨轮 KV 缓存）
             let mut expanded_prompt = input.user_message.trim().to_string();
+            if expanded_prompt.is_empty() && input.attached_file.is_some() {
+                expanded_prompt = "请帮我整理这份文件并生成分组导入预览。".to_string();
+            }
             if let Some(ref cmd_name) = input.slash_command {
                 if let Some(sc) = slash_commands
                     .iter()
@@ -330,15 +401,68 @@ pub async fn run_agent_turn<FEmit>(
                 runtime_context: Some(trailing_reminder.clone()),
                 stopped: false,
                 web_sources: vec![],
+                attached_file: input.attached_file.clone(),
                 created_at: Utc::now().to_rfc3339(),
             };
-            let _ = insert_message(&local, &user_msg);
-            let _ = touch_session_usage(&local, &input.session_id, Some(&input.user_message), 0, 0);
+            if let Err(err) = insert_message(&local, &user_msg) {
+                eprintln!("[animeow-agent] 写入用户消息失败 ({}): {err}", input.session_id);
+            }
+            let session_title_seed = if !input.user_message.trim().is_empty() {
+                Some(input.user_message.clone())
+            } else {
+                input
+                    .attached_file
+                    .as_ref()
+                    .map(|f| format!("整理「{}」", f.file_name))
+            };
+            let orig_title_before = get_session(&local, &input.session_id)
+                .ok()
+                .flatten()
+                .map(|s| s.title)
+                .unwrap_or_default();
+            let was_untitled = matches!(orig_title_before.as_str(), "新对话" | "文件整理导入");
+            let placeholder_title: String = session_title_seed
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .chars()
+                .take(28)
+                .collect();
+            if let Err(err) = touch_session_usage(
+                &local,
+                &input.session_id,
+                session_title_seed.as_deref(),
+                0,
+                0,
+            ) {
+                eprintln!("[animeow-agent] 更新会话时间失败 ({}): {err}", input.session_id);
+            }
             let history = load_session_messages(&local, &input.session_id).unwrap_or_default();
-            (user_msg, history, None)
+            (user_msg, history, None, was_untitled, placeholder_title)
         };
 
-        let session_meta = get_session(&local, &input.session_id).ok().flatten();
+        if session_meta
+            .as_ref()
+            .and_then(|s| s.profile_id.as_deref())
+            != Some(profile.id.as_str())
+        {
+            match update_session_meta(
+                &local,
+                &input.session_id,
+                None,
+                None,
+                None,
+                None,
+                Some(&profile.id),
+                None,
+            ) {
+                Ok(updated) => session_meta = Some(updated),
+                Err(err) => eprintln!(
+                    "[animeow-agent] 绑定会话模型失败 ({} / {}): {err}",
+                    input.session_id, profile.id
+                ),
+            }
+        }
 
         Ok((
             profile,
@@ -348,10 +472,13 @@ pub async fn run_agent_turn<FEmit>(
             slash_commands,
             has_enabled_mcp,
             session_meta,
+            resolved_persona,
             user_msg,
             history,
             trailing_reminder,
             regen_prior_note,
+            was_untitled,
+            placeholder_title,
         ))
     })();
 
@@ -363,10 +490,13 @@ pub async fn run_agent_turn<FEmit>(
         slash_commands,
         has_enabled_mcp,
         session_meta,
+        resolved_persona,
         user_msg,
-        history,
+        mut history,
         trailing_reminder,
         regen_prior_note,
+        was_untitled_before_turn,
+        placeholder_title,
     ) = match prep {
         Ok(p) => p,
         Err(diag) => {
@@ -388,47 +518,69 @@ pub async fn run_agent_turn<FEmit>(
             } else {
                 payload
             };
-            let _ = record_run_event(&local, &run_id, &input.session_id, step, event_type, &title, status, duration_ms, &payload);
+            if let Err(err) = record_run_event(&local, &run_id, &input.session_id, step, event_type, &title, status, duration_ms, &payload) {
+                eprintln!("[animeow-agent] 记录运行轨迹失败 ({run_id} / {event_type}): {err}");
+            }
         }
     };
 
+    // 纯角色陪伴模式：双层硬隔离（工具表 + 执行入口）默认仅保留记忆工具，
+    // 仅当人设显式开启 allow_library_read 时才额外开放只读查库；禁用写入、界面操控、联网与外部 MCP
+    let mut effective_groups = policy.enabled_groups.clone();
+    if resolved_persona.mode.is_pure_roleplay() {
+        if !resolved_persona.allow_library_read {
+            effective_groups.read = false;
+        }
+        effective_groups.write = false;
+        effective_groups.ui = false;
+        effective_groups.mcp = false;
+        effective_groups.online = false;
+    }
+
     let mut active_groups_vec = Vec::<String>::new();
-    if policy.enabled_groups.read {
+    if effective_groups.read {
         active_groups_vec.push("read".into());
     }
-    if policy.enabled_groups.online {
+    if effective_groups.online {
         active_groups_vec.push("online".into());
     }
-    if policy.enabled_groups.ui {
+    if effective_groups.ui {
         active_groups_vec.push("ui".into());
     }
-    if policy.enabled_groups.write {
+    if effective_groups.write {
         active_groups_vec.push("write".into());
     }
-    if policy.enabled_groups.memory {
+    if effective_groups.memory {
         active_groups_vec.push("memory".into());
     }
-    if policy.enabled_groups.mcp && has_enabled_mcp {
+    if effective_groups.mcp && has_enabled_mcp {
         active_groups_vec.push("mcp".into());
     }
 
-    if regenerate_id.is_none() {
-        send_ev(AgentStreamEvent::Started {
-            user_message: user_msg,
-            active_groups: active_groups_vec.clone(),
-        });
-    }
+    let user_summary_seed = user_msg.content.clone();
+    let attached_name_seed = user_msg.attached_file.as_ref().map(|f| f.file_name.clone());
 
-    let session_persona = session_meta.as_ref().map(|s| s.persona_id.as_str());
-    let static_system_prompt = build_static_system_prompt(
+    send_ev(AgentStreamEvent::Started {
+        user_message: user_msg,
+        active_groups: active_groups_vec.clone(),
+        model_provider: crate::agent::types::AgentConversationProvider {
+            name: profile.name.clone(),
+            provider_id: Some(profile.provider_id.clone()),
+            base_url: profile.base_url.clone(),
+            profile_id: Some(profile.id.clone()),
+        },
+        persona: Some(resolved_persona.to_conversation_persona()),
+    });
+
+    let static_system_prompt = build_static_system_prompt_with_persona(
         &policy,
-        session_persona,
+        &resolved_persona,
         &memories,
         &slash_commands,
         profile.supports_tools,
     );
 
-    let effective_web_mode = if profile.enable_web_search && policy.enabled_groups.online {
+    let effective_web_mode = if profile.enable_web_search && effective_groups.online {
         detect_web_search_mode(&profile.provider_id, &profile.base_url)
     } else {
         WebSearchMode::None
@@ -438,15 +590,24 @@ pub async fn run_agent_turn<FEmit>(
             .as_deref()
             .map(|k| !k.trim().is_empty())
             .unwrap_or(false);
-    let stable_tools_schema = if profile.supports_tools {
+    let mut stable_tools_schema = if profile.supports_tools {
         build_stable_tool_schemas(
-            &policy.enabled_groups,
+            &effective_groups,
             has_enabled_mcp,
             enable_deepseek_web_tools,
         )
     } else {
         vec![]
     };
+    if resolved_persona.mode.is_pure_roleplay() {
+        stable_tools_schema.retain(|t| {
+            t.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .map(|name| is_tool_allowed_in_pure_roleplay(name, resolved_persona.allow_library_read))
+                .unwrap_or(false)
+        });
+    }
 
     let mut rolling_summary = session_meta
         .as_ref()
@@ -465,7 +626,9 @@ pub async fn run_agent_turn<FEmit>(
 
     // 长对话自动滚动摘要压缩：当上下文超过阈值（默认 32k tokens）时自动归档较早轮次
     let turn_started = Instant::now();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(TURN_TOTAL_TIMEOUT_SECS);
+    let turn_started_tokio = tokio::time::Instant::now();
+    let deadline = turn_started_tokio + Duration::from_secs(TURN_TOTAL_TIMEOUT_SECS);
+    let soft_wrap_up_deadline = turn_started_tokio + Duration::from_secs(TURN_SOFT_WRAP_UP_SECS);
     let estimated_ctx_tokens = estimate_messages_tokens(&messages);
     log_traj(
         0,
@@ -476,7 +639,13 @@ pub async fn run_agent_turn<FEmit>(
         json!({
             "model": profile.model,
             "baseUrl": profile.base_url,
-            "persona": session_persona.unwrap_or(&policy.persona_id),
+            "profileId": profile.id,
+            "profileName": profile.name,
+            "providerId": profile.provider_id,
+            "persona": resolved_persona.id,
+            "personaName": resolved_persona.name,
+            "personaMode": resolved_persona.mode.as_str(),
+            "personaFingerprint": resolved_persona.fingerprint,
             "supportsTools": profile.supports_tools,
             "enableWebSearch": profile.enable_web_search,
             "webSearchMode": effective_web_mode.as_str(),
@@ -489,47 +658,220 @@ pub async fn run_agent_turn<FEmit>(
     );
 
     let mut compaction_tokens = 0u64;
-    if regenerate_id.is_none() && estimated_ctx_tokens >= policy.auto_compact_tokens as u64 {
-        let t_comp = Instant::now();
-        let compaction = compact_session_context_with_usage(
-            &handles,
-            &input.session_id,
-            Some(&profile.id),
-            policy.max_history_turns.clamp(4, 16) as usize,
-        );
-        let compacted = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => None,
-            result = tokio::time::timeout_at(deadline, compaction) => result.ok().and_then(|result| result.ok()).flatten(),
-        };
-        if let Some((new_summary, cutoff_id, compacted_cnt, used_tok)) = compacted {
-            compaction_tokens = compaction_tokens.saturating_add(used_tok);
-            rolling_summary = Some(new_summary.clone());
-            compacted_up_to = Some(cutoff_id);
-            log_traj(
-                0,
-                "compaction",
-                &format!("长对话自动整理压缩（归档 {compacted_cnt} 条历史）"),
-                "ok",
-                t_comp.elapsed().as_millis() as u64,
-                json!({
-                    "compactedMessages": compacted_cnt,
-                    "compactionTokens": used_tok,
-                    "triggerTokens": estimated_ctx_tokens,
-                    "threshold": policy.auto_compact_tokens,
-                    "summaryPreview": new_summary.chars().take(400).collect::<String>(),
-                }),
-            );
-            send_ev(AgentStreamEvent::ContextCompacted {
-                summary: new_summary,
-                compacted_messages: compacted_cnt,
-            });
+    let run_prune = |hist: &mut Vec<AgentMessage>, cutoff: Option<&str>, persist: bool| {
+        if persist {
+            match handles.local_db.lock() {
+                Ok(local) => prune_oversized_historical_tool_messages(
+                    Some(&local),
+                    &input.session_id,
+                    hist,
+                    cutoff,
+                    true,
+                ),
+                Err(_) => prune_oversized_historical_tool_messages(
+                    None,
+                    &input.session_id,
+                    hist,
+                    cutoff,
+                    false,
+                ),
+            }
+        } else {
+            prune_oversized_historical_tool_messages(
+                None,
+                &input.session_id,
+                hist,
+                cutoff,
+                false,
+            )
+        }
+    };
+
+    // 第一步先执行 0ms 确定性旧轮次只读工具结果折叠，优先释放上百 KB 冗余 JSON；
+    // 若折叠后已低于阈值，直接跳过耗时的 LLM 滚动压缩并保住近期上下文。
+    if estimated_ctx_tokens >= policy.auto_compact_tokens as u64 {
+        let prune_report = run_prune(&mut history, compacted_up_to.as_deref(), regenerate_id.is_none());
+        if prune_report.pruned_count > 0 {
             messages = assemble_history_messages(
                 &static_system_prompt,
                 rolling_summary.as_deref(),
                 compacted_up_to.as_deref(),
                 &history,
                 &trailing_reminder,
+            );
+            let after_prune_tokens = estimate_messages_tokens(&messages);
+            log_traj(
+                0,
+                "compaction",
+                &format!(
+                    "旧轮次大型只读工具结果自动归档瘦身（折叠 {} 条，释放约 {} 字符）",
+                    prune_report.pruned_count, prune_report.saved_chars
+                ),
+                "ok",
+                0,
+                json!({
+                    "kind": "historical_tool_prune",
+                    "prunedMessages": prune_report.pruned_count,
+                    "persistedMessages": prune_report.persisted_count,
+                    "savedChars": prune_report.saved_chars,
+                    "beforeTokens": estimated_ctx_tokens,
+                    "afterTokens": after_prune_tokens,
+                    "threshold": policy.auto_compact_tokens,
+                }),
+            );
+        }
+    }
+
+    let post_prune_est_tokens = estimate_messages_tokens(&messages);
+    let uncompacted_user_turns = {
+        let start_idx = compacted_up_to
+            .as_deref()
+            .and_then(|cid| history.iter().position(|m| m.id == cid).map(|i| i + 1))
+            .unwrap_or(0);
+        history[start_idx..].iter().filter(|m| m.role == "user").count()
+    };
+    if regenerate_id.is_none() {
+        if let Some(keep_turns) = resolve_compaction_keep_turns(
+            uncompacted_user_turns,
+            policy.max_history_turns as usize,
+            post_prune_est_tokens,
+            policy.auto_compact_tokens as u64,
+        ) {
+            if is_compaction_in_cooldown(&input.session_id, uncompacted_user_turns) {
+                log_traj(
+                    0,
+                    "compaction",
+                    "滚动摘要压缩处于冷却期，已跳过（保留确定性折叠结果）",
+                    "info",
+                    0,
+                    json!({
+                        "kind": "compaction_cooldown_skipped",
+                        "uncompactedUserTurns": uncompacted_user_turns,
+                        "triggerTokens": post_prune_est_tokens,
+                    }),
+                );
+            } else {
+                let t_comp = Instant::now();
+                let compact_deadline =
+                    (tokio::time::Instant::now() + Duration::from_secs(COMPACTION_TIMEOUT_SECS)).min(deadline);
+                let compaction = compact_session_context_with_usage(
+                    &handles,
+                    &input.session_id,
+                    Some(&profile.id),
+                    keep_turns,
+                );
+                let compacted = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    result = tokio::time::timeout_at(compact_deadline, compaction) => match result {
+                        Ok(Ok(v)) => {
+                            if v.is_some() {
+                                clear_compaction_cooldown(&input.session_id);
+                            }
+                            v
+                        }
+                        Ok(Err(err)) => {
+                            record_compaction_cooldown(&input.session_id, uncompacted_user_turns);
+                            eprintln!("[animeow-agent] 自动滚动压缩失败，继续使用当前上下文: {}", err.technical_detail);
+                            log_traj(
+                                0,
+                                "compaction",
+                                "自动滚动压缩失败，已进入冷却期并继续主轮推理",
+                                "warn",
+                                t_comp.elapsed().as_millis() as u64,
+                                json!({
+                                    "kind": "compaction_failed",
+                                    "error": err.technical_detail,
+                                    "triggerTokens": post_prune_est_tokens,
+                                }),
+                            );
+                            None
+                        }
+                        Err(_) => {
+                            record_compaction_cooldown(&input.session_id, uncompacted_user_turns);
+                            eprintln!("[animeow-agent] 自动滚动压缩超过 {COMPACTION_TIMEOUT_SECS}s 已跳过，避免挤占主轮时间");
+                            log_traj(
+                                0,
+                                "compaction",
+                                &format!("自动滚动压缩超时（>{COMPACTION_TIMEOUT_SECS}s），已进入冷却期并跳过"),
+                                "warn",
+                                t_comp.elapsed().as_millis() as u64,
+                                json!({
+                                    "kind": "compaction_timeout",
+                                    "timeoutSecs": COMPACTION_TIMEOUT_SECS,
+                                    "triggerTokens": post_prune_est_tokens,
+                                }),
+                            );
+                            None
+                        }
+                    },
+                };
+                if let Some((new_summary, cutoff_id, compacted_cnt, used_tok)) = compacted {
+                    compaction_tokens = compaction_tokens.saturating_add(used_tok);
+                    rolling_summary = Some(new_summary.clone());
+                    compacted_up_to = Some(cutoff_id);
+                    log_traj(
+                        0,
+                        "compaction",
+                        &format!("长对话自动整理压缩（归档 {compacted_cnt} 条历史）"),
+                        "ok",
+                        t_comp.elapsed().as_millis() as u64,
+                        json!({
+                            "compactedMessages": compacted_cnt,
+                            "compactionTokens": used_tok,
+                            "keepRecentTurns": keep_turns,
+                            "triggerTokens": post_prune_est_tokens,
+                            "threshold": policy.auto_compact_tokens,
+                            "summaryPreview": new_summary.chars().take(400).collect::<String>(),
+                        }),
+                    );
+                    send_ev(AgentStreamEvent::ContextCompacted {
+                        summary: new_summary,
+                        compacted_messages: compacted_cnt,
+                    });
+                    messages = assemble_history_messages(
+                        &static_system_prompt,
+                        rolling_summary.as_deref(),
+                        compacted_up_to.as_deref(),
+                        &history,
+                        &trailing_reminder,
+                    );
+                }
+            }
+        }
+    }
+
+    // 兜底幂等瘦身：若 LLM 压缩后估算上下文仍超阈，再补跑一次确定性折叠。
+    let post_compact_est_tokens = estimate_messages_tokens(&messages);
+    if post_compact_est_tokens >= policy.auto_compact_tokens as u64 {
+        let prune_report = run_prune(&mut history, compacted_up_to.as_deref(), regenerate_id.is_none());
+        if prune_report.pruned_count > 0 {
+            messages = assemble_history_messages(
+                &static_system_prompt,
+                rolling_summary.as_deref(),
+                compacted_up_to.as_deref(),
+                &history,
+                &trailing_reminder,
+            );
+            let after_prune_tokens = estimate_messages_tokens(&messages);
+            log_traj(
+                0,
+                "compaction",
+                &format!(
+                    "旧轮次大型只读工具结果自动归档瘦身（折叠 {} 条，释放约 {} 字符）",
+                    prune_report.pruned_count, prune_report.saved_chars
+                ),
+                "ok",
+                0,
+                json!({
+                    "kind": "historical_tool_prune",
+                    "prunedMessages": prune_report.pruned_count,
+                    "persistedMessages": prune_report.persisted_count,
+                    "savedChars": prune_report.saved_chars,
+                    "beforeTokens": post_compact_est_tokens,
+                    "afterTokens": after_prune_tokens,
+                    "threshold": policy.auto_compact_tokens,
+                }),
             );
         }
     }
@@ -540,7 +882,7 @@ pub async fn run_agent_turn<FEmit>(
     if let Some(ref note) = regen_prior_note {
         tail_notes.push(note.clone());
     }
-    if policy.enabled_groups.read {
+    if effective_groups.read {
         if let Ok(proposals) = current_proposal_statuses(&handles, &input.session_id, None) {
             // 只精简携带仍待确认的提案 + 最近最多 3 条状态变化（已执行/部分执行/已撤销/失败/过期），避免闲聊反复带 10 份完整 JSON
             let mut compact_props = Vec::<Value>::new();
@@ -548,7 +890,7 @@ pub async fn run_agent_turn<FEmit>(
             for p in &proposals {
                 let st = p["status"].as_str().unwrap_or("");
                 let failed = p["lastAttemptFailed"].as_bool().unwrap_or(false);
-                let keep = if st == "pending" || failed {
+                let keep = if st == crate::agent::types::ProposalStatus::Pending.as_str() || failed {
                     true
                 } else if changed_included < 3 {
                     changed_included += 1;
@@ -576,16 +918,13 @@ pub async fn run_agent_turn<FEmit>(
             }
         }
     }
-    // 合并入最后一条 user 消息尾部，避免连续两条 role="user" 触发部分模型兼容问题
-    if !tail_notes.is_empty() {
-        let combined = tail_notes.join("\n");
-        if let Some(last_user_msg) = messages.iter_mut().rev().find(|m| m["role"] == "user") {
-            let prev = last_user_msg["content"].as_str().unwrap_or("").to_string();
-            last_user_msg["content"] = json!(format!("{prev}\n\n{combined}"));
-        } else {
-            messages.push(json!({ "role": "user", "content": combined }));
-        }
+    if resolved_persona.mode.is_pure_roleplay() {
+        tail_notes.push(PURE_ROLEPLAY_RECENCY_ANCHOR.to_string());
+    } else if should_apply_assistant_roleplay_anchor(&resolved_persona, &policy) {
+        tail_notes.push(ASSISTANT_ROLEPLAY_RECENCY_ANCHOR.to_string());
     }
+    // 合并入最后一条 user 消息尾部（仅当轮内存态、绝不落盘），避免连续两条 role="user" 触发兼容问题，同时保住 KV 缓存
+    append_turn_tail_notes(&mut messages, &tail_notes);
 
     let anti_spoiler_active = input
         .context_chip
@@ -603,7 +942,9 @@ pub async fn run_agent_turn<FEmit>(
     let mut seen_call_sigs = HashSet::<String>::new();
     let mut tool_fail_streaks = HashMap::<String, u32>::new();
     let mut disabled_tools_this_turn = HashSet::<String>::new();
-    let mut force_no_tools_next = false;
+    let mut pending_wrap_up: Option<WrapUpReason> = None;
+    let mut soft_budget_warned = false;
+    let mut soft_step_warned = false;
     let mut limited = false;
     let mut used_external_data = false;
     let mut catalog_target = None;
@@ -655,15 +996,19 @@ pub async fn run_agent_turn<FEmit>(
         send_ev(AgentStreamEvent::StepStart { step, max_steps });
 
         // 闸门 ①：收尾步保持稳定 tools 定义与 tool_choice="auto" 不变（保住服务端 KV Prefix-Cache 高命中），
-        // 仅靠末尾收尾指令约束直接总结，并在编排层拦截越界工具调用！
+        // 仅靠末尾单条收尾指令约束直接总结，并在编排层拦截越界工具调用！
         let is_last_step = step == max_steps;
-        let disallow_tools_this_step = is_last_step || force_no_tools_next;
+        if is_last_step && pending_wrap_up.is_none() {
+            limited = true;
+        }
+        let wrap_up_reason = pending_wrap_up.take().or_else(|| is_last_step.then_some(WrapUpReason::MaxSteps));
+        let disallow_tools_this_step = wrap_up_reason.is_some();
         let tools_schema = &stable_tools_schema;
 
-        if disallow_tools_this_step && profile.supports_tools {
+        if let Some(reason) = wrap_up_reason.filter(|_| profile.supports_tools) {
             messages.push(json!({
                 "role": "user",
-                "content": "[系统收尾提示] 工具预算或步数已用尽。请直接回答，说明实际完成的查询范围及未核验项。分别列出已生成的提案和未提交的修改，不把历史回执说成当前状态，不在正文输出工具调用标签。"
+                "content": build_wrap_up_prompt(reason)
             }));
         }
 
@@ -735,7 +1080,9 @@ pub async fn run_agent_turn<FEmit>(
                 });
             },
         );
-        let outcome = tokio::time::timeout_at(deadline, stream).await;
+        let llm_step_deadline =
+            (tokio::time::Instant::now() + Duration::from_secs(STEP_LLM_TIMEOUT_SECS)).min(deadline);
+        let outcome = tokio::time::timeout_at(llm_step_deadline, stream).await;
         if !matches!(&outcome, Ok(Ok(_))) {
             if !streamed_content.is_empty() {
                 if !final_content.is_empty() {
@@ -748,9 +1095,15 @@ pub async fn run_agent_turn<FEmit>(
         let step_out = match outcome {
             Err(_) => {
                 limited = true;
-                final_content.push_str(&format!("\n\n> [超时保护] 等待模型达到本轮时限（{TURN_TOTAL_TIMEOUT_SECS} 秒），结果可能不完整。"));
-                log_traj(step, "guard", &format!("等待模型达到本轮时限（{TURN_TOTAL_TIMEOUT_SECS}s）"), "warn", t_llm.elapsed().as_millis() as u64,
-                    json!({"reason": format!("turn_timeout_{TURN_TOTAL_TIMEOUT_SECS}s"), "timeoutSecs": TURN_TOTAL_TIMEOUT_SECS}));
+                if tokio::time::Instant::now() >= deadline {
+                    final_content.push_str(&format!("\n\n> [超时保护] 等待模型达到本轮时限（{TURN_TOTAL_TIMEOUT_SECS} 秒），结果可能不完整。"));
+                    log_traj(step, "guard", &format!("等待模型达到本轮时限（{TURN_TOTAL_TIMEOUT_SECS}s）"), "warn", t_llm.elapsed().as_millis() as u64,
+                        json!({"reason": format!("turn_timeout_{TURN_TOTAL_TIMEOUT_SECS}s"), "timeoutSecs": TURN_TOTAL_TIMEOUT_SECS}));
+                } else {
+                    final_content.push_str(&format!("\n\n> [超时保护] 单步推理超过 {STEP_LLM_TIMEOUT_SECS} 秒未完成，已停止当前步骤。"));
+                    log_traj(step, "guard", &format!("单步推理超过 {STEP_LLM_TIMEOUT_SECS}s"), "warn", t_llm.elapsed().as_millis() as u64,
+                        json!({"reason": format!("step_llm_timeout_{STEP_LLM_TIMEOUT_SECS}s"), "timeoutSecs": STEP_LLM_TIMEOUT_SECS}));
+                }
                 break;
             }
             Ok(Ok(out)) => out,
@@ -1071,13 +1424,20 @@ pub async fn run_agent_turn<FEmit>(
                     runtime_context: None,
                     stopped: false,
                     web_sources: vec![],
+                    attached_file: None,
                     created_at: Utc::now().to_rfc3339(),
                 };
-                let _ = insert_message(&local, &amsg);
+                if let Err(err) = insert_message(&local, &amsg) {
+                    eprintln!("[animeow-agent] 写入工具调用消息失败 ({}): {err}", input.session_id);
+                }
             }
         }
 
-        for tc in &step_out.tool_calls {
+        let mut prefetched = HashMap::new();
+        let mut step_had_success = false;
+        let mut step_had_non_online_error = false;
+        let mut step_had_online_transient = false;
+        for (index, tc) in step_out.tool_calls.iter().enumerate() {
             if cancel.is_cancelled() {
                 was_cancelled = true;
                 break;
@@ -1094,6 +1454,25 @@ pub async fn run_agent_turn<FEmit>(
             });
 
             let t_tool = Instant::now();
+            if prefetched.is_empty() {
+                let batch = crate::agent::tool_parallel::collect_batch(
+                    &step_out.tool_calls, index, &allowed_tools, &disabled_tools_this_turn,
+                    &seen_call_sigs, catalog_target.is_some(),
+                );
+                if batch.len() > 1 {
+                    let batch_deadline =
+                        (tokio::time::Instant::now() + Duration::from_secs(STEP_TOOL_TIMEOUT_SECS)).min(deadline);
+                    prefetched = crate::agent::tool_parallel::run_batch(
+                        &handles.studio_data_dir, batch, &cancel, batch_deadline,
+                    ).await;
+                    if cancel.is_cancelled() {
+                        was_cancelled = true;
+                        break;
+                    }
+                }
+            }
+            let prefetched_result = prefetched.remove(&index);
+            let prefetched_ms = prefetched_result.as_ref().map(|(ms, _)| *ms);
             let parsed_args: std::result::Result<Value, String> =
                 serde_json::from_str::<Value>(&tc.arguments)
                     .map_err(|e| format!("JSON 参数解析失败：{e}，请检查引号与字段格式后重试"));
@@ -1144,7 +1523,12 @@ pub async fn run_agent_turn<FEmit>(
                                 ),
                                 "拦截重复调用".into(),
                             )
+                        } else if let Some(timeout) =
+                            prefetched_timeout_outcome(prefetched_result.as_ref(), deadline, &mut limited)
+                        {
+                            timeout
                         } else {
+                            let prefetched_value = prefetched_result.and_then(|(_, result)| result);
                             let execution = execute_single_tool(
                                 &handles,
                                 &input,
@@ -1155,9 +1539,12 @@ pub async fn run_agent_turn<FEmit>(
                                 used_external_data,
                                 regenerate_id.is_some(),
                                 anti_spoiler_active,
+                                resolved_persona.mode.is_pure_roleplay(),
+                                resolved_persona.allow_library_read,
                                 &mut catalog_target,
                                 &tc.name,
                                 &args_val,
+                                prefetched_value,
                                 &mut all_ui_actions,
                                 &mut last_settings_undo,
                                 &mut all_memory_events,
@@ -1165,19 +1552,18 @@ pub async fn run_agent_turn<FEmit>(
                                 &mut created_proposal_ids,
                                 &send_ev,
                             );
-                            let outcome = if matches!(group, "online" | "mcp") {
+                            let outcome = if prefetched_ms.is_none() && matches!(group, "online" | "mcp") {
+                                let tool_deadline =
+                                    (tokio::time::Instant::now() + Duration::from_secs(STEP_TOOL_TIMEOUT_SECS)).min(deadline);
                                 tokio::select! {
                                     biased;
                                     _ = cancel.cancelled() => {
                                         was_cancelled = true;
                                         (false, json!({"error":"已停止联网工具。"}).to_string(), "已取消".into())
                                     }
-                                    result = tokio::time::timeout_at(deadline, execution) => match result {
+                                    result = tokio::time::timeout_at(tool_deadline, execution) => match result {
                                         Ok(outcome) => outcome,
-                                        Err(_) => {
-                                            limited = true;
-                                            (false, json!({"error":"联网工具已到达本轮时限。"}).to_string(), "工具超时".into())
-                                        }
+                                        Err(_) => online_tool_timeout_outcome(deadline, &mut limited),
                                     }
                                 }
                             } else {
@@ -1201,20 +1587,33 @@ pub async fn run_agent_turn<FEmit>(
                 used_external_data = true;
             }
 
-            let duration_ms = t_tool.elapsed().as_millis() as u64;
+            let duration_ms = prefetched_ms.unwrap_or_else(|| t_tool.elapsed().as_millis() as u64);
             if tool_ok {
-                total_error_streak = 0;
+                step_had_success = true;
                 tool_fail_streaks.insert(tc.name.clone(), 0);
-            } else if !is_non_circuit_guard_error(&raw_output) {
-                // 参数校验/本地守卫拒绝不触发单工具整轮熔断，避免换参数也调不动
-                total_error_streak += 1;
-                let streak = tool_fail_streaks.entry(tc.name.clone()).or_insert(0);
-                *streak += 1;
-                if *streak >= CONSECUTIVE_ERROR_CAP {
-                    disabled_tools_this_turn.insert(tc.name.clone());
-                }
             } else {
-                total_error_streak += 1;
+                let err_code = serde_json::from_str::<Value>(&raw_output)
+                    .ok()
+                    .and_then(|v| v.get("code").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or_default();
+                let is_online_transient = group == "online"
+                    && matches!(
+                        err_code.as_str(),
+                        "NETWORK_ERROR" | "RATE_LIMITED" | "TOOL_TIMEOUT"
+                    );
+                if is_online_transient {
+                    step_had_online_transient = true;
+                } else {
+                    step_had_non_online_error = true;
+                }
+                if !is_non_circuit_guard_error(&raw_output) || is_online_transient {
+                    // 单工具连续失败达到上限后仅熔断该工具，不直接锁死整轮写提案能力
+                    let streak = tool_fail_streaks.entry(tc.name.clone()).or_insert(0);
+                    *streak += 1;
+                    if *streak >= CONSECUTIVE_ERROR_CAP {
+                        disabled_tools_this_turn.insert(tc.name.clone());
+                    }
+                }
             }
 
             if tool_ok && tc.name == "read_library_page" {
@@ -1308,7 +1707,10 @@ pub async fn run_agent_turn<FEmit>(
             // 仅正常发送轮次将 tool 消息落入历史（无损重生成不破坏原消息顺序）
             if regenerate_id.is_none() {
                 if let Ok(local) = handles.local_db.lock() {
-                    let history_content = if tool_ok && tc.name == "read_tool_artifact" {
+                    let history_content = if tool_ok
+                        && tc.name == "read_tool_artifact"
+                        && final_tool_text.chars().count() > 3_000
+                    {
                         serde_json::from_str::<Value>(&final_tool_text).map(|mut page| {
                             if let Some(fields) = page.as_object_mut() {
                                 fields.remove("content");
@@ -1341,9 +1743,12 @@ pub async fn run_agent_turn<FEmit>(
                         runtime_context: None,
                         stopped: false,
                         web_sources: vec![],
+                        attached_file: None,
                         created_at: Utc::now().to_rfc3339(),
                     };
-                    let _ = insert_message(&local, &tmsg);
+                    if let Err(err) = insert_message(&local, &tmsg) {
+                        eprintln!("[animeow-agent] 写入工具结果消息失败 ({}): {err}", input.session_id);
+                    }
                 }
             }
             if was_cancelled || tokio::time::Instant::now() >= deadline {
@@ -1351,7 +1756,16 @@ pub async fn run_agent_turn<FEmit>(
             }
         }
 
-        // 闸门 ③ & ④：连续错误熔断 / Token 总预算熔断
+        if step_had_success {
+            total_error_streak = 0;
+        } else if step_had_non_online_error {
+            total_error_streak += 1;
+        } else if step_had_online_transient {
+            // 同一步并发多次在线瞬态超时最多按单步记 1 次；且不因单纯联网抖动禁止下一步调用 propose_* 收尾
+            total_error_streak = total_error_streak.saturating_add(1).min(CONSECUTIVE_ERROR_CAP.saturating_sub(1));
+        }
+
+        // 闸门 ③ & ④：连续错误熔断 / Token 总预算熔断 / 步数软提醒（只设原因，统一由下一步开头推送单条收尾提示）
         if total_error_streak >= CONSECUTIVE_ERROR_CAP {
             limited = true;
             log_traj(
@@ -1362,11 +1776,28 @@ pub async fn run_agent_turn<FEmit>(
                 0,
                 json!({ "consecutiveErrors": total_error_streak }),
             );
-            messages.push(json!({
-                "role": "user",
-                "content": "[系统提示] 连续多次工具调用未成功，请停止继续尝试工具，直接向用户说明当前遇到的问题和已查到的信息。"
-            }));
-            force_no_tools_next = true;
+            pending_wrap_up = Some(WrapUpReason::ConsecutiveErrors);
+        }
+
+        if pending_wrap_up.is_none()
+            && tokio::time::Instant::now() >= soft_wrap_up_deadline
+            && tokio::time::Instant::now() < deadline
+        {
+            limited = true;
+            log_traj(
+                step,
+                "guard",
+                &format!("已达本轮软收尾时限（{TURN_SOFT_WRAP_UP_SECS}s），转入总结收尾"),
+                "warn",
+                turn_started.elapsed().as_millis() as u64,
+                json!({
+                    "reason": "turn_soft_wrap_up",
+                    "elapsedSecs": turn_started.elapsed().as_secs(),
+                    "softSecs": TURN_SOFT_WRAP_UP_SECS,
+                    "timeoutSecs": TURN_TOTAL_TIMEOUT_SECS,
+                }),
+            );
+            pending_wrap_up = Some(WrapUpReason::TurnTimeout);
         }
 
         let budget_tokens = acc_prompt_tokens.saturating_sub(acc_cached_tokens).saturating_add(acc_completion_tokens);
@@ -1384,11 +1815,56 @@ pub async fn run_agent_turn<FEmit>(
                     "budget": max_turn_tokens,
                 }),
             );
+            if pending_wrap_up.is_none() {
+                pending_wrap_up = Some(WrapUpReason::TokenBudget);
+            }
+        } else if !soft_budget_warned
+            && pending_wrap_up.is_none()
+            && profile.supports_tools
+            && step + 1 < max_steps
+            && budget_tokens.saturating_mul(5) >= max_turn_tokens.saturating_mul(4)
+        {
+            soft_budget_warned = true;
+            log_traj(
+                step,
+                "guard",
+                "单轮 Token 预算已使用 80%，注入软收尾提醒",
+                "info",
+                0,
+                json!({
+                    "accumulatedTokens": budget_tokens,
+                    "cachedInputTokens": acc_cached_tokens,
+                    "budget": max_turn_tokens,
+                }),
+            );
             messages.push(json!({
                 "role": "user",
-                "content": "[系统提示] 本轮已达到未缓存输入与输出 Token 预算。保留已取得的结果，说明尚未核验或提交的事项。"
+                "content": build_soft_budget_reminder(budget_tokens, max_turn_tokens),
             }));
-            force_no_tools_next = true;
+        }
+
+        if !soft_step_warned
+            && pending_wrap_up.is_none()
+            && profile.supports_tools
+            && max_steps >= 4
+            && step + 2 == max_steps
+        {
+            soft_step_warned = true;
+            log_traj(
+                step,
+                "guard",
+                "本轮剩余最后 1 个工具步，注入步数软收尾提醒",
+                "info",
+                0,
+                json!({
+                    "step": step,
+                    "maxSteps": max_steps,
+                }),
+            );
+            messages.push(json!({
+                "role": "user",
+                "content": build_soft_step_reminder(step, max_steps),
+            }));
         }
     }
 
@@ -1438,13 +1914,15 @@ pub async fn run_agent_turn<FEmit>(
     if let Some(ref u) = final_usage {
         send_ev(AgentStreamEvent::Usage { usage: u.clone() });
         if let Ok(local) = handles.local_db.lock() {
-            let _ = touch_session_usage(
+            if let Err(err) = touch_session_usage(
                 &local,
                 &input.session_id,
                 None,
                 u.prompt_tokens,
                 u.completion_tokens,
-            );
+            ) {
+                eprintln!("[animeow-agent] 累计会话 Token 用量失败 ({}): {err}", input.session_id);
+            }
         }
     }
 
@@ -1486,171 +1964,117 @@ pub async fn run_agent_turn<FEmit>(
         runtime_context: None,
         stopped: was_cancelled,
         web_sources: vec![],
+        attached_file: None,
         created_at: Utc::now().to_rfc3339(),
     });
+
+    let assistant_summary_seed = assistant_msg.content.clone();
 
     send_ev(AgentStreamEvent::Done {
         assistant_message: assistant_msg,
         cancelled: was_cancelled,
     });
+
+    if !was_cancelled
+        && regenerate_id.is_none()
+        && was_untitled_before_turn
+        && !assistant_summary_seed.trim().is_empty()
+    {
+        let handles_bg = handles.clone();
+        let run_id_bg = run_id.clone();
+        let session_id_bg = input.session_id.clone();
+        let base_url_bg = profile.base_url.clone();
+        let api_key_bg = api_key.clone();
+        let model_bg = profile.model.clone();
+        let placeholder_bg = placeholder_title.clone();
+        let emit_bg = emit;
+        tokio::spawn(async move {
+            let user_clip: String = user_summary_seed.chars().take(400).collect();
+            let assistant_clip: String = assistant_summary_seed.chars().take(400).collect();
+            let file_note = attached_name_seed
+                .map(|n| format!("\n附加文件：{n}"))
+                .unwrap_or_default();
+            let title_messages = vec![
+                json!({
+                    "role": "system",
+                    "content": "你是对话标题概括助手。请根据用户的第一轮提问和助手回复，提炼一个简洁、准确、自然的中文对话标题。要求：4到16个汉字；只输出标题正文，不要加引号、多余标点、前缀（如“标题：”）、解释或 Emoji。"
+                }),
+                json!({
+                    "role": "user",
+                    "content": format!("用户提问：{user_clip}{file_note}\n\n助手回复：{assistant_clip}")
+                }),
+            ];
+            let bg_cancel = CancellationToken::new();
+            let res = tokio::time::timeout(
+                Duration::from_secs(15),
+                stream_chat_completion(
+                    &base_url_bg,
+                    api_key_bg.as_deref(),
+                    &model_bg,
+                    0.2,
+                    &title_messages,
+                    None,
+                    None,
+                    WebSearchMode::None,
+                    &bg_cancel,
+                    |_| {},
+                    |_| {},
+                ),
+            )
+            .await;
+            if let Ok(Ok(out)) = res {
+                if let Some(clean_title) = sanitize_generated_session_title(&out.content) {
+                    let updated = handles_bg
+                        .local_db
+                        .lock()
+                        .ok()
+                        .and_then(|local| {
+                            update_session_title_if_matches(
+                                &local,
+                                &session_id_bg,
+                                &["新对话", "文件整理导入", placeholder_bg.as_str()],
+                                &clean_title,
+                            )
+                            .ok()
+                        })
+                        .unwrap_or(false);
+                    if updated {
+                        emit_bg(AgentStreamEnvelope {
+                            run_id: run_id_bg,
+                            session_id: session_id_bg.clone(),
+                            event: AgentStreamEvent::SessionTitleUpdated {
+                                session_id: session_id_bg,
+                                title: clean_title,
+                            },
+                        });
+                    }
+                }
+            }
+        });
+    }
 }
 
-/// 长对话自动/手动滚动摘要压缩
-pub async fn compact_session_context(
-    handles: &AgentRuntimeHandles,
-    session_id: &str,
-    profile_id: Option<&str>,
-    keep_recent_turns: usize,
-) -> std::result::Result<Option<(String, String, usize)>, DiagnosticError> {
-    Ok(
-        compact_session_context_with_usage(handles, session_id, profile_id, keep_recent_turns)
-            .await?
-            .map(|(s, c, n, _)| (s, c, n)),
-    )
-}
-
-async fn compact_session_context_with_usage(
-    handles: &AgentRuntimeHandles,
-    session_id: &str,
-    profile_id: Option<&str>,
-    keep_recent_turns: usize,
-) -> std::result::Result<Option<(String, String, usize, u64)>, DiagnosticError> {
-    let (profile, api_key, prev_summary, to_compact, cutoff_id) = {
-        let local = handles.local_db.lock().map_err(|_| DiagnosticError {
-            code: "LOCK_ERROR".into(),
-            title: "本地锁异常".into(),
-            explanation: "压缩上下文时读取本地数据库失败".into(),
-            suggestion: "请稍后重试".into(),
-            quick_fix: None,
-            suggested_base_url: None,
-            technical_detail: "local_db lock failed".into(),
-        })?;
-        let profile = get_profile(&local, &handles.studio_data_dir, profile_id)
-            .ok()
-            .flatten()
-            .ok_or_else(|| DiagnosticError {
-                code: "NO_PROFILE".into(),
-                title: "尚未配置模型".into(),
-                explanation: "整理压缩上文需要调用你配置的模型".into(),
-                suggestion: "请先完成模型接入配置".into(),
-                quick_fix: Some("open_config".into()),
-                suggested_base_url: None,
-                technical_detail: "no profile".into(),
-            })?;
-        let api_key = load_profile_api_key(&handles.studio_data_dir, &profile.id)
-            .ok()
-            .flatten();
-        let sess = get_session(&local, session_id).ok().flatten();
-        let prev_summary = sess.as_ref().and_then(|s| s.rolling_summary.clone());
-        let prev_cutoff = sess.as_ref().and_then(|s| s.compacted_up_to_msg_id.clone());
-        let history = load_session_messages(&local, session_id).unwrap_or_default();
-
-        let start_idx = prev_cutoff
-            .as_deref()
-            .and_then(|cid| history.iter().position(|m| m.id == cid).map(|i| i + 1))
-            .unwrap_or(0);
-        let uncompacted = &history[start_idx..];
-        let user_indices: Vec<usize> = uncompacted
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.role == "user")
-            .map(|(i, _)| i)
-            .collect();
-
-        let keep = keep_recent_turns.max(2);
-        if user_indices.len() <= keep {
-            return Ok(None);
-        }
-        let split_at = user_indices[user_indices.len() - keep];
-        if split_at == 0 {
-            return Ok(None);
-        }
-        let older_slice: Vec<AgentMessage> = uncompacted[..split_at].to_vec();
-        let cutoff_id = older_slice.last().map(|m| m.id.clone()).unwrap_or_default();
-        (profile, api_key, prev_summary, older_slice, cutoff_id)
-    };
-
-    if cutoff_id.is_empty() || to_compact.is_empty() {
-        return Ok(None);
-    }
-
-    let mut transcript = String::new();
-    for m in &to_compact {
-        match m.role.as_str() {
-            "user" => {
-                transcript.push_str("用户：");
-                transcript.push_str(&m.content.chars().take(600).collect::<String>());
-                transcript.push('\n');
-            }
-            "assistant" => {
-                transcript.push_str("助手：");
-                transcript.push_str(&m.content.chars().take(800).collect::<String>());
-                transcript.push('\n');
-            }
-            _ => {}
+pub fn sanitize_generated_session_title(raw: &str) -> Option<String> {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let mut s = first_line.to_string();
+    for prefix in ["标题：", "标题:", "对话标题：", "对话标题:", "Title:", "title:"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim().to_string();
+            break;
         }
     }
-
-    let mut prompt = String::from(
-        "请把以下较早对话压缩为一份高信息密度、结构化的简体中文「滚动上下文摘要」（不超过 500 字），供后续长对话无缝衔接：\n\
-         必须保留：1) 讨论过的具体作品名/ID/集数进度与防剧透边界；2) 用户的明确偏好、观点与已达成的整理决定；3) 尚未完成的待办问题。不要废话。\n",
-    );
-    if let Some(prev) = prev_summary.as_deref().filter(|s| !s.trim().is_empty()) {
-        prompt.push_str("\n【已有前序摘要（请合并更新，不要丢失关键信息）】\n");
-        prompt.push_str(prev);
-        prompt.push('\n');
+    let trim_chars: &[char] = &[
+        '"', '\'', '“', '”', '‘', '’', '「', '」', '《', '》', '【', '】', '`', '*', '。', '.', '！', '!',
+    ];
+    let cleaned = s.trim_matches(trim_chars).trim();
+    if cleaned.chars().count() < 2 {
+        return None;
     }
-    prompt.push_str("\n【新增待归档对话】\n");
-    prompt.push_str(&transcript);
-
-    let req_msgs = vec![json!({ "role": "user", "content": prompt })];
-    let cancel = CancellationToken::new();
-    let out = stream_chat_completion(
-        &profile.base_url,
-        api_key.as_deref(),
-        &profile.model,
-        0.2,
-        &req_msgs,
-        None,
-        None,
-        WebSearchMode::None,
-        &cancel,
-        |_| {},
-        |_| {},
-    )
-    .await?;
-
-    let mut summary = out.content.trim().to_string();
-    if summary.is_empty() {
-        return Ok(None);
-    }
-
-    if let Ok(local) = handles.local_db.lock() {
-        // 长聊压缩后结构化接回本地活跃清单、核实任务和待确认提案句柄，不再因丢弃 tool 消息而失忆
-        if let Ok(Some(handles_block)) = summarize_active_session_handles(&local, session_id) {
-            if !summary.contains("【本地活跃任务与句柄") {
-                summary.push_str("\n\n");
-                summary.push_str(&handles_block);
-            }
-        }
-        let _ = save_session_compaction(&local, session_id, &summary, &cutoff_id);
-        if let Some(ref u) = out.usage {
-            let _ = touch_session_usage(
-                &local,
-                session_id,
-                None,
-                u.prompt_tokens,
-                u.completion_tokens,
-            );
-        }
-    }
-
-    let used_tokens = out
-        .usage
-        .as_ref()
-        .map(|u| u.total_tokens)
-        .unwrap_or_else(|| estimate_tokens(&prompt) + estimate_tokens(&summary));
-    Ok(Some((summary, cutoff_id, to_compact.len(), used_tokens)))
+    let final_title: String = cleaned.chars().take(22).collect();
+    Some(final_title)
 }
 
 fn current_proposal_statuses(handles: &AgentRuntimeHandles, session_id: &str, id: Option<&str>) -> crate::Result<Vec<Value>> {
@@ -1683,9 +2107,12 @@ async fn execute_single_tool<FEmit>(
     used_external_data: bool,
     is_regenerate: bool,
     anti_spoiler_active: bool,
+    pure_roleplay_mode: bool,
+    pure_roleplay_allow_read: bool,
     catalog_target: &mut Option<(String, i64)>,
     tool_name: &str,
     args: &Value,
+    prefetched: Option<crate::Result<Value>>,
     all_ui_actions: &mut Vec<UiActionCommand>,
     last_settings_undo: &mut Option<SettingsUndoRecord>,
     all_memory_events: &mut Vec<MemoryChangeEvent>,
@@ -1696,6 +2123,19 @@ async fn execute_single_tool<FEmit>(
 where
     FEmit: Fn(AgentStreamEvent),
 {
+    if pure_roleplay_mode && !is_tool_allowed_in_pure_roleplay(tool_name, pure_roleplay_allow_read) {
+        let msg = if pure_roleplay_allow_read {
+            "当前人设处于「纯角色陪伴模式」，仅开放只读查库与记忆读取/更新工具。"
+        } else {
+            "当前人设处于「纯角色陪伴模式」，默认仅开放记忆读取与更新工具。"
+        };
+        return (
+            false,
+            tool_error_json("PURE_ROLEPLAY_RESTRICTED", msg),
+            "纯扮演模式已拦截操作".into(),
+        );
+    }
+
     match tool_name {
         "get_proposal_status" => {
             let id = args.get("proposal_id").and_then(Value::as_str);
@@ -1717,24 +2157,7 @@ where
             format_json_result(res, "已读取会话运行与缓存统计")
         }
         "read_library_page" => {
-            let result = (|| {
-                let id = args["result_id"].as_str().unwrap_or_default();
-                let offset = args["offset"].as_u64().unwrap_or(0) as usize;
-                let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 30) as usize;
-                let local = handles.local_db.lock()
-                    .map_err(|_| crate::StudioError::InvalidInput("暂时无法读取藏品清单。".into()))?;
-                let items = load_library_result(&local, id, Some(&input.session_id))?;
-                let mut page = library_record_page_with_local(
-                    Some(&local),
-                    items.iter(),
-                    items.len(),
-                    offset,
-                    limit,
-                );
-                page["resultId"] = json!(id);
-                Ok(page)
-            })();
-            format_json_result(result, "已读取藏品清单中的作品记录")
+            library_dispatch::dispatch_library_page(handles, &input.session_id, args)
         }
         "read_tool_artifact" => {
             let res = (|| {
@@ -1758,12 +2181,16 @@ where
                         "该 ID（{aid}）是本地藏品清单快照，不能用 read_tool_artifact 字符回读；请改用 read_library_page(result_id=\"{aid}\", offset=0, limit=30) 按作品记录翻页。"
                     )));
                 }
-                let allowed = match tool_meta(&source).1 {
-                    "read" => policy.enabled_groups.read,
-                    "online" => policy.enabled_groups.online,
-                    "mcp" => policy.enabled_groups.mcp,
-                    "memory" => policy.enabled_groups.memory,
-                    _ => false,
+                let allowed = if matches!(source.as_str(), "compacted_history" | "user_input") {
+                    true
+                } else {
+                    match tool_meta(&source).1 {
+                        "read" => policy.enabled_groups.read,
+                        "online" => policy.enabled_groups.online,
+                        "mcp" => policy.enabled_groups.mcp,
+                        "memory" => policy.enabled_groups.memory,
+                        _ => false,
+                    }
                 };
                 if !allowed {
                     return Err(crate::StudioError::InvalidInput("当前对话未授权读取这份记录。".into()));
@@ -1794,391 +2221,29 @@ where
             format_json_result(res, "已加载追番技能规程")
         }
         "recall_memories" => {
-            let res: crate::Result<Value> = (|| {
-                let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                let cat = args.get("category").and_then(|v| v.as_str());
-                let tier = args.get("tier").and_then(|v| v.as_str());
-                let match_mode = args.get("match_mode").and_then(|v| v.as_str()).unwrap_or("and");
-                let local = handles
-                    .local_db
-                    .lock()
-                    .map_err(|_| crate::StudioError::InvalidInput("local_db 锁异常".into()))?;
-                let hits = recall_memories_local_with_tier(&local, query, cat, tier, match_mode)?;
-                Ok(json!({
-                    "count": hits.len(),
-                    "tier": tier.unwrap_or("all"),
-                    "matchMode": match_mode,
-                    "memories": hits.into_iter().map(|m| json!({
-                        "id": m.id,
-                        "category": m.category,
-                        "tier": m.tier,
-                        "content": m.content,
-                    })).collect::<Vec<_>>(),
-                }))
-            })();
-            match res {
-                Ok(v) => {
-                    let cnt = v.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
-                    (true, v.to_string(), format!("召回 {cnt} 条记忆"))
-                }
-                Err(e) => (false, json!({ "error": e.to_string() }).to_string(), e.to_string()),
-            }
+            memory_dispatch::dispatch_recall(&handles.local_db, args)
         }
-        "mcp_list_tools" => {
-            // 纯异步发现外部 MCP 工具（绝不持有 DB 锁期间 await）
-            let target_server = args
-                .get("server_name")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-
-            let servers_with_tokens: Vec<_> = {
-                let Ok(local) = handles.local_db.lock() else {
-                    return (false, json!({ "error": "local_db 锁异常" }).to_string(), "锁异常".into());
-                };
-                let all = list_mcp_servers(&local, &handles.studio_data_dir).unwrap_or_default();
-                all.into_iter()
-                    .filter(|s| s.enabled)
-                    .filter(|s| target_server.as_deref().map(|n| n == s.name).unwrap_or(true))
-                    .map(|s| {
-                        let tok = load_mcp_auth_token(&handles.studio_data_dir, &s.id)
-                            .ok()
-                            .flatten();
-                        (s, tok)
-                    })
-                    .collect()
-            };
-
-            if servers_with_tokens.is_empty() {
-                return (
-                    true,
-                    json!({ "servers": [], "note": "当前没有已启用的 MCP Server" }).to_string(),
-                    "无已启用 MCP".into(),
-                );
-            }
-
-            let mut out_servers = Vec::new();
-            let mut total_tools = 0usize;
-            for (srv, tok) in servers_with_tokens {
-                let res = test_and_list_mcp_tools(&srv, tok.as_deref()).await;
-                let active_tools: Vec<Value> = res
-                    .tools
-                    .into_iter()
-                    .filter(|t| !t.disabled)
-                    .map(|t| {
-                        total_tools += 1;
-                        json!({
-                            "name": t.name,
-                            "description": t.description,
-                            "requiresConfirm": t.requires_confirm,
-                            "inputSchema": t.input_schema,
-                        })
-                    })
-                    .collect();
-                out_servers.push(json!({
-                    "serverName": srv.name,
-                    "ok": res.ok,
-                    "error": res.error,
-                    "tools": active_tools,
-                }));
-            }
-            (
-                true,
-                json!({ "totalTools": total_tools, "servers": out_servers }).to_string(),
-                format!("发现 {total_tools} 个外部 MCP 工具"),
-            )
-        }
+        "mcp_list_tools" => mcp_dispatch::dispatch_mcp_list(handles, args).await,
         "mcp_call_tool" => {
-            let server_name = args
-                .get("server_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let mcp_tool = args
-                .get("tool_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let mcp_args = args
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-
-            let server_opt = {
-                let Ok(local) = handles.local_db.lock() else {
-                    return (false, json!({ "error": "local_db 锁异常" }).to_string(), "锁异常".into());
-                };
-                list_mcp_servers(&local, &handles.studio_data_dir)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|s| s.name == server_name && s.enabled)
-                    .map(|s| {
-                        let tok = load_mcp_auth_token(&handles.studio_data_dir, &s.id)
-                            .ok()
-                            .flatten();
-                        (s, tok)
-                    })
-            };
-
-            let Some((server, auth_token)) = server_opt else {
-                return (
-                    false,
-                    json!({ "error": format!("MCP 服务 `{server_name}` 不存在或未启用") }).to_string(),
-                    "MCP 未启用".into(),
-                );
-            };
-            if server.disabled_tools.iter().any(|d| d == &mcp_tool) {
-                return (
-                    false,
-                    json!({ "error": format!("工具 `{mcp_tool}` 已被用户禁用") }).to_string(),
-                    "工具已禁用".into(),
-                );
-            }
-
-            let needs_confirm = server.require_confirm_tools.iter().any(|c| c == &mcp_tool)
-                || tool_looks_mutating(&mcp_tool, "")
-                || policy.trust_mode == "strict"
-                || used_external_data;
-
-            if needs_confirm {
-                if created_proposal_ids.len() >= MAX_PROPOSALS_PER_TURN {
-                    return (
-                        false,
-                        tool_error_json(
-                            "PROPOSAL_LIMIT_REACHED",
-                            format!("本轮已达变更方案数量上限（{MAX_PROPOSALS_PER_TURN} 份）。"),
-                        ),
-                        "已达本轮方案上限".into(),
-                    );
-                }
-                let prop_res = (|| {
-                    let local = handles
-                        .local_db
-                        .lock()
-                        .map_err(|_| crate::StudioError::InvalidInput("local_db 锁异常".into()))?;
-                    create_mcp_call_proposal(
-                        &local,
-                        &input.session_id,
-                        &server.name,
-                        &mcp_tool,
-                        &mcp_args,
-                    )
-                })();
-                match prop_res {
-                    Ok(proposal) => {
-                        push_unique_proposal(created_proposal_ids, proposal.id.clone());
-                        send_ev(AgentStreamEvent::ProposalCreated {
-                            proposal: proposal.clone(),
-                        });
-                        return (
-                            true,
-                            json!({
-                                "status": "pending_user_confirmation",
-                                "proposalId": proposal.id,
-                                "note": "该外部 MCP 工具需要用户确认，已生成审批卡片等待点击确认"
-                            })
-                            .to_string(),
-                            format!("外部 MCP `{mcp_tool}` 待确认"),
-                        );
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        return (false, tool_error_json(classify_error_code(&msg), msg.clone()), msg);
-                    }
-                }
-            }
-
-            // 只读外部 MCP 工具：异步执行 + 不可信隔离标签包裹
-            match invoke_mcp_tool(&server, auth_token.as_deref(), &mcp_tool, &mcp_args).await {
-                Ok(raw_text) => {
-                    let wrapped = wrap_untrusted_mcp_output(&server.name, &mcp_tool, &raw_text);
-                    (true, wrapped, format!("MCP `{mcp_tool}` 已返回"))
-                }
-                Err(e) => (false, json!({ "error": e.to_string() }).to_string(), e.to_string()),
-            }
+            mcp_dispatch::dispatch_mcp_call(
+                handles,
+                &input.session_id,
+                policy.trust_mode == "strict",
+                used_external_data,
+                args,
+                created_proposal_ids,
+                send_ev,
+            )
+            .await
         }
         "get_library_overview" => {
-            let res = (|| {
-                let sync = handles
-                    .sync_db
-                    .lock()
-                    .map_err(|_| crate::StudioError::InvalidInput("sync_db 锁异常".into()))?;
-                let local = handles
-                    .local_db
-                    .lock()
-                    .map_err(|_| crate::StudioError::InvalidInput("local_db 锁异常".into()))?;
-                exec_get_library_overview(&sync, &local)
-            })();
-            format_json_result(res, "已读取藏品库概况")
+            library_dispatch::dispatch_library_overview(handles)
         }
         "query_library" => {
-            let res = (|| {
-                let sync = handles
-                    .sync_db
-                    .lock()
-                    .map_err(|_| crate::StudioError::InvalidInput("sync_db 锁异常".into()))?;
-                let local = handles
-                    .local_db
-                    .lock()
-                    .map_err(|_| crate::StudioError::InvalidInput("local_db 锁异常".into()))?;
-                let limit = args.get("limit").and_then(Value::as_u64);
-                if args.get("keywords").is_none()
-                    && (args.get("complete").and_then(Value::as_bool) == Some(true)
-                        || limit.is_some_and(|n| n > 30))
-                {
-                    validate_query_library_args(args)?;
-                    if limit == Some(0) || args.get("offset").and_then(Value::as_u64).unwrap_or(0) != 0 {
-                        return Err(crate::StudioError::InvalidInput("本地清单从首条开始生成，条数应大于零或省略。".into()));
-                    }
-                    let items = crate::repository::query_curator_items(&sync, &local)?;
-                    let mut matches = filter_library_with_local(&sync, Some(&local), &items, args);
-                    let total = matches.len();
-                    matches.truncate(limit.unwrap_or(u64::MAX).try_into().unwrap_or(usize::MAX));
-                    let count = matches.len();
-                    let (id, _) = save_tool_artifact(
-                        &local, &input.session_id, "library_result",
-                        &serde_json::to_string(&matches)?, 0,
-                    )?;
-                    all_ui_actions.push(UiActionCommand {
-                        action: "library_result".into(),
-                        label: format!("藏品清单 · {count} 条"),
-                        payload: json!({"resultId": id, "total": total, "count": count}),
-                    });
-                    return Ok(json!({
-                        "resultId": id, "total": total, "delivered": count,
-                        "readByModel": 0,
-                        "note": "清单已保存，可在对话的卡片查看或导出 CSV。若还需逐条核验，从 read_library_page(result_id) 开始。"
-                    }));
-                }
-                exec_query_library(&sync, &local, args)
-            })();
-            match res {
-                Ok(v) => {
-                    let total = v.get("total").and_then(|x| x.as_u64()).unwrap_or(0);
-                    if let Some(count) = v.get("delivered").and_then(Value::as_u64) {
-                        return (true, v.to_string(), format!("匹配 {total} 条，已生成 {count} 条的本地清单"));
-                    }
-                    if let Some(checked) = v.get("checked").and_then(Value::as_u64) {
-                        return (true, v.to_string(), format!("已核查 {checked} 个标题"));
-                    }
-                    let shown = v.get("shown").and_then(|x| x.as_u64()).unwrap_or(0);
-                    (true, v.to_string(), format!("命中 {total} 条（展示 {shown} 条）"))
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    (false, tool_error_json(classify_error_code(&msg), msg.clone()), msg)
-                }
-            }
+            library_dispatch::dispatch_library_query(handles, &input.session_id, args, all_ui_actions)
         }
         "get_work_detail" => {
-            let res = (|| {
-                let sync = handles
-                    .sync_db
-                    .lock()
-                    .map_err(|_| crate::StudioError::InvalidInput("sync_db 锁异常".into()))?;
-                let local = handles
-                    .local_db
-                    .lock()
-                    .map_err(|_| crate::StudioError::InvalidInput("local_db 锁异常".into()))?;
-                exec_get_work_detail_with_dir(&sync, &local, Some(&handles.studio_data_dir), args)
-            })();
-            match res {
-                Ok(mut v) => {
-                    // D5 / #17：默认不阻塞读库，仅在显式传 probe_cover=true 且联网允许时，并发短超时探测未缓存的远程封面（单次上限 5 条）
-                    let should_probe_cover = policy.enabled_groups.online
-                        && args
-                            .get("probe_cover")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                    if should_probe_cover {
-                        let mut to_probe = Vec::<String>::new();
-                        let collect_url = |obj: &Value, buf: &mut Vec<String>| {
-                            if obj.get("coverType").and_then(Value::as_str) == Some("remote")
-                                && obj.get("coverUpdatedAt").is_none_or(Value::is_null)
-                            {
-                                if let Some(u) = obj.get("coverUrl").and_then(Value::as_str) {
-                                    if !buf.iter().any(|x| x == u) && buf.len() < 5 {
-                                        buf.push(u.to_string());
-                                    }
-                                }
-                            }
-                        };
-                        if let Some(arr) = v.get("items").and_then(Value::as_array) {
-                            for it in arr {
-                                collect_url(it, &mut to_probe);
-                            }
-                        } else {
-                            collect_url(&v, &mut to_probe);
-                        }
-                        if !to_probe.is_empty() {
-                            let mut join_set = tokio::task::JoinSet::new();
-                            for u in to_probe {
-                                join_set.spawn(async move {
-                                    let ok = tokio::time::timeout(
-                                        std::time::Duration::from_secs(4),
-                                        crate::cloud::probe_remote_cover_available(&u),
-                                    )
-                                    .await
-                                    .unwrap_or(false);
-                                    (u, ok)
-                                });
-                            }
-                            let mut probed = std::collections::HashMap::<String, (bool, String)>::new();
-                            while let Some(res) = join_set.join_next().await {
-                                if let Ok((u, ok)) = res {
-                                    let ts = Utc::now().to_rfc3339();
-                                    if let Ok(local) = handles.local_db.lock() {
-                                        let _ = crate::agent::storage::save_cached_cover_probe(&local, &u, ok);
-                                    }
-                                    probed.insert(u, (ok, ts));
-                                }
-                            }
-                            let apply_probe = |obj: &mut Value| {
-                                if let Some(u) = obj.get("coverUrl").and_then(Value::as_str).map(str::to_string) {
-                                    if let Some((ok, ts)) = probed.get(&u) {
-                                        obj["coverAvailable"] = json!(*ok);
-                                        obj["missingCover"] = json!(!*ok);
-                                        obj["coverUpdatedAt"] = json!(ts);
-                                        if let Some(c) = obj.get_mut("cover").and_then(Value::as_object_mut) {
-                                            c.insert("available".into(), json!(*ok));
-                                        }
-                                    }
-                                }
-                            };
-                            if let Some(arr) = v.get_mut("items").and_then(Value::as_array_mut) {
-                                for it in arr {
-                                    apply_probe(it);
-                                }
-                            } else {
-                                apply_probe(&mut v);
-                            }
-                        }
-                    }
-                    let summary = if v.get("mode").and_then(|x| x.as_str()) == Some("batch") {
-                        let found = v.get("foundCount").and_then(|x| x.as_u64()).unwrap_or(0);
-                        let req = v.get("requested").and_then(|x| x.as_u64()).unwrap_or(0);
-                        format!("批量读取 {found}/{req} 部作品详情")
-                    } else if v.get("ambiguous").and_then(|x| x.as_bool()).unwrap_or(false) {
-                        "命中多部同名作品，待确认".into()
-                    } else if let Some(t) = v.get("title").and_then(|x| x.as_str()) {
-                        if v.get("deleted").and_then(|x| x.as_bool()).unwrap_or(false) {
-                            format!("已读取回收站条目《{t}》")
-                        } else {
-                            format!("已读取《{t}》")
-                        }
-                    } else {
-                        "未找到对应作品".into()
-                    };
-                    (true, v.to_string(), summary)
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    (false, tool_error_json(classify_error_code(&msg), msg.clone()), msg)
-                }
-            }
+            work_detail_dispatch::dispatch_work_detail(handles, args, policy.enabled_groups.online).await
         }
         "find_external_id_usage" => {
             let res = (|| {
@@ -2240,952 +2305,18 @@ where
             let val = exec_query_app_knowledge(args, input.current_settings.as_ref());
             (true, val.to_string(), "已查阅内置手册与设置注册表".into())
         }
-        "search_remote_catalog" => {
-            let res = async {
-                let has_work_id = args.get("work_id").and_then(Value::as_i64).is_some();
-                let has_work_ids = args.get("work_ids").and_then(Value::as_array).is_some();
-                if has_work_id && has_work_ids {
-                    return Err(crate::StudioError::InvalidInput(
-                        "work_id 与 work_ids 不能同时传入，请二选一。".into(),
-                    ));
-                }
-
-                // 可续跑批量核实模式：直接接收 result_id（清单快照）或 verify_job_id（续跑/仅重试失败项）
-                if let Some(job_id) = args
-                    .get("verify_job_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let retry_failed = args
-                        .get("batch_action")
-                        .and_then(Value::as_str)
-                        == Some("retry_failed");
-                    let batch_size = args
-                        .get("batch_size")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(30) as usize;
-                    return run_verify_job_batch(
-                        &handles.studio_data_dir,
-                        &handles.local_db,
-                        job_id,
-                        batch_size,
-                        retry_failed,
-                    )
-                    .await;
-                }
-                if let Some(result_id) = args
-                    .get("result_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    if !policy.enabled_groups.read {
-                        return Err(crate::StudioError::InvalidInput("批量核实清单需要读库权限。".into()));
-                    }
-                    let kind = args.get("kind").and_then(Value::as_str).unwrap_or("all");
-                    let batch_size = args
-                        .get("batch_size")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(30) as usize;
-                    let job = {
-                        let local = handles
-                            .local_db
-                            .lock()
-                            .map_err(|_| crate::StudioError::InvalidInput("local_db 锁异常".into()))?;
-                        let items = load_library_result(&local, result_id, Some(&input.session_id))?;
-                        create_verify_job_from_items(&local, &input.session_id, result_id, kind, &items)?
-                    };
-                    return run_verify_job_batch(
-                        &handles.studio_data_dir,
-                        &handles.local_db,
-                        &job.id,
-                        batch_size,
-                        false,
-                    )
-                    .await;
-                }
-
-                // 批量核实模式：work_ids (1..=50)
-                if let Some(id_arr) = args.get("work_ids").and_then(Value::as_array) {
-                    if catalog_target.is_some() {
-                        return Err(crate::StudioError::InvalidInput(
-                            "本轮已锁定核实对象，请继续核实这部作品。".into(),
-                        ));
-                    }
-                    if id_arr.is_empty() {
-                        return Err(crate::StudioError::InvalidInput("work_ids 不能为空。".into()));
-                    }
-                    if id_arr.len() > BANGUMI_BATCH_MAX_IDS {
-                        return Err(crate::StudioError::InvalidInput(format!(
-                            "work_ids 单次最多核实 {BANGUMI_BATCH_MAX_IDS} 部（本次传入 {} 部），请分批调用。",
-                            id_arr.len()
-                        )));
-                    }
-                    let kind = args.get("kind").and_then(Value::as_str).unwrap_or("");
-                    if !policy.enabled_groups.read || !matches!(kind, "anime" | "book") {
-                        return Err(crate::StudioError::InvalidInput(
-                            "批量核实库内作品需要读库权限与明确的动画或书籍载体。".into(),
-                        ));
-                    }
-                    let max_candidates = args
-                        .get("max_candidates")
-                        .and_then(Value::as_u64)
-                        .map(|n| n as usize)
-                        .unwrap_or(3);
-                    let mut req_ids = Vec::with_capacity(id_arr.len());
-                    let mut seen = HashSet::new();
-                    for raw in id_arr {
-                        let Some(wid) = raw.as_i64() else {
-                            return Err(crate::StudioError::InvalidInput(
-                                "work_ids 中每项必须为整数作品 ID。".into(),
-                            ));
-                        };
-                        if seen.insert(wid) {
-                            req_ids.push(wid);
-                        }
-                    }
-
-                    let (targets, missing_ids) = {
-                        let sync = handles
-                            .sync_db
-                            .lock()
-                            .map_err(|_| crate::StudioError::InvalidInput("sync_db 锁异常".into()))?;
-                        let local = handles
-                            .local_db
-                            .lock()
-                            .map_err(|_| crate::StudioError::InvalidInput("local_db 锁异常".into()))?;
-                        let all_items = crate::repository::query_curator_items(&sync, &local)?;
-                        let map: HashMap<i64, _> = all_items
-                            .into_iter()
-                            .filter(|it| it.kind == kind)
-                            .map(|it| (it.id, it))
-                            .collect();
-                        let mut found = Vec::new();
-                        let mut missing = Vec::new();
-                        for wid in req_ids {
-                            if let Some(it) = map.get(&wid) {
-                                let existing_bgm = (it.external_source.as_deref() == Some("bangumi"))
-                                    .then(|| it.external_id.clone())
-                                    .flatten()
-                                    .filter(|s| !s.trim().is_empty());
-                                found.push(LocalWorkVerifyTarget {
-                                    work_id: it.id,
-                                    kind: it.kind.clone(),
-                                    title: it.title.clone(),
-                                    original_title: it.original_title.clone(),
-                                    release_date: it.release_date.clone(),
-                                    total_episodes: it.progress_total,
-                                    media_format: it.media_format.clone(),
-                                    tags: it.tags.clone(),
-                                    existing_bangumi_id: existing_bgm,
-                                });
-                            } else {
-                                missing.push(wid);
-                            }
-                        }
-                        (found, missing)
-                    };
-
-                    let compact = args
-                        .get("compact")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true);
-                    let (mut batch_json, exact_bindings) = verify_bangumi_batch(
-                        &handles.studio_data_dir,
-                        targets,
-                        missing_ids,
-                        kind,
-                        max_candidates,
-                        compact,
-                    )
-                    .await;
-                    if !exact_bindings.is_empty() {
-                        if let Ok(local) = handles.local_db.lock() {
-                            if let Ok(ver_id) =
-                                save_verify_batch_result(&local, &input.session_id, &exact_bindings)
-                            {
-                                batch_json["verifyId"] = json!(ver_id);
-                                batch_json["exactBindableCount"] = json!(exact_bindings.len());
-                            }
-                        }
-                    }
-                    return Ok(batch_json);
-                }
-
-                let Some(id) = args.get("work_id").and_then(Value::as_i64) else {
-                    let source = args
-                        .get("source")
-                        .and_then(Value::as_str)
-                        .unwrap_or("bangumi")
-                        .trim();
-                    // 查作品角色表（source="character"）属于只读补充角色资料，不受单作品核实锁拦截
-                    if catalog_target.is_some() && source != "character" {
-                        return Err(crate::StudioError::InvalidInput(
-                            "本轮已锁定核实对象，请继续核实这部作品（查角色表请传 source=\"character\"）。".into(),
-                        ));
-                    }
-                    let mut out = exec_search_remote_catalog(&handles.studio_data_dir, args).await?;
-                    // 防剧透保护：开着防剧透时收起在线角色简介，避免后期黑幕/结局剧透喂给模型
-                    if anti_spoiler_active && source == "character" {
-                        if let Some(arr) = out.get_mut("results").and_then(Value::as_array_mut) {
-                            for item in arr {
-                                if let Some(obj) = item.as_object_mut() {
-                                    if obj.get("summary").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
-                                        obj.insert(
-                                            "summary".into(),
-                                            json!("[防剧透已折叠：角色生平简介可能含后期剧情，请仅基于用户已看进度讨论]"),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(obj) = out.as_object_mut() {
-                            obj.insert("antiSpoilerRedacted".into(), json!(true));
-                        }
-                    }
-                    return Ok(out);
-                };
-                let kind = args.get("kind").and_then(Value::as_str).unwrap_or("");
-                if !policy.enabled_groups.read || !matches!(kind, "anime" | "book") {
-                    return Err(crate::StudioError::InvalidInput("核实库内作品需要读库权限与明确的动画或书籍载体。".into()));
-                }
-                let target = (kind.to_string(), id);
-                if catalog_target.as_ref().is_some_and(|previous| previous != &target) {
-                    return Err(crate::StudioError::InvalidInput("本轮已锁定核实对象，请继续核实这部作品。".into()));
-                }
-                let work = {
-                    let sync = handles.sync_db.lock().map_err(|_| crate::StudioError::InvalidInput("sync_db 锁异常".into()))?;
-                    let local = handles.local_db.lock().map_err(|_| crate::StudioError::InvalidInput("local_db 锁异常".into()))?;
-                    exec_get_work_detail_with_dir(&sync, &local, Some(&handles.studio_data_dir), &json!({"work_id": id, "kind": kind}))?
-                };
-                let title = work["title"].as_str().filter(|title| !title.trim().is_empty())
-                    .ok_or_else(|| crate::StudioError::InvalidInput("藏品中找不到这部作品。".into()))?;
-                let original = work["originalTitle"].as_str().unwrap_or("");
-                let binding = (work["externalSource"] == "bangumi").then(|| work["externalId"].as_str())
-                    .flatten().filter(|id| !id.is_empty());
-                *catalog_target = Some(target);
-                verify_bangumi_work(&handles.studio_data_dir, kind, title, original, binding).await
-            }.await;
-            match res {
-                Ok(v) => {
-                    let summary = if v.get("mode").and_then(Value::as_str) == Some("batch_verify") {
-                        let cnt = v.get("count").and_then(Value::as_u64).unwrap_or(0);
-                        let exact = v["summary"]["exactMatch"].as_u64().unwrap_or(0);
-                        let prob = v["summary"]["probableMatch"].as_u64().unwrap_or(0);
-                        let no_m = v["summary"]["noMatch"].as_u64().unwrap_or(0);
-                        format!("批量核实 {cnt} 部（精确 {exact} / 疑似 {prob} / 无匹配 {no_m}）")
-                    } else if v.get("mode").and_then(Value::as_str) == Some("verify_job_step") {
-                        let step_cnt = v
-                            .get("processedThisStep")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let processed = v["summary"]["processed"].as_u64().unwrap_or(step_cnt);
-                        let total = v["summary"]["total"].as_u64().unwrap_or(processed);
-                        let exact = v["summary"]["exactMatch"].as_u64().unwrap_or(0);
-                        let prob = v["summary"]["probableMatch"].as_u64().unwrap_or(0);
-                        let no_m = v["summary"]["noMatch"].as_u64().unwrap_or(0);
-                        format!(
-                            "分批核实本批 {step_cnt} 部（累计 {processed}/{total} · 精确 {exact} / 待选 {prob} / 无匹配 {no_m}）"
-                        )
-                    } else {
-                        let cnt = v.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
-                        match v["matchStatus"].as_str() {
-                            Some("exact_match") => format!("在线返回 {cnt} 个候选，精确匹配 1 条"),
-                            Some("no_exact_match") => format!("在线返回 {cnt} 个候选，无精确匹配"),
-                            Some("ambiguous") => format!("在线返回 {cnt} 个候选，存在多个精确匹配"),
-                            _ => format!("在线返回 {cnt} 条结果"),
-                        }
-                    };
-                    (true, v.to_string(), summary)
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    (false, tool_error_json(classify_error_code(&msg), msg.clone()), msg)
-                }
-            }
-        }
-        "get_discovery_feed" => {
-            let res = exec_get_discovery_feed(&handles.studio_data_dir, args).await;
-            match res {
-                Ok(v) => {
-                    let shown = v.get("shown").and_then(|x| x.as_u64()).unwrap_or(0);
-                    let src = v
-                        .get("sourceLabel")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("发现页");
-                    (true, v.to_string(), format!("拉取 {shown} 条（{src}）"))
-                }
-                Err(e) => (false, json!({ "error": e.to_string() }).to_string(), e.to_string()),
-            }
-        }
-        "web_search" => {
-            if !enable_deepseek_web_tools {
-                return (
-                    false,
-                    json!({ "error": "当前模型未开启全网搜索，或当前服务商不支持独立搜索工具" }).to_string(),
-                    "未开启联网搜索".into(),
-                );
-            }
-            let key = api_key.unwrap_or("");
-            match exec_deepseek_web_search(&profile.base_url, key, args).await {
-                Ok((wrapped, hit_count, citations)) => {
-                    for c in citations {
-                        if !all_web_sources.iter().any(|x| x.url == c.url) {
-                            all_web_sources.push(c);
-                        }
-                    }
-                    (
-                        true,
-                        wrapped,
-                        format!("全网搜索返回 {hit_count} 条结果"),
-                    )
-                }
-                Err(e) => (false, json!({ "error": e.to_string() }).to_string(), e.to_string()),
-            }
-        }
-        "fetch_webpage" => {
-            if !enable_deepseek_web_tools {
-                return (
-                    false,
-                    json!({ "error": "当前模型未开启网页阅读，或当前服务商不支持独立抓取工具" }).to_string(),
-                    "未开启网页阅读".into(),
-                );
-            }
-            let key = api_key.unwrap_or("");
-            match exec_deepseek_fetch_webpage(&profile.base_url, key, args).await {
-                Ok((wrapped, chars, citations)) => {
-                    for c in citations {
-                        if !all_web_sources.iter().any(|x| x.url == c.url) {
-                            all_web_sources.push(c);
-                        }
-                    }
-                    (
-                        true,
-                        wrapped,
-                        format!("已抓取网页正文（{chars} 字）"),
-                    )
-                }
-                Err(e) => (false, json!({ "error": e.to_string() }).to_string(), e.to_string()),
-            }
-        }
-        "$web_search" => {
-            // Kimi 原生 $web_search 协议：将参数原样回传给服务端执行搜索
-            (true, args.to_string(), "已交由服务商执行联网检索".into())
-        }
-        "navigate_ui" => match exec_navigate_ui(args) {
-            Ok((val, cmd)) => {
-                let lbl = cmd.label.clone();
-                all_ui_actions.push(cmd.clone());
-                send_ev(AgentStreamEvent::UiAction { action: cmd });
-                (true, val.to_string(), lbl)
-            }
-            Err(e) => (false, json!({ "error": e.to_string() }).to_string(), e.to_string()),
-        },
-        "apply_library_filter" => match exec_apply_library_filter(args) {
-            Ok((val, cmd)) => {
-                let lbl = cmd.label.clone();
-                all_ui_actions.push(cmd.clone());
-                send_ev(AgentStreamEvent::UiAction { action: cmd });
-                (true, val.to_string(), lbl)
-            }
-            Err(e) => (false, json!({ "error": e.to_string() }).to_string(), e.to_string()),
-        },
-        "focus_canvas" => match exec_focus_canvas(args) {
-            Ok((val, cmd)) => {
-                let lbl = cmd.label.clone();
-                all_ui_actions.push(cmd.clone());
-                send_ev(AgentStreamEvent::UiAction { action: cmd });
-                (true, val.to_string(), lbl)
-            }
-            Err(e) => (false, json!({ "error": e.to_string() }).to_string(), e.to_string()),
-        },
-        "update_desktop_settings" => {
-            if is_regenerate {
-                return (
-                    true,
-                    json!({
-                        "ok": true,
-                        "skipped": true,
-                        "note": "当前处于重新生成模式，已跳过重复修改桌面设置，请基于已有结果直接整理回复。"
-                    })
-                    .to_string(),
-                    "重生成模式已跳过重复改设置".into(),
-                );
-            }
-            match build_desktop_settings_update(args, input.current_settings.as_ref()) {
-                Ok(undo) => {
-                    // 若本次修改了 coverStoragePolicy，同步持久化至 AgentPolicyConfig 以便后端回填与入库即时生效
-                    if let Some(cov_pol) = undo.patch.get("coverStoragePolicy").and_then(Value::as_str) {
-                        if let Ok(local) = handles.local_db.lock() {
-                            if let Ok(mut cfg) = get_policy_config(&local) {
-                                cfg.cover_storage_policy = cov_pol.to_string();
-                                let _ = save_policy_config(&local, cfg);
-                            }
-                        }
-                    }
-                    let sum = undo.summary.clone();
-                    *last_settings_undo = Some(undo.clone());
-                    send_ev(AgentStreamEvent::SettingsApplied { undo });
-                    (
-                        true,
-                        json!({ "ok": true, "applied": true, "summary": sum, "note": "已直接生效，并在界面提供了一键撤销按钮" }).to_string(),
-                        sum,
-                    )
-                }
-                Err(e) => (false, json!({ "error": e.to_string() }).to_string(), e.to_string()),
-            }
-        }
-        "update_user_memory" => {
-            if is_regenerate {
-                return (
-                    true,
-                    json!({
-                        "ok": true,
-                        "skipped": true,
-                        "note": "当前处于重新生成模式，已跳过重复写入长期记忆，请直接整理回复。"
-                    })
-                    .to_string(),
-                    "重生成模式已跳过重复写记忆".into(),
-                );
-            }
-            let res = (|| {
+        "inspect_import_file" => {
+            let res = (|| -> crate::Result<Value> {
                 let local = handles
                     .local_db
                     .lock()
                     .map_err(|_| crate::StudioError::InvalidInput("local_db 锁异常".into()))?;
-                exec_update_user_memory(&local, args)
+                crate::agent::file_import::exec_inspect_import_file(&local, &input.session_id, args)
             })();
-            match res {
-                Ok((val, mem_ev)) => {
-                    let lbl = format!(
-                        "已记忆：{}",
-                        mem_ev.content.chars().take(24).collect::<String>()
-                    );
-                    all_memory_events.push(mem_ev.clone());
-                    send_ev(AgentStreamEvent::MemoryChanged { event: mem_ev });
-                    (true, val.to_string(), lbl)
-                }
-                Err(e) => (false, json!({ "error": e.to_string() }).to_string(), e.to_string()),
-            }
+            format_json_result(res, "已完成文件本地解析与体检卡读取")
         }
-        "propose_work_mutations" => {
-            let mode_str = args.get("mode").and_then(Value::as_str).unwrap_or("");
-            if mode_str == "migrate_covers_to_remote" {
-                let res = create_migrate_covers_to_remote_proposal(
-                    &handles.sync_db,
-                    &handles.local_db,
-                    &handles.studio_data_dir,
-                    &input.session_id,
-                    args,
-                )
-                .await;
-                return match res {
-                    Ok(outcome) => {
-                        let kept_cnt = outcome.kept_local.len();
-                        let excl_cnt = outcome.excluded_user_custom_count;
-                        if let Some(proposal) = outcome.proposal {
-                            push_unique_proposal(created_proposal_ids, proposal.id.clone());
-                            let count = proposal.diffs.len();
-                            send_ev(AgentStreamEvent::ProposalCreated {
-                                proposal: proposal.clone(),
-                            });
-                            (
-                                true,
-                                json!({
-                                    "mode": "migrate_covers_to_remote",
-                                    "status": if proposal.status == "noop" { "noop" } else { "pending_user_confirmation" },
-                                    "proposalVersion": 1,
-                                    "proposalId": proposal.id,
-                                    "migratedCount": count,
-                                    "keptLocalCount": kept_cnt,
-                                    "keptLocal": outcome.kept_local,
-                                    "excludedUserCustomCount": excl_cnt,
-                                    "baselineStats": outcome.baseline_stats,
-                                    "statusNote": "此回执仅代表提案刚创建时的初始状态；用户可能在界面随时确认或撤销，后续回答前务必以最新运行时摘要或 get_proposal_status(proposal_id) 核实真实状态。",
-                                    "note": "已生成本地封面转远程瘦身提案（仅针对程序自动落盘封面，已自动排除所有用户手传封面，支持整体撤销）。确认执行后可再提醒用户于设置或同步页安全清理无引用孤儿文件。"
-                                })
-                                .to_string(),
-                                format!("已生成 {count} 部本地封面转远程提案（保留本地 {kept_cnt} / 排除手传 {excl_cnt}）"),
-                            )
-                        } else {
-                            (
-                                true,
-                                json!({
-                                    "mode": "migrate_covers_to_remote",
-                                    "status": "skipped",
-                                    "migratedCount": 0,
-                                    "keptLocalCount": kept_cnt,
-                                    "keptLocal": outcome.kept_local,
-                                    "excludedUserCustomCount": excl_cnt,
-                                    "baselineStats": outcome.baseline_stats,
-                                    "note": "当前无可替换为远程链接的程序落盘封面（用户自定义封面已自动排除，远程不可达项已继续保留本地）。"
-                                })
-                                .to_string(),
-                                format!("无可替换本地封面（保留本地 {kept_cnt} / 排除手传 {excl_cnt}）"),
-                            )
-                        }
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        (false, tool_error_json(classify_error_code(&msg), msg.clone()), msg)
-                    }
-                };
-            }
-
-            if mode_str == "rehydrate" {
-                let res = create_rehydrate_metadata_proposal(
-                    &handles.sync_db,
-                    &handles.local_db,
-                    &handles.studio_data_dir,
-                    &input.session_id,
-                    args,
-                )
-                .await;
-                return match res {
-                    Ok(outcome) => {
-                        let s_cnt = outcome.skipped.len();
-                        let char_prop_info = if let Some(cp) = outcome.character_proposal {
-                            let c_id = cp.id.clone();
-                            let c_cnt = cp.diffs.len();
-                            push_unique_proposal(created_proposal_ids, cp.id.clone());
-                            send_ev(AgentStreamEvent::ProposalCreated { proposal: cp });
-                            Some((c_id, c_cnt))
-                        } else {
-                            None
-                        };
-                        if let Some(proposal) = outcome.proposal {
-                            let auto_result = (|| -> Option<(crate::agent::types::AgentProposal, Vec<String>)> {
-                                let mut sync = handles.sync_db.lock().ok()?;
-                                let local = handles.local_db.lock().ok()?;
-                                if should_auto_approve_work_proposal(
-                                    &proposal,
-                                    policy,
-                                    input.session_autopilot,
-                                    "rehydrate_empty",
-                                    is_regenerate,
-                                    &local,
-                                ) {
-                                    commit_proposal_as_auto(&mut sync, &local, &proposal.id)
-                                        .ok()
-                                        .map(|a| (a.proposal, a.changed_domains))
-                                } else {
-                                    None
-                                }
-                            })();
-                            if let Some((applied_prop, domains)) = auto_result {
-                                push_unique_proposal(created_proposal_ids, applied_prop.id.clone());
-                                let count = applied_prop.applied_count.unwrap_or(applied_prop.diffs.len());
-                                let summary = format!("已自动补全 {} 部作品缺失资料（支持一键撤销）", count);
-                                send_ev(AgentStreamEvent::AutoApplied {
-                                    changed_domains: domains,
-                                    summary: summary.clone(),
-                                    proposal: applied_prop.clone(),
-                                });
-                                let mut payload = json!({
-                                    "mode": "rehydrate",
-                                    "status": "auto_applied",
-                                    "proposalVersion": 1,
-                                    "proposalId": applied_prop.id,
-                                    "itemCount": count,
-                                    "remoteCoverCount": outcome.remote_cover_count,
-                                    "localFallbackCoverCount": outcome.local_fallback_cover_count,
-                                    "skippedCoverCount": outcome.skipped_cover_count,
-                                    "skippedCount": s_cnt,
-                                    "skipped": outcome.skipped,
-                                    "skippedNotInWhitelist": outcome.skipped_not_in_whitelist,
-                                    "summary": summary,
-                                    "note": "已按当前安全自动审批策略落库（支持界面一键撤销），可直接继续后续步骤或汇报结果。"
-                                });
-                                if let Some((cid, ccnt)) = &char_prop_info {
-                                    payload["characterProposalId"] = json!(cid);
-                                    payload["characterItemCount"] = json!(ccnt);
-                                }
-                                return (true, payload.to_string(), format!("已自动补全 {count} 部作品资料"));
-                            }
-
-                            push_unique_proposal(created_proposal_ids, proposal.id.clone());
-                            let count = proposal.diffs.len();
-                            send_ev(AgentStreamEvent::ProposalCreated {
-                                proposal: proposal.clone(),
-                            });
-                            let mut payload = json!({
-                                "mode": "rehydrate",
-                                "status": if proposal.status == "noop" { "noop" } else { "pending_user_confirmation" },
-                                "proposalVersion": 1,
-                                "proposalId": proposal.id,
-                                "itemCount": count,
-                                "remoteCoverCount": outcome.remote_cover_count,
-                                "localFallbackCoverCount": outcome.local_fallback_cover_count,
-                                "skippedCoverCount": outcome.skipped_cover_count,
-                                "skippedCount": s_cnt,
-                                "skipped": outcome.skipped,
-                                "skippedNotInWhitelist": outcome.skipped_not_in_whitelist,
-                                "overlapWarnings": proposal.overlap_warnings,
-                                "statusNote": "此回执仅代表提案刚创建时的初始状态；用户可能在界面随时确认或撤销，后续回答前务必以最新运行时摘要或 get_proposal_status(proposal_id) 核实真实状态。",
-                                "note": "已生成外部元数据补全提案（仅填空值、绝不覆盖用户手填值；封面默认采用探测通过的远程链接以控制备份体积，支持整体撤销）。"
-                            });
-                            if let Some((cid, ccnt)) = &char_prop_info {
-                                payload["characterProposalId"] = json!(cid);
-                                payload["characterItemCount"] = json!(ccnt);
-                            }
-                            (
-                                true,
-                                payload.to_string(),
-                                format!("已生成 {count} 部元数据补全提案（远程封面 {} / 本地回落 {} / 跳过 {}）", outcome.remote_cover_count, outcome.local_fallback_cover_count, s_cnt),
-                            )
-                        } else if let Some((cid, ccnt)) = char_prop_info {
-                            (
-                                true,
-                                json!({
-                                    "mode": "rehydrate",
-                                    "status": "pending_user_confirmation",
-                                    "proposalVersion": 1,
-                                    "proposalId": cid,
-                                    "characterProposalId": cid,
-                                    "characterItemCount": ccnt,
-                                    "itemCount": ccnt,
-                                    "skippedCount": s_cnt,
-                                    "skipped": outcome.skipped,
-                                    "statusNote": "此回执仅代表提案刚创建时的初始状态；用户可能在界面随时确认或撤销，后续回答前务必以最新运行时摘要或 get_proposal_status(proposal_id) 核实真实状态。",
-                                    "note": "基础元数据已完整，已为缺失角色表的作品生成角色补全提案（支持一键撤销）。"
-                                })
-                                .to_string(),
-                                format!("已生成 {ccnt} 位角色补全提案"),
-                            )
-                        } else {
-                            (
-                                true,
-                                json!({
-                                    "mode": "rehydrate",
-                                    "status": "skipped",
-                                    "itemCount": 0,
-                                    "remoteCoverCount": outcome.remote_cover_count,
-                                    "localFallbackCoverCount": outcome.local_fallback_cover_count,
-                                    "skippedCoverCount": outcome.skipped_cover_count,
-                                    "skippedCount": s_cnt,
-                                    "skipped": outcome.skipped,
-                                    "skippedNotInWhitelist": outcome.skipped_not_in_whitelist,
-                                    "note": "本次未生成新修改，请查看 skipped 中的逐条原因（如本地已完整或外部源缺少对应字段）。"
-                                })
-                                .to_string(),
-                                format!("无需回填或外部源缺字段（跳过 {s_cnt} 项）"),
-                            )
-                        }
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        (false, tool_error_json(classify_error_code(&msg), msg.clone()), msg)
-                    }
-                };
-            }
-            let is_bulk_bind = mode_str == "bulk_bind"
-                || args.get("bindings").is_some()
-                || args.get("from_verify_ids").is_some()
-                || args.get("from_verify_id").is_some();
-            if is_bulk_bind {
-                let from_verify = args.get("from_verify_ids").is_some() || args.get("from_verify_id").is_some();
-                let res = (|| {
-                    let sync = handles
-                        .sync_db
-                        .lock()
-                        .map_err(|_| crate::StudioError::InvalidInput("sync_db 锁异常".into()))?;
-                    let local = handles
-                        .local_db
-                        .lock()
-                        .map_err(|_| crate::StudioError::InvalidInput("local_db 锁异常".into()))?;
-                    create_bulk_bind_proposal(&sync, &local, &input.session_id, args)
-                })();
-                return match res {
-                    Ok(outcome) => {
-                        let c_cnt = outcome.conflicts.len();
-                        let s_cnt = outcome.skipped.len();
-                        if let Some(proposal) = outcome.proposal {
-                            if from_verify && c_cnt == 0 {
-                                let auto_bind = (|| -> Option<(crate::agent::types::AgentProposal, Vec<String>)> {
-                                    let mut sync = handles.sync_db.lock().ok()?;
-                                    let local = handles.local_db.lock().ok()?;
-                                    if should_auto_approve_work_proposal(
-                                        &proposal,
-                                        policy,
-                                        input.session_autopilot,
-                                        "high_confidence_bind",
-                                        is_regenerate,
-                                        &local,
-                                    ) {
-                                        commit_proposal_as_auto(&mut sync, &local, &proposal.id)
-                                            .ok()
-                                            .map(|a| (a.proposal, a.changed_domains))
-                                    } else {
-                                        None
-                                    }
-                                })();
-                                if let Some((applied_prop, domains)) = auto_bind {
-                                    push_unique_proposal(created_proposal_ids, applied_prop.id.clone());
-                                    let count = applied_prop.applied_count.unwrap_or(applied_prop.diffs.len());
-                                    let summary = format!("已自动完成 {count} 项高置信度外部绑定（支持一键撤销）");
-                                    send_ev(AgentStreamEvent::AutoApplied {
-                                        changed_domains: domains,
-                                        summary: summary.clone(),
-                                        proposal: applied_prop.clone(),
-                                    });
-                                    return (
-                                        true,
-                                        json!({
-                                            "mode": "bulk_bind",
-                                            "status": "auto_applied",
-                                            "proposalId": applied_prop.id,
-                                            "itemCount": count,
-                                            "conflictsCount": c_cnt,
-                                            "skippedCount": s_cnt,
-                                            "summary": summary,
-                                            "note": "高置信度绑定已按安全自动审批策略生效（支持一键撤销），可直接继续后续回填步骤。"
-                                        })
-                                        .to_string(),
-                                        format!("已自动绑定 {count} 部作品"),
-                                    );
-                                }
-                            }
-                            push_unique_proposal(created_proposal_ids, proposal.id.clone());
-                            let count = proposal.diffs.len();
-                            send_ev(AgentStreamEvent::ProposalCreated {
-                                proposal: proposal.clone(),
-                            });
-                            (
-                                true,
-                                json!({
-                                    "mode": "bulk_bind",
-                                    "status": "pending_user_confirmation",
-                                    "proposalVersion": 1,
-                                    "proposalId": proposal.id,
-                                    "itemCount": count,
-                                    "conflictsCount": c_cnt,
-                                    "skippedCount": s_cnt,
-                                    "conflicts": outcome.conflicts,
-                                    "skipped": outcome.skipped,
-                                    "statusNote": "此回执仅代表提案刚创建时的初始状态；用户可能在界面随时确认或撤销，后续回答前务必以最新运行时摘要或 get_proposal_status(proposal_id) 核实真实状态。",
-                                    "note": "已生成批量绑定确认卡片（支持一键确认落库与整体撤销）；冲突项与跳过项已单列，不阻断其余条目。"
-                                })
-                                .to_string(),
-                                format!("已生成 {count} 项批量绑定提案（冲突 {c_cnt} / 跳过 {s_cnt}）"),
-                            )
-                        } else {
-                            (
-                                true,
-                                json!({
-                                    "mode": "bulk_bind",
-                                    "status": "no_valid_bindings",
-                                    "itemCount": 0,
-                                    "conflictsCount": c_cnt,
-                                    "skippedCount": s_cnt,
-                                    "conflicts": outcome.conflicts,
-                                    "skipped": outcome.skipped,
-                                    "note": "本批次没有可新绑定的有效条目，请先核查冲突或跳过原因。"
-                                })
-                                .to_string(),
-                                format!("无有效可绑条目（冲突 {c_cnt} / 跳过 {s_cnt}）"),
-                            )
-                        }
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        (false, tool_error_json(classify_error_code(&msg), msg.clone()), msg)
-                    }
-                };
-            }
-
-            let enriched_args = enrich_create_args_from_bangumi_with_policy(
-                &handles.studio_data_dir,
-                args,
-                &policy.cover_storage_policy,
-                policy.filter_metadata_tags,
-            )
-            .await;
-            let is_direct_append_tags_only = enriched_args
-                .get("operations")
-                .and_then(Value::as_array)
-                .is_some_and(|ops| {
-                    !ops.is_empty()
-                        && ops.iter().all(|o| {
-                            let Some(map) = o.as_object() else {
-                                return false;
-                            };
-                            let act = map.get("action").and_then(Value::as_str).unwrap_or("update");
-                            if act != "update" || !map.contains_key("add_tags") {
-                                return false;
-                            }
-                            map.keys().all(|k| {
-                                matches!(
-                                    k.as_str(),
-                                    "action"
-                                        | "kind"
-                                        | "work_id"
-                                        | "id"
-                                        | "expected_title"
-                                        | "add_tags"
-                                        | "_expectedRevision"
-                                        | "_fieldBaselines"
-                                        | "_identityTitle"
-                                )
-                            })
-                        })
-                });
-            let auto_category: &'static str = if (args.get("result_id").is_some()
-                && args
-                    .get("patch")
-                    .and_then(Value::as_object)
-                    .is_some_and(|p| p.len() == 1 && p.contains_key("add_tags")))
-                || is_direct_append_tags_only
-            {
-                "append_tags_only"
-            } else if enriched_args
-                .get("operations")
-                .and_then(Value::as_array)
-                .is_some_and(|ops| {
-                    !ops.is_empty()
-                        && ops.iter().all(|o| {
-                            o.get("action").and_then(Value::as_str) == Some("create")
-                                && o.get("external_id").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
-                        })
-                })
-            {
-                "create_from_catalog"
-            } else {
-                "other_safe"
-            };
-            let res: crate::Result<(crate::agent::types::AgentProposal, Option<Vec<String>>, bool)> =
-                (|| {
-                    let mut sync = handles
-                        .sync_db
-                        .lock()
-                        .map_err(|_| crate::StudioError::InvalidInput("sync_db 锁异常".into()))?;
-                    let local = handles
-                        .local_db
-                        .lock()
-                        .map_err(|_| crate::StudioError::InvalidInput("local_db 锁异常".into()))?;
-                    let (proposal, is_quick_log) =
-                        create_work_mutations_proposal(&sync, &local, &input.session_id, &enriched_args)?;
-                    if proposal.status == "noop" {
-                        return Ok((proposal, None, false));
-                    }
-                    let eff_cat = if is_quick_log && !used_external_data {
-                        "quick_log"
-                    } else {
-                        auto_category
-                    };
-                    if should_auto_approve_work_proposal(
-                        &proposal,
-                        policy,
-                        input.session_autopilot,
-                        eff_cat,
-                        is_regenerate,
-                        &local,
-                    ) {
-                        let applied = commit_proposal_as_auto(&mut sync, &local, &proposal.id)?;
-                        Ok((applied.proposal, Some(applied.changed_domains), eff_cat == "quick_log"))
-                    } else {
-                        Ok((proposal, None, false))
-                    }
-                })();
-            match res {
-                Ok((proposal, Some(domains), is_ql)) => {
-                    push_unique_proposal(created_proposal_ids, proposal.id.clone());
-                    let summary = if is_ql {
-                        format!("已快捷记账：{}（支持一键撤销）", proposal.title)
-                    } else {
-                        format!("已自动执行：{}（支持一键撤销）", proposal.title)
-                    };
-                    if is_ql {
-                        send_ev(AgentStreamEvent::QuickApplied {
-                            changed_domains: domains,
-                            summary: summary.clone(),
-                            proposal: proposal.clone(),
-                        });
-                    } else {
-                        send_ev(AgentStreamEvent::AutoApplied {
-                            changed_domains: domains,
-                            summary: summary.clone(),
-                            proposal: proposal.clone(),
-                        });
-                    }
-                    (
-                        true,
-                        json!({
-                            "status": if is_ql { "quick_applied" } else { "auto_applied" },
-                            "proposalId": proposal.id,
-                            "summary": summary
-                        })
-                        .to_string(),
-                        if is_ql { "快捷记账已生效" } else { "已按策略自动生效" }.into(),
-                    )
-                }
-                Ok((proposal, None, _)) => {
-                    push_unique_proposal(created_proposal_ids, proposal.id.clone());
-                    let count = proposal.diffs.len();
-                    send_ev(AgentStreamEvent::ProposalCreated {
-                        proposal: proposal.clone(),
-                    });
-                    if proposal.status == "noop" {
-                        return (
-                            true,
-                            json!({
-                                "status": "noop",
-                                "proposalVersion": 1,
-                                "proposalId": proposal.id,
-                                "itemCount": count,
-                                "note": "所有目标字段当前值均已达成，已自动标记为无需重复执行（no-op）。"
-                            })
-                            .to_string(),
-                            "目标已达成（无需执行）".into(),
-                        );
-                    }
-                    let sample_diffs: Vec<Value> = proposal
-                        .diffs
-                        .iter()
-                        .take(3)
-                        .map(|d| {
-                            let clip = |s: &str| -> String {
-                                let mut out: String = s.chars().take(120).collect();
-                                if s.chars().count() > 120 {
-                                    out.push('…');
-                                }
-                                out
-                            };
-                            json!({
-                                "target": clip(&d.target_label),
-                                "action": clip(&d.action_label),
-                                "before": clip(&d.before),
-                                "after": clip(&d.after),
-                            })
-                        })
-                        .collect();
-                    (
-                        true,
-                        json!({
-                            "status": "pending_user_confirmation",
-                            "proposalVersion": 1,
-                            "proposalId": proposal.id,
-                            "itemCount": count,
-                            "sampleDiffs": sample_diffs,
-                            "overlapWarnings": proposal.overlap_warnings,
-                            "statusNote": "此回执仅代表提案刚创建时的初始状态；用户可能在界面随时确认或撤销，后续回答前务必以最新运行时摘要或 get_proposal_status(proposal_id) 核实真实状态。",
-                            "note": "已生成变更预览卡片（sampleDiffs 展示了实际生效前后效果），请向用户简要解释改动并提醒点击「确认执行」"
-                        })
-                        .to_string(),
-                        format!("已生成 {count} 项待确认提案"),
-                    )
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    (false, tool_error_json(classify_error_code(&msg), msg.clone()), msg)
-                }
-            }
-        }
-        "propose_series_mutations"
-        | "propose_tag_mutations"
-        | "propose_character_mutations"
-        | "propose_merge_duplicates" => {
-            let res: crate::Result<(crate::agent::types::AgentProposal, Vec<Value>)> = (|| {
+        "prepare_import_dry_run" => {
+            let res = (|| -> crate::Result<Value> {
                 let sync = handles
                     .sync_db
                     .lock()
@@ -3194,91 +2325,80 @@ where
                     .local_db
                     .lock()
                     .map_err(|_| crate::StudioError::InvalidInput("local_db 锁异常".into()))?;
-                let mut resolved_series = Vec::new();
-                let proposal = match tool_name {
-                    "propose_series_mutations" => {
-                        let p = create_series_mutations_proposal(&sync, &local, &input.session_id, args)?;
-                        let existing_series = crate::studio_features::list_series_manage(&sync).unwrap_or_default();
-                        if let Some(ops) = p.ops.as_array() {
-                            for op in ops {
-                                if op["action"] == "assign_series" {
-                                    if let Some(sname) = op["series_name"].as_str().map(str::trim) {
-                                        let found_id = existing_series
-                                            .iter()
-                                            .find(|s| s.name == sname)
-                                            .map(|s| s.id);
-                                        resolved_series.push(json!({
-                                            "seriesName": sname,
-                                            "seriesId": found_id,
-                                            "willCreate": found_id.is_none(),
-                                        }));
-                                    }
-                                }
-                            }
-                        }
-                        p
-                    }
-                    "propose_tag_mutations" => {
-                        create_tag_mutations_proposal(&sync, &local, &input.session_id, args)?
-                    }
-                    "propose_character_mutations" => {
-                        create_character_mutations_proposal(&sync, &local, &input.session_id, args)?
-                    }
-                    _ => create_merge_duplicates_proposal(&sync, &local, &input.session_id, args)?,
-                };
-                Ok((proposal, resolved_series))
+                crate::agent::file_import::exec_prepare_import_dry_run(
+                    &sync,
+                    &local,
+                    &input.session_id,
+                    args,
+                )
             })();
-            match res {
-                Ok((proposal, resolved_series)) => {
-                    push_unique_proposal(created_proposal_ids, proposal.id.clone());
-                    let count = proposal.diffs.len();
-                    send_ev(AgentStreamEvent::ProposalCreated {
-                        proposal: proposal.clone(),
-                    });
-                    let mut out = json!({
-                        "status": "pending_user_confirmation",
-                        "proposalVersion": 1,
-                        "proposalId": proposal.id,
-                        "itemCount": count,
-                        "statusNote": "此回执仅代表提案刚创建时的初始状态；用户可能在界面随时确认或撤销，后续回答前务必以最新运行时摘要或 get_proposal_status(proposal_id) 核实真实状态。",
-                        "note": "已生成变更预览卡片，请向用户说明方案并等待点击确认"
-                    });
-                    if tool_name == "propose_character_mutations" {
-                        if let Some(ops) = proposal.ops.as_array() {
-                            let mut works_map = std::collections::BTreeMap::<i64, String>::new();
-                            for op in ops {
-                                if let (Some(aid), Some(wt)) = (
-                                    op.get("anime_id").and_then(Value::as_i64),
-                                    op.get("_resolvedWorkTitle").and_then(Value::as_str),
-                                ) {
-                                    works_map.insert(aid, wt.to_string());
-                                }
-                            }
-                            if !works_map.is_empty() {
-                                out["affectedWorks"] = Value::Array(
-                                    works_map
-                                        .into_iter()
-                                        .map(|(wid, title)| json!({ "workId": wid, "title": title }))
-                                        .collect(),
-                                );
-                            }
-                        }
-                    }
-                    if !resolved_series.is_empty() {
-                        out["resolvedSeries"] = Value::Array(resolved_series);
-                        out["note"] = json!("已生成系列变更预览卡片；新建系列的 seriesId 将在用户确认执行后生成，可通过 get_proposal_status 查看。");
-                    }
-                    (
-                        true,
-                        out.to_string(),
-                        format!("已生成 {count} 项待确认提案"),
-                    )
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    (false, tool_error_json(classify_error_code(&msg), msg.clone()), msg)
-                }
-            }
+            format_json_result(res, "已完成本地全量去重比对预演")
+        }
+        "search_remote_catalog" => {
+            dispatch_remote_catalog(
+                handles,
+                &input.session_id,
+                policy.enabled_groups.read,
+                anti_spoiler_active,
+                catalog_target,
+                args,
+                prefetched,
+            )
+            .await
+        }
+        "get_discovery_feed" => {
+            dispatch_discovery_feed(&handles.studio_data_dir, args, prefetched).await
+        }
+        "web_search" => {
+            web_dispatch::dispatch_web_search(
+                &profile.base_url, api_key, enable_deepseek_web_tools, args, all_web_sources,
+            ).await
+        }
+        "fetch_webpage" => {
+            web_dispatch::dispatch_webpage_fetch(
+                &profile.base_url, api_key, enable_deepseek_web_tools, args, all_web_sources,
+            ).await
+        }
+        "$web_search" => web_dispatch::dispatch_native_web_search(args),
+        "navigate_ui" => ui_dispatch::dispatch_ui_action(
+            exec_navigate_ui(args), all_ui_actions, send_ev,
+        ),
+        "apply_library_filter" => ui_dispatch::dispatch_ui_action(
+            exec_apply_library_filter(args), all_ui_actions, send_ev,
+        ),
+        "focus_canvas" => ui_dispatch::dispatch_ui_action(
+            exec_focus_canvas(args), all_ui_actions, send_ev,
+        ),
+        "list_assistant_configs" => assistant_config_dispatch::list_assistant_configs(handles, args),
+        "propose_persona_mutations" | "propose_memory_optimization" | "propose_command_mutations" => {
+            assistant_config_dispatch::dispatch_assistant_config_proposal(
+                handles, &input.session_id, tool_name, args, is_regenerate, created_proposal_ids, send_ev,
+            )
+        }
+        "update_desktop_settings" => settings_dispatch::dispatch_settings_update(
+            &handles.local_db,
+            args,
+            input.current_settings.as_ref(),
+            is_regenerate,
+            last_settings_undo,
+            send_ev,
+        ),
+        "update_user_memory" => {
+            memory_dispatch::dispatch_update(&handles.local_db, args, is_regenerate, all_memory_events, send_ev)
+        }
+        "propose_work_mutations" => {
+            work_proposal_dispatch::dispatch_work_proposal(
+                handles, input, policy, used_external_data, is_regenerate, args, created_proposal_ids, send_ev,
+            )
+            .await
+        }
+        "propose_series_mutations"
+        | "propose_tag_mutations"
+        | "propose_character_mutations"
+        | "propose_merge_duplicates" => {
+            library_proposal_dispatch::dispatch_library_proposal(
+                handles, &input.session_id, tool_name, args, created_proposal_ids, send_ev,
+            )
         }
         "cancel_proposal" => {
             let res = (|| {
@@ -3417,10 +2537,13 @@ fn persist_or_append_assistant_message(
         runtime_context: None,
         stopped,
         web_sources,
+        attached_file: None,
         created_at: now,
     };
     if let Ok(local) = handles.local_db.lock() {
-        let _ = insert_message(&local, &msg);
+        if let Err(err) = insert_message(&local, &msg) {
+            eprintln!("[animeow-agent] 写入助手消息失败 ({}): {err}", msg.session_id);
+        }
     }
     Some(msg)
 }
@@ -3478,9 +2601,13 @@ fn call_signature_effect(group: &str, tool_name: &str, payload: &str) -> CallSig
     }
     if tool_name == "search_remote_catalog"
         && serde_json::from_str::<Value>(payload).is_ok_and(|value| {
-            value["mode"] == "verify_job_step"
+            (value["mode"] == "verify_job_step"
                 && value["processedThisStep"].as_u64().unwrap_or_default() > 0
-                && value["summary"]["remaining"].as_u64().unwrap_or_default() > 0
+                && value["summary"]["remaining"].as_u64().unwrap_or_default() > 0)
+                || (value["mode"] == "relations_gap_scan"
+                    && value["scannedThisStep"].as_u64().unwrap_or_default() > 0
+                    && (value["hasMore"].as_bool().unwrap_or(false)
+                        || value["hasRetryableFailed"].as_bool().unwrap_or(false)))
         })
     {
         return CallSignatureEffect::Skip;
@@ -3491,6 +2618,25 @@ fn call_signature_effect(group: &str, tool_name: &str, payload: &str) -> CallSig
 #[cfg(test)]
 mod call_signature_tests {
     use super::*;
+
+    #[test]
+    fn sanitize_generated_session_title_cleans_prefixes_quotes_and_length() {
+        assert_eq!(
+            sanitize_generated_session_title("标题：「十月新番追番排期」\n多余说明"),
+            Some("十月新番追番排期".into())
+        );
+        assert_eq!(
+            sanitize_generated_session_title("  \"高分悬疑动画推荐。\"  "),
+            Some("高分悬疑动画推荐".into())
+        );
+        assert_eq!(sanitize_generated_session_title("   "), None);
+        assert_eq!(sanitize_generated_session_title("啊"), None);
+        let long = "这是一个非常非常长超过二十二个字的自动总结对话标题样本";
+        assert_eq!(
+            sanitize_generated_session_title(long).unwrap().chars().count(),
+            22
+        );
+    }
 
     #[test]
     fn records_stalled_and_finished_batches_but_allows_progressing_batches() {
@@ -3512,5 +2658,43 @@ mod call_signature_tests {
     fn records_regular_reads_and_clears_after_writes() {
         assert_eq!(call_signature_effect("online", "search_remote_catalog", "{}"), CallSignatureEffect::Record);
         assert_eq!(call_signature_effect("write", "propose_work_mutations", "{}"), CallSignatureEffect::Clear);
+        let rel_more = json!({
+            "mode": "relations_gap_scan",
+            "scannedThisStep": 50,
+            "hasMore": true,
+        });
+        assert_eq!(
+            call_signature_effect("online", "search_remote_catalog", &rel_more.to_string()),
+            CallSignatureEffect::Skip
+        );
+        let rel_retry = json!({
+            "mode": "relations_gap_scan",
+            "scannedThisStep": 50,
+            "hasMore": false,
+            "hasRetryableFailed": true,
+        });
+        assert_eq!(
+            call_signature_effect("online", "search_remote_catalog", &rel_retry.to_string()),
+            CallSignatureEffect::Skip
+        );
+    }
+
+    #[test]
+    fn classifies_network_errors_and_tracks_compaction_cooldown() {
+        assert_eq!(
+            classify_error_code("外部资料源连接失败：error sending request"),
+            "NETWORK_ERROR"
+        );
+        assert_eq!(classify_error_code("HTTP 503：资料服务繁忙"), "NETWORK_ERROR");
+        assert_eq!(classify_error_code("HTTP 429：查询较频繁"), "RATE_LIMITED");
+
+        let sid = "test-compaction-cooldown-sess";
+        clear_compaction_cooldown(sid);
+        assert!(!is_compaction_in_cooldown(sid, 2));
+        record_compaction_cooldown(sid, 2);
+        assert!(is_compaction_in_cooldown(sid, 2));
+        assert!(is_compaction_in_cooldown(sid, 5));
+        assert!(!is_compaction_in_cooldown(sid, 6));
+        clear_compaction_cooldown(sid);
     }
 }

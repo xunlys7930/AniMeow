@@ -4,6 +4,8 @@ import com.animeow.app.ui.theme.AppStyle
 import com.animeow.app.ui.theme.APP_FONT_SCALE_MAX
 import com.animeow.app.ui.theme.APP_FONT_SCALE_MIN
 import com.animeow.app.ui.theme.AppearanceSettings
+import com.animeow.app.ui.theme.DEFAULT_SHOW_COMMUNITY_ACTIVITY_IN_PROFILE
+import com.animeow.app.ui.theme.DEFAULT_SHOW_COMMUNITY_TAB
 import com.animeow.app.ui.theme.CalendarLayoutPreset
 import com.animeow.app.ui.theme.CharacterLayout
 import com.animeow.app.ui.theme.CharacterImageAlignment
@@ -95,6 +97,10 @@ object AppearanceSettingsCodec {
         .put("showCalendar", settings.showCalendar)
         .put("showCommunity", settings.showCommunity)
         .put("showStatistics", settings.showStatistics)
+        .put("showAssistant", settings.showAssistant)
+        .put("showAgentEntryInHome", settings.showAgentEntryInHome)
+        .put("showAgentEntryInProfile", settings.showAgentEntryInProfile)
+        .put("showAgentEntryInDetail", settings.showAgentEntryInDetail)
         .put("detailModuleOrder", settings.detailModuleOrder.joinToString(",") { it.storageKey })
         .put("cardInfoOrder", settings.cardInfoOrder.joinToString(",") { it.storageKey })
         .put("hiddenDetailModules", settings.hiddenDetailModules.joinToString(",") { it.storageKey })
@@ -200,8 +206,12 @@ object AppearanceSettingsCodec {
         profileSearchStyle = ProfileSearchStyle.fromStorage(json.optString("profileSearchStyle")),
         showDiscovery = json.optBoolean("showDiscovery", true),
         showCalendar = json.optBoolean("showCalendar", true),
-        showCommunity = json.optBoolean("showCommunity", true),
+        showCommunity = json.optBoolean("showCommunity", DEFAULT_SHOW_COMMUNITY_TAB),
         showStatistics = json.optBoolean("showStatistics", false),
+        showAssistant = json.optBoolean("showAssistant", false),
+        showAgentEntryInHome = json.optBoolean("showAgentEntryInHome", true),
+        showAgentEntryInProfile = json.optBoolean("showAgentEntryInProfile", true),
+        showAgentEntryInDetail = json.optBoolean("showAgentEntryInDetail", true),
         detailModuleOrder = DetailModule.parseOrder(json.optString("detailModuleOrder")),
         cardInfoOrder = CardInfoField.parseOrder(json.optString("cardInfoOrder")),
         hiddenDetailModules = DetailModule.parseSet(json.optString("hiddenDetailModules")),
@@ -268,6 +278,9 @@ object AppearanceSettingsCodec {
         clipboardShareDetection = json.optBoolean("clipboardShareDetection", false),
         statusChipFilled = json.optBoolean("statusChipFilled", true),
         showVersionInProfile = json.optBoolean("showVersionInProfile", true),
-        showCommunityActivityInProfile = json.optBoolean("showCommunityActivityInProfile", true),
+        showCommunityActivityInProfile = json.optBoolean(
+            "showCommunityActivityInProfile",
+            DEFAULT_SHOW_COMMUNITY_ACTIVITY_IN_PROFILE,
+        ),
     ).normalizedNavigationVisibility()
 }

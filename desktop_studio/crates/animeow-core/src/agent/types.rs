@@ -190,6 +190,21 @@ impl Default for AutoApprovePolicy {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStarterPrompt {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub tag: String,
+    pub title: String,
+    #[serde(default)]
+    pub desc: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slash: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentPolicyConfig {
@@ -197,7 +212,7 @@ pub struct AgentPolicyConfig {
     pub trust_mode: String,
     pub enabled_groups: EnabledToolGroups,
     pub default_anti_spoiler: bool,
-    /// 自动触发滚动摘要压缩的上下文 Token 阈值（默认 32000，不硬删长对话）
+    /// 自动触发滚动摘要压缩的上下文 Token 阈值（默认 80000，不硬删长对话）
     #[serde(default = "default_auto_compact_tokens")]
     pub auto_compact_tokens: u32,
     /// 压缩后仍原文保留的最近对话轮数（默认 8 轮）
@@ -214,10 +229,19 @@ pub struct AgentPolicyConfig {
     /// 回填标签时默认过滤形态/地区/改编来源/制作组类元数据标签
     #[serde(default = "default_true")]
     pub filter_metadata_tags: bool,
+    /// 关闭对话中切换人设引发上下文缓存重算的提示
+    #[serde(default)]
+    pub suppress_persona_cache_notice: bool,
+    /// 助手模式自定义开场白卡片（None 表示使用系统默认）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_starter_prompts: Option<Vec<AgentStarterPrompt>>,
+    /// 纯扮演模式自定义开场白卡片（None 表示使用系统默认）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roleplay_starter_prompts: Option<Vec<AgentStarterPrompt>>,
 }
 
 fn default_auto_compact_tokens() -> u32 {
-    32_000
+    80_000
 }
 
 fn default_keep_recent_turns() -> u32 {
@@ -237,8 +261,140 @@ impl Default for AgentPolicyConfig {
             auto_approve: AutoApprovePolicy::default(),
             cover_storage_policy: default_cover_storage_policy(),
             filter_metadata_tags: true,
+            suppress_persona_cache_notice: false,
+            assistant_starter_prompts: None,
+            roleplay_starter_prompts: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonaMode {
+    #[default]
+    AssistantRoleplay,
+    PureRoleplay,
+}
+
+impl PersonaMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AssistantRoleplay => "assistant_roleplay",
+            Self::PureRoleplay => "pure_roleplay",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "assistant_roleplay" | "assistant" => Some(Self::AssistantRoleplay),
+            "pure_roleplay" | "pure" => Some(Self::PureRoleplay),
+            _ => None,
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Self {
+        Self::parse(raw).unwrap_or(Self::AssistantRoleplay)
+    }
+
+    pub const fn is_pure_roleplay(self) -> bool {
+        matches!(self, Self::PureRoleplay)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPersona {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub mode: PersonaMode,
+    pub system_prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_character_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_work_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_work_id: Option<i64>,
+    pub anti_spoiler_work_lock: bool,
+    #[serde(default)]
+    pub allow_library_read: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveAgentPersonaInput {
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub mode: Option<PersonaMode>,
+    pub system_prompt: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub linked_character_id: Option<i64>,
+    #[serde(default)]
+    pub linked_work_kind: Option<String>,
+    #[serde(default)]
+    pub linked_work_id: Option<i64>,
+    #[serde(default)]
+    pub anti_spoiler_work_lock: Option<bool>,
+    #[serde(default)]
+    pub allow_library_read: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratePersonaCardInput {
+    pub character_name: String,
+    #[serde(default)]
+    pub work_title: Option<String>,
+    #[serde(default)]
+    pub linked_character_id: Option<i64>,
+    #[serde(default)]
+    pub mode: Option<PersonaMode>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub extra_requirements: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratedPersonaCardDraft {
+    pub name: String,
+    pub summary: String,
+    pub mode: PersonaMode,
+    pub system_prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_character_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_work_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_work_id: Option<i64>,
+    pub anti_spoiler_work_lock: bool,
+    #[serde(default)]
+    pub allow_library_read: bool,
+    #[serde(default)]
+    pub sources_used: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentConversationPersona {
+    pub id: String,
+    pub name: String,
+    pub mode: PersonaMode,
+    pub fingerprint: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -285,6 +441,8 @@ pub struct VerifyJobSummary {
     pub probable_count: usize,
     pub no_match_count: usize,
     pub failed_count: usize,
+    #[serde(default)]
+    pub ready_to_bind_count: usize,
     pub verify_ids: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -333,8 +491,20 @@ pub fn is_verify_match_exact(match_type: Option<&str>, status: &str) -> bool {
     matches!(match_type, Some("exact_match" | "exact")) || status == "exact"
 }
 
-/// 单一判定源：核实条目是否处于“可直接生成绑定方案”状态。
+/// 单一判定源：核实条目在本地藏品库中是否已存在外部绑定。
+pub fn is_verify_item_already_bound(item: &VerifyJobItem) -> bool {
+    item.local_meta
+        .get("existingExternalId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+}
+
+/// 单一判定源：核实条目是否处于“可直接生成绑定方案”状态（已存在本地外部绑定的条目不纳入待绑定）。
 pub fn is_verify_item_ready_to_bind(item: &VerifyJobItem) -> bool {
+    if is_verify_item_already_bound(item) {
+        return false;
+    }
     let has_eid = item
         .chosen_external_id
         .as_deref()
@@ -395,6 +565,30 @@ pub struct ToolCallRecord {
         alias = "extra_content"
     )]
     pub extra_content: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentConversationProvider {
+    pub name: String,
+    pub provider_id: Option<String>,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachedImportFileMeta {
+    pub file_id: String,
+    pub file_name: String,
+    #[serde(default)]
+    pub file_ext: String,
+    #[serde(default)]
+    pub sheet_name: String,
+    pub total_rows: usize,
+    #[serde(default)]
+    pub headers: Vec<String>,
 }
 
 impl ToolCallRecord {
@@ -461,6 +655,99 @@ pub struct ProposalItemDiff {
     pub after: String,
 }
 
+/// 提案生命周期状态强类型枚举（与 SQLite 及前端 JSON 的 snake_case 字符串 100% 兼容）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalStatus {
+    Pending,
+    Applied,
+    AutoApplied,
+    Noop,
+    Rejected,
+    Reverted,
+    Unconfirmed,
+    Expired,
+}
+
+impl ProposalStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Applied => "applied",
+            Self::AutoApplied => "auto_applied",
+            Self::Noop => "noop",
+            Self::Rejected => "rejected",
+            Self::Reverted => "reverted",
+            Self::Unconfirmed => "unconfirmed",
+            Self::Expired => "expired",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "pending" => Some(Self::Pending),
+            "applied" => Some(Self::Applied),
+            "auto_applied" => Some(Self::AutoApplied),
+            "noop" => Some(Self::Noop),
+            "rejected" => Some(Self::Rejected),
+            "reverted" => Some(Self::Reverted),
+            "unconfirmed" => Some(Self::Unconfirmed),
+            "expired" => Some(Self::Expired),
+            _ => None,
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Self {
+        match Self::parse(raw) {
+            Some(status) => status,
+            None => {
+                eprintln!("[animeow-agent] 未知的提案状态值 `{raw}`，已安全降级为 unconfirmed");
+                Self::Unconfirmed
+            }
+        }
+    }
+
+    pub const fn is_applied(self) -> bool {
+        matches!(self, Self::Applied | Self::AutoApplied)
+    }
+
+    pub const fn is_pending(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    pub const fn confirmed_by(self) -> Option<&'static str> {
+        match self {
+            Self::AutoApplied => Some("auto"),
+            Self::Applied | Self::Reverted => Some("user"),
+            Self::Pending
+            | Self::Noop
+            | Self::Rejected
+            | Self::Unconfirmed
+            | Self::Expired => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ProposalStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl AsRef<str> for ProposalStatus {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::str::FromStr for ProposalStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| format!("未知的提案状态：`{s}`"))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentProposal {
@@ -469,8 +756,7 @@ pub struct AgentProposal {
     pub kind: String,
     pub title: String,
     pub summary: String,
-    /// "pending" | "applied" | "auto_applied" | "noop" | "rejected" | "reverted" | "unconfirmed" | "expired"
-    pub status: String,
+    pub status: ProposalStatus,
     pub ops: Value,
     pub diffs: Vec<ProposalItemDiff>,
     pub can_revert: bool,
@@ -491,9 +777,9 @@ pub struct AgentProposal {
 }
 
 /// 提案已真实落库状态的单一判定源（含手动确认 `applied` 与安全自动审批 `auto_applied`）。
-/// 所有需要判断是否已执行/可撤销/防重生成重复写入的分支必须统一调用本函数，严禁散落手写 `status == "applied"`。
+/// 兼容旧字符串调用方；强类型 `ProposalStatus` 调用方优先使用 `status.is_applied()`。
 pub fn is_proposal_applied_status(status: &str) -> bool {
-    matches!(status, "applied" | "auto_applied")
+    ProposalStatus::parse(status).is_some_and(ProposalStatus::is_applied)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -656,6 +942,8 @@ pub struct AgentMessage {
     pub stopped: bool,
     #[serde(default)]
     pub web_sources: Vec<WebSourceCitation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached_file: Option<AttachedImportFileMeta>,
     pub created_at: String,
 }
 
@@ -822,6 +1110,9 @@ pub struct SendAgentMessageInput {
     /// 本会话临时自动托管开关（仅作用于当前轮次，切会话或重启自动复位）
     #[serde(default)]
     pub session_autopilot: bool,
+    /// 结构化附加导入文件元数据（供前端渲染附件卡片，模型所需上下文由后端注入运行态上下文）
+    #[serde(default)]
+    pub attached_file: Option<AttachedImportFileMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -838,6 +1129,9 @@ pub enum AgentStreamEvent {
     Started {
         user_message: AgentMessage,
         active_groups: Vec<String>,
+        model_provider: AgentConversationProvider,
+        #[serde(default)]
+        persona: Option<AgentConversationPersona>,
     },
     StepStart {
         step: u32,
@@ -896,6 +1190,10 @@ pub enum AgentStreamEvent {
         error: DiagnosticError,
         partial_message: Option<AgentMessage>,
     },
+    SessionTitleUpdated {
+        session_id: String,
+        title: String,
+    },
 }
 
 #[cfg(test)]
@@ -926,16 +1224,31 @@ mod tests {
             runtime_context: None,
             stopped: false,
             web_sources: vec![],
+            attached_file: None,
             created_at: "2026-11-20T00:00:00Z".into(),
         };
         let started = serde_json::to_value(AgentStreamEvent::Started {
             user_message: msg.clone(),
             active_groups: vec!["read".into()],
+            model_provider: AgentConversationProvider {
+                name: "测试模型".into(),
+                provider_id: Some("openai".into()),
+                base_url: "https://example.com/v1".into(),
+                profile_id: Some("prof_1".into()),
+            },
+            persona: Some(AgentConversationPersona {
+                id: "curator".into(),
+                name: "温和策展官".into(),
+                mode: PersonaMode::AssistantRoleplay,
+                fingerprint: "abc123".into(),
+            }),
         })
         .unwrap();
         assert_eq!(started["type"], "started");
         assert!(started.get("userMessage").is_some());
         assert!(started.get("activeGroups").is_some());
+        assert_eq!(started["modelProvider"]["providerId"], "openai");
+        assert_eq!(started["persona"]["mode"], "assistant_roleplay");
         assert!(started.get("user_message").is_none());
 
         let step = serde_json::to_value(AgentStreamEvent::StepStart {
@@ -953,5 +1266,45 @@ mod tests {
         .unwrap();
         assert_eq!(done["type"], "done");
         assert!(done.get("assistantMessage").is_some());
+
+        let titled = serde_json::to_value(AgentStreamEvent::SessionTitleUpdated {
+            session_id: "s1".into(),
+            title: "十月新番整理".into(),
+        })
+        .unwrap();
+        assert_eq!(titled["type"], "sessionTitleUpdated");
+        assert_eq!(titled["sessionId"], "s1");
+        assert_eq!(titled["title"], "十月新番整理");
+    }
+
+    #[test]
+    fn proposal_status_enum_roundtrips_json_and_predicates() {
+        let cases = [
+            (ProposalStatus::Pending, "pending", false, true, None),
+            (ProposalStatus::Applied, "applied", true, false, Some("user")),
+            (ProposalStatus::AutoApplied, "auto_applied", true, false, Some("auto")),
+            (ProposalStatus::Noop, "noop", false, false, None),
+            (ProposalStatus::Rejected, "rejected", false, false, None),
+            (ProposalStatus::Reverted, "reverted", false, false, Some("user")),
+            (ProposalStatus::Unconfirmed, "unconfirmed", false, false, None),
+            (ProposalStatus::Expired, "expired", false, false, None),
+        ];
+        for (variant, raw, applied, pending, confirmed_by) in cases {
+            assert_eq!(variant.as_str(), raw);
+            assert_eq!(ProposalStatus::parse(raw), Some(variant));
+            assert_eq!(ProposalStatus::from_db_str(raw), variant);
+            assert_eq!(variant.is_applied(), applied);
+            assert_eq!(variant.is_pending(), pending);
+            assert_eq!(variant.confirmed_by(), confirmed_by);
+            assert_eq!(is_proposal_applied_status(raw), applied);
+
+            let serialized = serde_json::to_string(&variant).unwrap();
+            assert_eq!(serialized, format!("\"{raw}\""));
+            let deserialized: ProposalStatus = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(deserialized, variant);
+        }
+
+        assert_eq!(ProposalStatus::parse("unknown_legacy_state"), None);
+        assert_eq!(ProposalStatus::from_db_str("unknown_legacy_state"), ProposalStatus::Unconfirmed);
     }
 }

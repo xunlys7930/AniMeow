@@ -5,29 +5,22 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.animeow.app.AniMeowApplication
-import com.animeow.app.data.local.DiagnosticLogEntity
+import com.animeow.app.data.diagnostics.DiagnosticLogEntry
+import com.animeow.app.data.diagnostics.DiagnosticStorageStatus
 import com.animeow.app.util.runCatchingCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 data class DiagnosticsUiState(
     val enabled: Boolean = false,
-    val logs: List<DiagnosticLogEntity> = emptyList(),
+    val logs: List<DiagnosticLogEntry> = emptyList(),
+    val storage: DiagnosticStorageStatus = DiagnosticStorageStatus(),
     val busy: Boolean = false,
     val message: String? = null,
-) {
-    val copyText: String
-        get() = buildString {
-            appendLine("# AniMeow 诊断日志")
-            logs.forEach { log ->
-                appendLine("[${log.timestamp}] [${log.level}] ${log.message}")
-                log.stackTrace?.let(::appendLine)
-                appendLine("---")
-            }
-        }
-}
+)
 
 class DiagnosticsViewModel(application: Application) : AndroidViewModel(application) {
     private val service = (application as AniMeowApplication).operationLog
@@ -35,6 +28,9 @@ class DiagnosticsViewModel(application: Application) : AndroidViewModel(applicat
     val state: StateFlow<DiagnosticsUiState> = _state.asStateFlow()
 
     init {
+        viewModelScope.launch {
+            service.storageStatus.collect { status -> _state.update { it.copy(storage = status) } }
+        }
         refresh()
     }
 
@@ -49,16 +45,19 @@ class DiagnosticsViewModel(application: Application) : AndroidViewModel(applicat
                     message = if (enabled) "操作日志已开启" else "操作日志已关闭",
                 )
             },
-            onFailure = { _state.value.copy(busy = false, message = it.message ?: "日志设置保存失败") },
+            onFailure = { _state.value.copy(enabled = service.enabled, busy = false, message = "无法保存日志设置，请重试") },
         )
     }
 
     fun refresh() = viewModelScope.launch {
         if (_state.value.busy) return@launch
         _state.value = _state.value.copy(busy = true)
-        _state.value = runCatchingCancellable { service.loadLogs() }.fold(
+        _state.value = runCatchingCancellable {
+            service.recoverCrashes()
+            service.loadLogs()
+        }.fold(
             onSuccess = { _state.value.copy(logs = it, busy = false) },
-            onFailure = { _state.value.copy(busy = false, message = it.message ?: "读取日志失败") },
+            onFailure = { _state.value.copy(busy = false, message = "读取日志失败，请重试") },
         )
     }
 
@@ -67,7 +66,7 @@ class DiagnosticsViewModel(application: Application) : AndroidViewModel(applicat
         _state.value = _state.value.copy(busy = true, message = null)
         _state.value = runCatchingCancellable { service.clear() }.fold(
             onSuccess = { _state.value.copy(logs = emptyList(), busy = false, message = "诊断日志已清空") },
-            onFailure = { _state.value.copy(busy = false, message = it.message ?: "诊断日志清空失败") },
+            onFailure = { _state.value.copy(busy = false, message = "部分诊断记录未能清空，请重试") },
         )
     }
 
@@ -76,9 +75,13 @@ class DiagnosticsViewModel(application: Application) : AndroidViewModel(applicat
         _state.value = _state.value.copy(busy = true)
         _state.value = runCatchingCancellable { service.export(uri) }.fold(
             onSuccess = { count -> _state.value.copy(busy = false, message = "已导出 $count 条日志") },
-            onFailure = { _state.value.copy(busy = false, message = it.message ?: "导出日志失败") },
+            onFailure = { _state.value.copy(busy = false, message = "导出日志失败，请重试") },
         )
     }
+
+    suspend fun copyReport(): String? = runCatchingCancellable { service.report().first }
+        .onFailure { _state.update { it.copy(message = "复制日志失败，请重试") } }
+        .getOrNull()
 
     fun clearMessage() {
         _state.value = _state.value.copy(message = null)

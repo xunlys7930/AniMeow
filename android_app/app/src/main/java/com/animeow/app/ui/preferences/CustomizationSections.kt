@@ -2,6 +2,7 @@ package com.animeow.app.ui.preferences
 
 import com.animeow.app.data.preferences.personalizationSections
 import com.animeow.app.data.preferences.personalizationFields
+import com.animeow.app.data.preferences.findPersonalizationControl
 
 internal typealias CustomizationSection = com.animeow.app.data.preferences.PersonalizationSection
 internal val customizationSections get() = personalizationSections
@@ -47,7 +48,7 @@ internal fun customizationCategories(key: String): Set<String> = when (key) {
 internal data class CustomizationSearchTarget(val key: String, val section: String, val title: String, val path: String)
 
 internal fun customizationControlTarget(query: String): CustomizationSearchTarget? {
-    val field = personalizationFields.values.flatten().firstOrNull { it.control?.aliases?.contains(query.trim()) == true } ?: return null
+    val field = findPersonalizationControl(query) ?: return null
     val control = field.control!!
     val key = control.key
     val section = field.searchSection!!

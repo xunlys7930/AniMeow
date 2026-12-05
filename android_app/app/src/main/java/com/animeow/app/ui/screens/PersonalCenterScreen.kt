@@ -83,12 +83,17 @@ import com.animeow.app.ui.community.CommunityProfileEditorDialog
 import com.animeow.app.ui.community.CommunityInboxButton
 import com.animeow.app.ui.community.authenticatedCommunityImageModel
 import com.animeow.app.ui.community.formatCommunityTime
+import com.animeow.app.ui.components.AppSurfaceCard
+import com.animeow.app.ui.components.AppSurfaceRole
+import com.animeow.app.ui.theme.DEFAULT_SHOW_COMMUNITY_ACTIVITY_IN_PROFILE
+import com.animeow.app.ui.theme.tabularNumbers
 import com.animeow.app.ui.components.animatedPressClick
 import com.animeow.app.ui.components.motionAnimateItem
 import com.animeow.app.ui.statistics.StatisticsUiState
 import com.animeow.app.ui.statistics.StatisticsViewModel
 import com.animeow.app.ui.maintenance.SupportDevelopmentCard
-import kotlinx.coroutines.flow.firstOrNull
+import com.animeow.app.data.reader.observeRecentBookReading
+import com.animeow.app.ui.reader.NoveliaDownloadsSheet
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -110,12 +115,13 @@ fun PersonalCenterScreen(
     unreadAnnouncements: Int = 0,
     onBack: (() -> Unit)? = null,
     showVersion: Boolean = true,
-    showCommunityActivity: Boolean = true,
+    showCommunityActivity: Boolean = DEFAULT_SHOW_COMMUNITY_ACTIVITY_IN_PROFILE,
     viewModel: PersonalCenterViewModel = viewModel(),
     statisticsViewModel: StatisticsViewModel = viewModel(),
     onSupportRequested: (() -> Unit)? = null,
     onOpenAnimeDetail: (Long) -> Unit = {},
     onLegadoSyncRequested: () -> Unit = {},
+    onAgentRequested: (() -> Unit)? = null,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val statistics by statisticsViewModel.state.collectAsStateWithLifecycle()
@@ -148,6 +154,11 @@ fun PersonalCenterScreen(
                     }
                 },
                 actions = {
+                    onAgentRequested?.let { openAgent ->
+                        IconButton(onClick = openAgent) {
+                            Icon(AppIcons.Sparkles, contentDescription = "AI 助手")
+                        }
+                    }
                     onMessagesRequested?.let { CommunityInboxButton(unreadMessages, it) }
                     IconButton(onClick = onSettingsRequested) {
                         Icon(AppIcons.Settings, contentDescription = "设置")
@@ -224,7 +235,7 @@ internal fun PersonalCenterContent(
     onSupport: (() -> Unit)? = null,
     onOpenAnimeDetail: (Long) -> Unit = {},
     onLegadoSync: () -> Unit = {},
-    showCommunityActivity: Boolean = true,
+    showCommunityActivity: Boolean = DEFAULT_SHOW_COMMUNITY_ACTIVITY_IN_PROFILE,
 ) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -249,24 +260,37 @@ internal fun PersonalCenterContent(
                 PersonalShortcuts(onReminders, onLogin, onCustomization, onTools)
             }
             item(key = "watch-records") {
-                WatchRecordsCard(
-                    onBangumiSync = onLogin,
-                    onRecentBooks = { showRecentBooks = true },
-                    onLegadoSync = onLegadoSync,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                )
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("记录与同步", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 4.dp))
+                    WatchRecordsCard(
+                        onBangumiSync = onLogin,
+                        onRecentBooks = { showRecentBooks = true },
+                        onLegadoSync = onLegadoSync,
+                    )
+                }
             }
             if (onSupport != null) item(key = "support") {
-                SupportDevelopmentCard(onSupport, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                SupportDevelopmentCard(onSupport, Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
             }
             if (onAnnouncements != null) item(key = "announcements") {
-                Surface(shape = MaterialTheme.shapes.large,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
+                AppSurfaceCard(
+                    role = AppSurfaceRole.SECONDARY_CONTAINER,
+                    shape = MaterialTheme.shapes.large,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
                         .clip(MaterialTheme.shapes.large)
-                        .animatedPressClick(onClickLabel = "查看消息与公告", onClick = onAnnouncements)) {
+                        .animatedPressClick(onClickLabel = "查看消息与公告", onClick = onAnnouncements),
+                ) {
                     Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Icon(AppIcons.Notification, null, Modifier.size(22.dp))
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.8f),
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(AppIcons.Notification, null, Modifier.size(19.dp), tint = MaterialTheme.colorScheme.primary)
+                            }
+                        }
                         Column(Modifier.weight(1f)) {
                             Text("消息与公告", fontWeight = FontWeight.SemiBold)
                             Text(if (unreadAnnouncements > 0) "$unreadAnnouncements 条未读 · 来自开发者" else "版本消息与小喵的近况",
@@ -405,7 +429,12 @@ private fun WatchRecordsCard(
     val scope = rememberCoroutineScope()
     var history by remember { mutableStateOf<String?>(null) }
     var downloads by remember { mutableStateOf<String?>(null) }
-    var recentReading by remember { mutableStateOf<String?>(null) }
+    val recentReading by remember(context) { observeRecentBookReading(context, 1) }
+        .collectAsStateWithLifecycle(initialValue = null)
+    var showNovelDownloads by rememberSaveable { mutableStateOf(false) }
+    if (showNovelDownloads) {
+        NoveliaDownloadsSheet(onDismiss = { showNovelDownloads = false })
+    }
     suspend fun reload() {
         history = runCatching { PlaybackHistory(context).entries().firstOrNull() }.getOrNull()?.let { entry ->
             listOfNotNull(entry.title, entry.episode.takeIf(String::isNotBlank),
@@ -414,51 +443,59 @@ private fun WatchRecordsCard(
         downloads = runCatching { PlaybackDownloads.get(context).list() }.getOrNull()?.let { rows ->
             if (rows.isEmpty()) "暂无下载" else "${rows.count { it.state == Download.STATE_COMPLETED }} 个已下载 · 共 ${rows.size} 个任务"
         } ?: "暂无下载"
-        recentReading = runCatching {
-            val db = com.animeow.app.data.local.AniMeowDatabase.getInstance(context)
-            val latest = db.bookReadingDao().observeRecentStates(1).firstOrNull()?.firstOrNull()
-            if (latest == null) {
-                "暂无阅读记录 · 支持本地 TXT / EPUB 与《开源阅读》"
-            } else {
-                val bookTitle = db.libraryDao().getAnime(latest.animeId)?.title ?: "书籍"
-                val chapter = when {
-                    latest.hasLocalBook -> latest.chapterTitle ?: "第 ${latest.chapterIndex + 1} 章"
-                    latest.hasLegadoLink -> latest.legadoChapterTitle ?: "第 ${(latest.legadoChapterIndex ?: 0) + 1} 章"
-                    else -> "查看详情"
-                }
-                "$bookTitle · $chapter"
-            }
-        }.getOrDefault("续读本地 TXT / EPUB 电子书与《开源阅读》记录")
     }
     LaunchedEffect(Unit) { reload() }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { scope.launch { reload() } }
-    Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = modifier.fillMaxWidth()) {
-        Column {
-            WatchRecordRow(AppIcons.History, "观看记录", history ?: "读取中…") {
-                context.startActivity(PlaybackActivity.history(context))
-            }
-            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
-            WatchRecordRow(AppIcons.Book, "最近阅读", recentReading ?: "读取中…", onRecentBooks)
-            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
-            WatchRecordRow(AppIcons.Download, "下载记录", downloads ?: "读取中…") {
-                context.startActivity(PlaybackActivity.downloads(context))
-            }
-            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
-            WatchRecordRow(AppIcons.CloudDone, "Bangumi 同步", "连接账号、自动同步进度或上传本机收藏", onBangumiSync)
-            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
-            WatchRecordRow(AppIcons.Sync, "《开源阅读》同步", "从本地备份、WebDAV 或局域网同步小说进度", onLegadoSync)
+    AppSurfaceCard(
+        role = AppSurfaceRole.SECONDARY_CONTAINER,
+        shape = MaterialTheme.shapes.large,
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        WatchRecordRow(AppIcons.History, "观看记录", history ?: "读取中…", MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.primary) {
+            context.startActivity(PlaybackActivity.history(context))
         }
+        HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+        val latestReading = recentReading?.firstOrNull()
+        val readingLabel = when {
+            latestReading != null -> "${latestReading.title} · ${latestReading.description}"
+            recentReading == null -> "读取中…"
+            else -> "暂无阅读记录"
+        }
+        WatchRecordRow(AppIcons.Book, "最近阅读", readingLabel, MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.secondary, onRecentBooks)
+        HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+        WatchRecordRow(AppIcons.Download, "小说下载", "查看、续读或移除 Novelia 下载", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.tertiary) {
+            showNovelDownloads = true
+        }
+        HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+        WatchRecordRow(AppIcons.Download, "下载记录", downloads ?: "读取中…", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.tertiary) {
+            context.startActivity(PlaybackActivity.downloads(context))
+        }
+        HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+        WatchRecordRow(AppIcons.CloudDone, "Bangumi 同步", "连接账号、自动同步进度或上传本机收藏", MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.primary, onBangumiSync)
+        HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+        WatchRecordRow(AppIcons.Sync, "《开源阅读》同步", "从本地备份、WebDAV 或局域网同步小说进度", MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.secondary, onLegadoSync)
     }
 }
 
 @Composable
-private fun WatchRecordRow(icon: IconGlyph, title: String, subtitle: String, open: () -> Unit) {
+private fun WatchRecordRow(
+    icon: IconGlyph,
+    title: String,
+    subtitle: String,
+    badgeColor: androidx.compose.ui.graphics.Color,
+    iconTint: androidx.compose.ui.graphics.Color,
+    open: () -> Unit,
+) {
     Row(
         Modifier.fillMaxWidth().animatedPressClick(onClick = open).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Icon(icon, null, Modifier.size(22.dp))
+        Surface(shape = CircleShape, color = badgeColor.copy(alpha = 0.72f), modifier = Modifier.size(34.dp)) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(icon, null, Modifier.size(18.dp), tint = iconTint)
+            }
+        }
         Column(Modifier.weight(1f)) {
             Text(title, fontWeight = FontWeight.SemiBold)
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -555,7 +592,7 @@ private fun PersonalStat(modifier: Modifier, value: Int, label: String, onClick:
         modifier.animatedPressClick(role = Role.Button, onClickLabel = "查看追番统计", onClick = onClick).heightIn(min = 48.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text(value.toString(), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        Text(value.toString(), style = MaterialTheme.typography.titleLarge.tabularNumbers, fontWeight = FontWeight.Bold)
         Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
@@ -593,10 +630,18 @@ private fun PersonalShortcuts(onReminders: () -> Unit, onCloud: () -> Unit, onCu
                     row.forEach { (icon, label, action) ->
                         Column(
                             Modifier.weight(1f).clip(MaterialTheme.shapes.large).animatedPressClick(role = Role.Button, onClickLabel = label, onClick = action)
-                                .padding(vertical = 12.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp),
+                                .padding(vertical = 10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                                modifier = Modifier.size(42.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(21.dp))
+                                }
+                            }
                             Text(label, style = MaterialTheme.typography.labelMedium)
                         }
                     }
@@ -608,10 +653,11 @@ private fun PersonalShortcuts(onReminders: () -> Unit, onCloud: () -> Unit, onCu
 
 @Composable
 private fun PersonalPostCard(post: CommunityPost, token: String?, ownPost: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Surface(
+    AppSurfaceCard(
         modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
             .clip(MaterialTheme.shapes.large).animatedPressClick(role = Role.Button, onClickLabel = "查看帖子详情", onClick = onClick),
-        shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow,
+        role = AppSurfaceRole.SECONDARY_CONTAINER,
+        shape = MaterialTheme.shapes.large,
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {

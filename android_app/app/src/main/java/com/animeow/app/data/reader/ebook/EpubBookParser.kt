@@ -25,6 +25,7 @@ object EpubBookParser {
     fun parseCatalog(
         epubFile: File,
         fallbackTitle: String,
+        requireChapterEntries: Boolean = false,
     ): ParsedEbookCatalog {
         ZipFile(epubFile).use { zip ->
             validateZipSafety(zip)
@@ -132,6 +133,12 @@ object EpubBookParser {
 
             val chapters = spineItems.mapIndexed { idx, item ->
                 val rawPath = item.href.substringBefore('#')
+                if (requireChapterEntries) {
+                    val entry = findEntry(zip, rawPath)
+                    require(entry != null && !entry.isDirectory && entry.size in 1..MAX_XML_BYTES.toLong()) {
+                        "EPUB 中有章节缺失或大小异常"
+                    }
+                }
                 val mappedTitle = tocTitleByPath[rawPath]
                     ?: sniffChapterTitle(zip, rawPath)
                     ?: "第 ${idx + 1} 节"
@@ -435,7 +442,11 @@ object EpubBookParser {
     }
 
     private fun sniffChapterTitle(zip: ZipFile, entryPath: String): String? {
-        val text = readEntryText(zip, entryPath, maxBytes = 64 * 1024) ?: return null
+        val entry = findEntry(zip, entryPath) ?: return null
+        val text = zip.getInputStream(entry).use { input ->
+            readStreamLimited(input, maxBytes = 64 * 1024, prefixOnly = true).toString(Charsets.UTF_8)
+                .trimStart('\uFEFF')
+        }
         val hMatch = Regex("<h[1-3][^>]*>([\\s\\S]{1,120}?)</h[1-3]>", RegexOption.IGNORE_CASE).find(text)
         if (hMatch != null) {
             val clean = stripHtmlTags(hMatch.groupValues[1])
@@ -491,12 +502,13 @@ object EpubBookParser {
         }
     }
 
-    private fun readStreamLimited(input: InputStream, maxBytes: Int): ByteArray {
+    private fun readStreamLimited(input: InputStream, maxBytes: Int, prefixOnly: Boolean = false): ByteArray {
         val out = ByteArrayOutputStream()
         val buf = ByteArray(DEFAULT_BUFFER_SIZE)
         var total = 0
-        while (true) {
-            val n = input.read(buf)
+        while (!prefixOnly || total < maxBytes) {
+            val requested = if (prefixOnly) minOf(buf.size, maxBytes - total) else buf.size
+            val n = input.read(buf, 0, requested)
             if (n < 0) break
             total += n
             require(total <= maxBytes) { "EPUB 单章节或资源超过安全限制" }

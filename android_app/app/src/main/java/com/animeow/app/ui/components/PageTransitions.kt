@@ -2,98 +2,66 @@ package com.animeow.app.ui.components
 
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.core.tween
+import com.animeow.app.ui.theme.MotionLevel
 import com.animeow.app.ui.theme.PageTransitionStyle
 import kotlin.math.roundToInt
 
-fun pageSwitchEnterTransition(
-    style: PageTransitionStyle,
-    durationMillis: Int,
-    direction: Int,
-    reduced: Boolean = false,
-): EnterTransition = when (style) {
-    PageTransitionStyle.REFINED_SLIDE -> slideEnter(durationMillis, direction, scaledFraction(1f, reduced))
-    PageTransitionStyle.PARALLAX -> slideEnter(durationMillis, direction, scaledFraction(0.76f, reduced))
-    PageTransitionStyle.CARD_STACK -> slideEnter(durationMillis, direction, scaledFraction(0.62f, reduced)) +
-        scaleIn(tween(durationMillis, easing = AniMeowEnterEasing), initialScale = if (reduced) 0.985f else 0.94f)
-    PageTransitionStyle.SOFT_FADE -> fadeIn(tween(durationMillis, easing = AniMeowEnterEasing)) +
-        scaleIn(tween(durationMillis, easing = AniMeowEnterEasing), initialScale = 0.985f)
+internal class PageTransitions(
+    private val style: PageTransitionStyle,
+    private val motion: MotionLevel,
+    transparentPages: Boolean = false,
+) {
+    // Give shorter slides enough frames to settle in reduced motion.
+    private val duration = scaledMotionDurationMillis(if (motion == MotionLevel.REDUCED) 400 else 320, motion)
+    private val fadeThrough = transparentPages || style == PageTransitionStyle.SOFT_FADE
+    private val fadeHandoff = duration * 2 / 5
+
+    fun enter(direction: Int, foreground: Boolean = true, switchingTabs: Boolean = true): EnterTransition {
+        if (motion == MotionLevel.NONE) return EnterTransition.None
+        val distance = slideFraction(foreground, switchingTabs)
+        var transition = if (distance == 0f) EnterTransition.None else slideInHorizontally(
+            animationSpec = tween(duration, easing = AniMeowStandardEasing),
+            initialOffsetX = { width -> (width * distance * direction).roundToInt() },
+        )
+        if (foreground && style == PageTransitionStyle.CARD_STACK && motion == MotionLevel.FULL) {
+            transition += scaleIn(tween(duration, easing = AniMeowStandardEasing), initialScale = 0.94f)
+        }
+        if (fadeThrough) {
+            transition += fadeIn(tween(duration - fadeHandoff, delayMillis = fadeHandoff, easing = AniMeowStandardEasing))
+        }
+        return transition
+    }
+
+    fun exit(direction: Int, foreground: Boolean = false, switchingTabs: Boolean = true): ExitTransition {
+        if (motion == MotionLevel.NONE) return ExitTransition.None
+        val distance = slideFraction(foreground, switchingTabs)
+        var transition = if (distance == 0f) ExitTransition.None else slideOutHorizontally(
+            animationSpec = tween(duration, easing = AniMeowStandardEasing),
+            targetOffsetX = { width -> (-width * distance * direction).roundToInt() },
+        )
+        if (foreground && style == PageTransitionStyle.CARD_STACK && motion == MotionLevel.FULL) {
+            transition += scaleOut(tween(duration, easing = AniMeowStandardEasing), targetScale = 0.94f)
+        }
+        if (fadeThrough) {
+            transition += fadeOut(tween(fadeHandoff, easing = AniMeowStandardEasing))
+        }
+        return transition
+    }
+
+    private fun slideFraction(foreground: Boolean, switchingTabs: Boolean): Float {
+        val fraction = when (style) {
+            PageTransitionStyle.REFINED_SLIDE -> if (foreground || switchingTabs) 1f else 0.24f
+            PageTransitionStyle.PARALLAX -> if (foreground) 1f else if (switchingTabs) 0.28f else 0.16f
+            PageTransitionStyle.CARD_STACK -> if (foreground) 1f else if (switchingTabs) 0.12f else 0.08f
+            PageTransitionStyle.SOFT_FADE -> 0f
+        }
+        return if (motion == MotionLevel.REDUCED) fraction * 0.35f else fraction
+    }
 }
-
-fun pageSwitchExitTransition(
-    style: PageTransitionStyle,
-    durationMillis: Int,
-    direction: Int,
-    reduced: Boolean = false,
-): ExitTransition = when (style) {
-    PageTransitionStyle.REFINED_SLIDE -> slideExit(durationMillis, -direction, scaledFraction(1f, reduced))
-    PageTransitionStyle.PARALLAX -> slideExit(durationMillis, -direction, scaledFraction(0.28f, reduced))
-    PageTransitionStyle.CARD_STACK -> slideExit(durationMillis, -direction, scaledFraction(0.12f, reduced)) +
-        scaleOut(tween(durationMillis, easing = AniMeowExitEasing), targetScale = if (reduced) 0.995f else 0.98f)
-    PageTransitionStyle.SOFT_FADE -> fadeOut(tween(durationMillis, easing = AniMeowExitEasing)) +
-        scaleOut(tween(durationMillis, easing = AniMeowExitEasing), targetScale = 0.99f)
-}
-
-fun pageForwardEnterTransition(
-    style: PageTransitionStyle,
-    durationMillis: Int,
-    reduced: Boolean = false,
-): EnterTransition = pageSwitchEnterTransition(style, durationMillis, direction = 1, reduced = reduced)
-
-fun pageForwardExitTransition(
-    style: PageTransitionStyle,
-    durationMillis: Int,
-    reduced: Boolean = false,
-): ExitTransition = when (style) {
-    PageTransitionStyle.REFINED_SLIDE -> slideExit(durationMillis, -1, scaledFraction(0.24f, reduced))
-    PageTransitionStyle.PARALLAX -> slideExit(durationMillis, -1, scaledFraction(0.16f, reduced))
-    PageTransitionStyle.CARD_STACK -> slideExit(durationMillis, -1, scaledFraction(0.08f, reduced)) +
-        scaleOut(tween(durationMillis, easing = AniMeowExitEasing), targetScale = if (reduced) 0.995f else 0.98f)
-    PageTransitionStyle.SOFT_FADE -> fadeOut(tween(durationMillis, easing = AniMeowExitEasing))
-}
-
-fun pagePopEnterTransition(
-    style: PageTransitionStyle,
-    durationMillis: Int,
-    reduced: Boolean = false,
-): EnterTransition = when (style) {
-    PageTransitionStyle.REFINED_SLIDE -> slideEnter(durationMillis, -1, scaledFraction(0.24f, reduced))
-    PageTransitionStyle.PARALLAX -> slideEnter(durationMillis, -1, scaledFraction(0.16f, reduced))
-    PageTransitionStyle.CARD_STACK -> slideEnter(durationMillis, -1, scaledFraction(0.08f, reduced)) +
-        scaleIn(tween(durationMillis, easing = AniMeowEnterEasing), initialScale = if (reduced) 0.995f else 0.98f)
-    PageTransitionStyle.SOFT_FADE -> fadeIn(tween(durationMillis, easing = AniMeowEnterEasing))
-}
-
-fun pagePopExitTransition(
-    style: PageTransitionStyle,
-    durationMillis: Int,
-    reduced: Boolean = false,
-): ExitTransition = when (style) {
-    PageTransitionStyle.REFINED_SLIDE -> slideExit(durationMillis, 1, scaledFraction(1f, reduced))
-    PageTransitionStyle.PARALLAX -> slideExit(durationMillis, 1, scaledFraction(0.76f, reduced))
-    PageTransitionStyle.CARD_STACK -> slideExit(durationMillis, 1, scaledFraction(0.62f, reduced)) +
-        scaleOut(tween(durationMillis, easing = AniMeowExitEasing), targetScale = if (reduced) 0.985f else 0.94f)
-    PageTransitionStyle.SOFT_FADE -> fadeOut(tween(durationMillis, easing = AniMeowExitEasing)) +
-        scaleOut(tween(durationMillis, easing = AniMeowExitEasing), targetScale = 0.985f)
-}
-
-private fun slideEnter(durationMillis: Int, direction: Int, fraction: Float): EnterTransition =
-    slideInHorizontally(
-        animationSpec = tween(durationMillis, easing = AniMeowStandardEasing),
-        initialOffsetX = { size -> (size * fraction * direction).roundToInt() },
-    )
-
-private fun slideExit(durationMillis: Int, direction: Int, fraction: Float): ExitTransition =
-    slideOutHorizontally(
-        animationSpec = tween(durationMillis, easing = AniMeowStandardEasing),
-        targetOffsetX = { size -> (size * fraction * direction).roundToInt() },
-    )
-
-private fun scaledFraction(value: Float, reduced: Boolean): Float =
-    if (reduced) value * 0.35f else value

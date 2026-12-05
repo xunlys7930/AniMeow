@@ -22,6 +22,12 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.Rule
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.*
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import com.animeow.app.data.playback.PlaybackCheckpoint
+import com.animeow.app.data.playback.PlaybackHistoryEntry
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
@@ -68,7 +74,7 @@ class PlaybackControlsTest {
                 fail("The recomposed control did not appear: $label")
             }
             click("全屏"); assertTrue(fullscreen); awaitControl("退出全屏")
-            for (label in listOf("暂停", "播放进度", "下一集", "锁定触控", "播放设置", "切换画面比例", "退出全屏")) {
+            for (label in listOf("暂停", "播放进度", "下一集", "锁定触控", "播放设置", "切换画面比例", "退出全屏", "关闭弹幕")) {
                 val bounds = requireNotNull(find(label)) { "Missing $label; labels=${nodes(root()).mapNotNull { it.config.getOrNull(SemanticsProperties.ContentDescription) }}" }.boundsInRoot
                 assertTrue("$label must fit the video viewport: $bounds", bounds.left >= 0 && bounds.top >= 0 && bounds.right <= 1520 && bounds.bottom <= 720)
             }
@@ -82,6 +88,43 @@ class PlaybackControlsTest {
             click("退出全屏"); assertFalse(fullscreen)
         }
     }
+    @Test fun historyKeepsOnePrimaryActionAndRoutesSecondaryActionsThroughMenu() {
+        Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
+            var replayed = 0
+            var advanced = 0
+            controller.get().setContent {
+                MaterialTheme {
+                    CompositionLocalProvider(LocalDensity provides Density(2f, 1.4f)) {
+                        Box(Modifier.width(360.dp)) {
+                            PlaybackHistoryCard(
+                                PlaybackHistoryEntry("sample", 1, "合成作品，用于检查播放历史卡片", "", "第 1 集", 1L,
+                                    PlaybackCheckpoint("source", "work", "episode", 60_000L, 60_000L)),
+                                canPlayNext = true, resume = { advanced++ }, restart = { replayed++ }, details = {}, remove = {},
+                            )
+                        }
+                    }
+                }
+            }
+            controller.visible()
+            compose.onNodeWithText("播放下一集").assertIsDisplayed().performClick()
+            compose.onNodeWithText("重播本集").assertDoesNotExist()
+            compose.onNodeWithText("查看详情").assertDoesNotExist()
+            compose.onNodeWithContentDescription("更多播放历史操作").performClick()
+            compose.onNodeWithText("查看详情").assertIsDisplayed()
+            compose.onNodeWithText("移除").assertIsDisplayed()
+            compose.onNodeWithText("重播本集").performClick()
+            compose.runOnIdle { assertEquals(1, advanced); assertEquals(1, replayed) }
+        }
+    }
+
+    @Test fun storageChartUsesMeasuredValuesAndOmitsUnknownOrEmptyBreakdowns() {
+        assertNull(playbackStorageFractions(null))
+        assertNull(playbackStorageFractions(listOf(10, -1, 20)))
+        assertNull(playbackStorageFractions(listOf(0, 0, 0)))
+        assertEquals(listOf(0.25f, 0.25f, 0.5f), playbackStorageFractions(listOf(10, 10, 20)))
+        assertEquals(listOf(0.5f, 0.5f, 0f), playbackStorageFractions(listOf(Long.MAX_VALUE, Long.MAX_VALUE, 0L)))
+    }
+
     private fun nodes(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::nodes)
     private fun owner(view: View): SemanticsOwner? {
         val method = view.javaClass.methods.firstOrNull { it.name == "getSemanticsOwner" && it.parameterCount == 0 }

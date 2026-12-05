@@ -101,4 +101,6 @@ data class RemoteFetchResult(
     val totalCount: Int = 0,
     val totalCountExact: Boolean = false,
     val resultScope: String? = null,
+    val skippedOwnedCount: Int = 0,
+    val consumedUntilPage: Int = page,
 )

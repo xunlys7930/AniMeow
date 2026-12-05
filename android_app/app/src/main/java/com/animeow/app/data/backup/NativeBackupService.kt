@@ -82,6 +82,7 @@ import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
@@ -162,6 +163,9 @@ class PreparedNativeRestore internal constructor(
 class NativeBackupService(
     context: Context,
     private val database: AniMeowDatabase,
+    private val operationLog: com.animeow.app.data.diagnostics.OperationLogService? =
+        (context.applicationContext as? com.animeow.app.AniMeowApplication)?.operationLog,
+    private val onLibraryReplaced: suspend () -> Unit = {},
 ) {
     private val appContext = context.applicationContext
     private val appearancePreferences = AppearancePreferences(appContext)
@@ -404,10 +408,31 @@ class NativeBackupService(
     suspend fun restore(prepared: PreparedNativeRestore): NativeBackupSummary =
         restore(prepared, NativeRestoreSelection())
 
+    suspend fun previewDiff(prepared: PreparedNativeRestore): List<BackupDiffEntry> =
+        withContext(Dispatchers.IO) {
+            val local = readAllTables(encodeCoverReferences = false)
+            NativeBackupMerger.previewDiff(local, prepared.databaseJson)
+        }
+
     suspend fun restore(
         prepared: PreparedNativeRestore,
         selection: NativeRestoreSelection,
         strategy: NativeRestoreStrategy = NativeRestoreStrategy.REPLACE,
+        itemDecisions: Map<String, MergeItemDecision> = emptyMap(),
+    ): NativeBackupSummary = try {
+        applyRestore(prepared, selection, strategy, itemDecisions)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        operationLog?.recordOutcome("备份", "恢复资料", "失败", "恢复备份", error.javaClass.simpleName)
+        throw error
+    }
+
+    private suspend fun applyRestore(
+        prepared: PreparedNativeRestore,
+        selection: NativeRestoreSelection,
+        strategy: NativeRestoreStrategy,
+        itemDecisions: Map<String, MergeItemDecision>,
     ): NativeBackupSummary = withContext(Dispatchers.IO) {
         require(!selection.isEmpty) { "至少选择一类需要恢复的数据" }
         check(!prepared.recoveryRequired) { "上次恢复尚未完整撤回，请先核对本机资料，暂不能直接重试" }
@@ -429,6 +454,7 @@ class NativeBackupService(
         val rollback = NativeRestoreRollback()
         val callerJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
         var committed = false
+        var diagnosticStage = "准备恢复文件"
         var cloudSyncConfigurationRestored = false
         var restoredSummary = prepared.summary
         try {
@@ -458,6 +484,7 @@ class NativeBackupService(
                     copyDirectoryContents(File(brandingRollback, "fonts"), File(brandingDestination, "fonts"), NativeRestoreStage.COPYING_BRANDING)
                 restoreCheckpoint(NativeRestoreStage.BRANDING_COPIED)
             }
+            diagnosticStage = "应用恢复资料"
             // Keep commit acknowledgement outside the caller's cancellation window. Work inside Room remains cancellable.
             withContext(NonCancellable) {
                 database.withTransaction {
@@ -490,6 +517,7 @@ class NativeBackupService(
                                     remote = prepared.databaseJson,
                                     includeCore = selection.libraryAndCharacters,
                                     includeAnalysis = selection.analysisHistory,
+                                    itemDecisions = itemDecisions,
                                     onAnimeIdsMapped = { mappedAnimeIds = it },
                                 ).also { merged ->
                                     restoredSummary = summaryFrom(
@@ -589,6 +617,7 @@ class NativeBackupService(
                 }
                 committed = true
                 rollback.commit()
+                operationLog?.recordOutcome("备份", "恢复资料", "已应用", "已保存资料")
                 // After commit, failures are cleanup/rebuild failures. Never undo committed preferences or remove live covers.
                 runCatching { restoreCheckpoint(NativeRestoreStage.DATABASE_COMMITTED) }
                     .onFailure { Log.w(TAG, "提交后的恢复检查未完成，资料已应用", it) }
@@ -603,6 +632,7 @@ class NativeBackupService(
                 runCatching { restoreCheckpoint(NativeRestoreStage.DERIVED_TASKS_REBUILT) }
                     .onFailure { Log.w(TAG, "恢复后的任务检查未完成，资料已应用", it) }
                 if (strategy == NativeRestoreStrategy.REPLACE && selection.libraryAndCharacters) {
+                    runCatching { onLibraryReplaced() }.onFailure { Log.w(TAG, "覆盖恢复后旧提案过期处理未完成", it) }
                     runCatching { cleanupOldRestoredCoverDirectories(destinationRoot) }.onFailure { Log.w(TAG, "旧恢复封面目录清理失败", it) }
                     runCatching { OrphanCoverCleaner(appContext, database).cleanup() }.onFailure { Log.w(TAG, "孤儿封面清理失败", it) }
                 }
@@ -613,6 +643,10 @@ class NativeBackupService(
         } catch (error: Throwable) {
             if (committed) throw error
             val complete = rollback.rollback(error) { name, failure -> Log.e(TAG, "恢复失败后撤回${name}失败", failure) }
+            operationLog?.recordOutcome(
+                "备份", "撤回恢复", if (complete) "已撤回" else "未完整撤回",
+                diagnosticStage, error.javaClass.simpleName,
+            )
             if (!complete) {
                 prepared.recoveryRequired = true
                 throw NativeRestoreRollbackException(error)

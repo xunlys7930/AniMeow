@@ -94,7 +94,7 @@ internal val appearanceFields = listOf(
     PersonalizationField("pageTransitionStyle", "页面过渡", "motion", AppearanceKeys.PAGE_TRANSITION_STYLE, entryPoint = "设置 → 视觉动效"),
     PersonalizationField("glassQuality", "玻璃性能档位", "motion", AppearanceKeys.GLASS_QUALITY, entryPoint = "设置 → 视觉动效"),
     PersonalizationField("detailProgressMode", "详情进度操作", "behavior", AppearanceKeys.DETAIL_PROGRESS_MODE, entryPoint = "设置 → 操作与反馈", control = PersonalizationControl("detail-progress", "详情进度操作", listOf("进度操作", "详情进度操作", "合并操作", "独立按钮"))),
-    PersonalizationField("predictiveBackEnabled", "预测性返回", "behavior", AppearanceKeys.PREDICTIVE_BACK_ENABLED, entryPoint = "设置 → 操作与反馈"),
+    PersonalizationField("predictiveBackEnabled", "预测性返回", "behavior", AppearanceKeys.PREDICTIVE_BACK_ENABLED, entryPoint = "设置 → 操作与反馈", control = PersonalizationControl("predictive-back", "预测性返回手势", listOf("预测性返回", "预测性返回手势", "返回预览"))),
     PersonalizationField("exitBehavior", "返回退出方式", "behavior", AppearanceKeys.EXIT_BEHAVIOR, entryPoint = "设置 → 操作与反馈", control = PersonalizationControl("exit-behavior", "返回退出方式", listOf("退出方式", "返回退出方式", "双击退出", "直接退出"))),
     PersonalizationField("cardSwipeActionsEnabled", "卡片滑动", "behavior", AppearanceKeys.CARD_SWIPE_ACTIONS_ENABLED, entryPoint = "设置 → 操作与反馈"),
     PersonalizationField("swipeStartAction", "右滑操作", "behavior", AppearanceKeys.SWIPE_START_ACTION, entryPoint = "设置 → 操作与反馈"),
@@ -115,6 +115,10 @@ internal val appearanceFields = listOf(
     PersonalizationField("showCalendar", "日历入口", "navigation", AppearanceKeys.SHOW_CALENDAR, entryPoint = "设置 → 导航与启动"),
     PersonalizationField("showCommunity", "社区入口", "navigation", AppearanceKeys.SHOW_COMMUNITY, entryPoint = "设置 → 导航与启动"),
     PersonalizationField("showStatistics", "统计入口", "navigation", AppearanceKeys.SHOW_STATISTICS, entryPoint = "设置 → 导航与启动"),
+    PersonalizationField("showAssistant", "助手底栏入口", "navigation", AppearanceKeys.SHOW_ASSISTANT, entryPoint = "设置 → 导航与启动"),
+    PersonalizationField("showAgentEntryInHome", "首页助手入口", "navigation", AppearanceKeys.SHOW_AGENT_ENTRY_IN_HOME, entryPoint = "设置 → 导航与启动"),
+    PersonalizationField("showAgentEntryInProfile", "我的页助手入口", "navigation", AppearanceKeys.SHOW_AGENT_ENTRY_IN_PROFILE, entryPoint = "设置 → 导航与启动"),
+    PersonalizationField("showAgentEntryInDetail", "详情页助手入口", "navigation", AppearanceKeys.SHOW_AGENT_ENTRY_IN_DETAIL, entryPoint = "设置 → 导航与启动"),
     PersonalizationField("navigationOrder", "导航顺序", "navigation", AppearanceKeys.NAVIGATION_ORDER, entryPoint = "设置 → 导航与启动"),
     PersonalizationField("startDestination", "启动页面", "navigation", AppearanceKeys.START_DESTINATION, entryPoint = "设置 → 导航与启动"),
     PersonalizationField("calendarLayoutPreset", "日历样式", "navigation", AppearanceKeys.CALENDAR_LAYOUT_PRESET, entryPoint = "设置 → 导航与启动"),
@@ -200,6 +204,18 @@ internal val trackerFields = listOf(
 )
 
 internal val personalizationFields = linkedMapOf("appearance" to appearanceFields, "tracker" to trackerFields)
+
+internal fun findPersonalizationControl(query: String): PersonalizationField? {
+    val name = query.trim()
+    if (name.isEmpty()) return null
+    return personalizationFields.values.asSequence().flatten().firstOrNull { field ->
+        field.control?.let { control ->
+            control.key.equals(name, ignoreCase = true) ||
+                control.title.equals(name, ignoreCase = true) ||
+                control.aliases.any { it.equals(name, ignoreCase = true) }
+        } == true
+    }
+}
 
 internal fun personalizationCategoryTitle(key: String): String =
     personalizationSections.firstOrNull { it.key == key }?.title ?: when (key) {

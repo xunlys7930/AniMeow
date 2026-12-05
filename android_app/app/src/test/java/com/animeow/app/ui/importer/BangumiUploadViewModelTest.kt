@@ -111,6 +111,36 @@ class BangumiUploadViewModelTest {
         assertEquals(1, model.state.value.selectedCount)
     }
 
+    @Test
+    fun backgroundSessionManagerContinuesExecutionAcrossLifecycleScope() = runBlocking {
+        db.libraryDao().insertAnime(
+            AnimeEntity(title = "后台同步测试", externalSource = "bangumi", externalId = "1", status = "在看", rating = 90, watchedEpisodes = 4),
+        )
+        val service = BangumiUploadService(context, db, remote, BangumiUploadJournal(directory), pageDelayMs = 0, rowDelayMs = 0)
+        val bgScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        val manager = com.animeow.app.data.bangumi.BangumiUploadSessionManager(
+            context = context,
+            service = service,
+            scope = bgScope,
+            enableNotifications = false,
+        )
+        manager.read()
+        val readDeadline = System.currentTimeMillis() + 5000
+        while (manager.state.value.reading && System.currentTimeMillis() < readDeadline) {
+            Thread.sleep(10)
+        }
+        assertNotNull(manager.state.value.preview)
+
+        manager.select(1L, BangumiUploadChoice(status = true))
+        manager.upload(privateNew = true)
+        val uploadDeadline = System.currentTimeMillis() + 5000
+        while (manager.state.value.uploading && System.currentTimeMillis() < uploadDeadline) {
+            Thread.sleep(10)
+        }
+        assertNotNull(manager.state.value.report)
+        assertEquals(1, remote.applied.size)
+    }
+
     private fun waitIdle() {
         val deadline = System.currentTimeMillis() + 5000
         while (model.state.value.reading && System.currentTimeMillis() < deadline) {

@@ -145,6 +145,7 @@ class PersonalCenterInteractionTest {
             PersonalCenterContent(
                 state, StatisticsUiState(totalAnime = 126), false, onTab, {}, onMore, onLogin, {}, {}, {}, onPost,
                 onTools, {}, {}, {},
+                showCommunityActivity = true,
             )
         } }
     }

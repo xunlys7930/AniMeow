@@ -55,6 +55,9 @@ fun LegacyAnimeDetailScreen(
     onTagOpen: (Long) -> Unit,
     onCharacterOpen: (Long) -> Unit,
     onOpenLegadoSync: (() -> Unit)? = null,
+    onOpenNovelia: ((String) -> Unit)? = null,
+    onOpenWatchDate: ((java.time.LocalDate) -> Unit)? = null,
+    onAskAgent: (String, Long) -> Unit = { _, _ -> },
     viewModel: AnimeDetailViewModel = viewModel(),
 ) {
     CompositionLocalProvider(LocalFrontendMode provides FrontendMode.LEGACY) {
@@ -72,6 +75,9 @@ fun LegacyAnimeDetailScreen(
             onTagOpen = onTagOpen,
             onCharacterOpen = onCharacterOpen,
             onOpenLegadoSync = onOpenLegadoSync,
+            onOpenNovelia = onOpenNovelia,
+            onOpenWatchDate = onOpenWatchDate,
+            onAskAgent = onAskAgent,
             viewModel = viewModel,
         )
     }

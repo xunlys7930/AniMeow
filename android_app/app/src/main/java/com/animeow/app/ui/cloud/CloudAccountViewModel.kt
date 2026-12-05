@@ -58,6 +58,7 @@ data class CloudAccountUiState(
     val syncSettings: CloudSyncSettings = CloudSyncSettings(),
     val bangumiPendingCount: Int = 0,
     val preparedRestore: PreparedCloudRestore? = null,
+    val preparedRestoreDiffs: List<com.animeow.app.data.backup.BackupDiffEntry> = emptyList(),
     val preparedRestorePoint: PreparedRestorePoint? = null,
     val conflictBackup: CloudBackupInfo? = null,
     val bangumi: BangumiBinding? = null,
@@ -400,11 +401,70 @@ class CloudAccountViewModel(application: Application) : AndroidViewModel(applica
     fun prepareRestore(backup: CloudBackupInfo) = runBusy {
         _state.value.preparedRestore?.let(service::discard)
         val prepared = service.prepareRestore(requireSession(), backup)
-        _state.value = _state.value.copy(preparedRestore = prepared)
+        val diffs = if (prepared.format == CloudBackupFormat.NATIVE) {
+            service.previewDiff(prepared)
+        } else {
+            emptyList()
+        }
+        _state.value = _state.value.copy(
+            preparedRestore = prepared,
+            preparedRestoreDiffs = diffs,
+        )
         if (prepared.format == CloudBackupFormat.LEGACY) {
             "已识别为 1.3.9 旧版备份，可安全迁移到 2.0"
         } else {
-            "备份校验完成"
+            val changedCount = diffs.count { it.diffType == com.animeow.app.data.backup.BackupDiffType.CHANGED }
+            val onlyRemoteCount = diffs.count { it.diffType == com.animeow.app.data.backup.BackupDiffType.ONLY_REMOTE }
+            if (diffs.isEmpty()) "备份校验完成，与本机一致"
+            else "对比完成：${changedCount} 项冲突，${onlyRemoteCount} 项云端新增"
+        }
+    }
+
+    fun prepareConflictDiff() = runBusy {
+        val backup = _state.value.conflictBackup ?: error("没有待处理的云端冲突")
+        _state.value.preparedRestore?.let(service::discard)
+        val prepared = service.prepareRestore(requireSession(), backup)
+        val diffs = if (prepared.format == CloudBackupFormat.NATIVE) {
+            service.previewDiff(prepared)
+        } else {
+            emptyList()
+        }
+        _state.value = _state.value.copy(
+            conflictBackup = null,
+            preparedRestore = prepared,
+            preparedRestoreDiffs = diffs,
+        )
+        "已加载差异对比，可逐条选择合并方式"
+    }
+
+    fun confirmMergeRestore(
+        selection: NativeRestoreSelection,
+        itemDecisions: Map<String, com.animeow.app.data.backup.MergeItemDecision>,
+    ) = runBusy {
+        require(!selection.isEmpty) { "至少选择一类需要合并的数据" }
+        val prepared = _state.value.preparedRestore ?: error("没有待恢复的备份")
+        withDataTransferLock {
+            val result = service.merge(prepared, selection, itemDecisions)
+            val remoteFingerprint = prepared.nativeSummary?.dataFingerprint
+            val message = "已按所选逐条决策完成合并（已自动保存恢复点）"
+            if (!remoteFingerprint.isNullOrBlank()) {
+                syncPreferences.markSynced(
+                    remoteFingerprint,
+                    prepared.backup.id,
+                    message,
+                    Instant.now().toString(),
+                )
+            } else {
+                syncPreferences.markResult(message, Instant.now().toString())
+            }
+            service.discard(prepared)
+            _state.value = _state.value.copy(
+                preparedRestore = null,
+                preparedRestoreDiffs = emptyList(),
+                restorePoints = service.listRestorePoints(),
+            )
+            refreshNow(requireSession())
+            message
         }
     }
 
@@ -430,6 +490,7 @@ class CloudAccountViewModel(application: Application) : AndroidViewModel(applica
             }
             _state.value = _state.value.copy(
                 preparedRestore = null,
+                preparedRestoreDiffs = emptyList(),
                 restorePoints = service.listRestorePoints(),
             )
             if (prepared.format == CloudBackupFormat.LEGACY) {
@@ -447,7 +508,10 @@ class CloudAccountViewModel(application: Application) : AndroidViewModel(applica
 
     fun cancelRestore() {
         _state.value.preparedRestore?.let(service::discard)
-        _state.value = _state.value.copy(preparedRestore = null)
+        _state.value = _state.value.copy(
+            preparedRestore = null,
+            preparedRestoreDiffs = emptyList(),
+        )
     }
 
     fun deleteBackup(backup: CloudBackupInfo) = runBusy {

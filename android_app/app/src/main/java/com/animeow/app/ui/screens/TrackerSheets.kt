@@ -378,74 +378,88 @@ internal fun AdvancedFilterSheet(
     onDismissRequest: () -> Unit,
     filterPlans: @Composable () -> Unit = {},
 ) {
-    var tagQuery by remember { mutableStateOf("") }
+    var tagQuery by rememberSaveable { mutableStateOf("") }
+    var tagColor by rememberSaveable { mutableStateOf(CollectionTagColor.ALL) }
+    var tagKind by rememberSaveable { mutableStateOf(CollectionTagKind.ALL) }
+    val tagKinds = remember(tags) { tags.associate { it.id to collectionTagKind(it.name) } }
+    val shownTags = remember(tags, tagQuery, tagColor, tagKind) {
+        val query = tagQuery.trim()
+        tags.filter { tag ->
+            tagColor.matches(tag.color) &&
+                (tagKind == CollectionTagKind.ALL || tagKinds[tag.id] == tagKind) &&
+                tag.name.contains(query, ignoreCase = true)
+        }
+    }
     StableModalBottomSheet(onDismissRequest = onDismissRequest, sheetGesturesEnabled = false) {
-        LazyColumn(
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(132.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding(),
             contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            item {
+            item(span = { GridItemSpan(maxLineSpan) }) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("筛选与显示", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
-                    TextButton(onClick = onClear) { Text("清除") }
+                    TextButton(onClick = {
+                        tagQuery = ""
+                        tagColor = CollectionTagColor.ALL
+                        tagKind = CollectionTagKind.ALL
+                        onClear()
+                    }) { Text("清除") }
                     FilledTonalButton(onClick = onDismissRequest) { Text("完成") }
                 }
             }
-            item { filterPlans() }
-            item {
-                Text("排序", style = MaterialTheme.typography.titleMedium)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    LibrarySort.entries.forEach { option ->
-                        FilterChip(currentSort == option, { if (currentSort == option) onToggleDirection() else onSortSelected(option) },
-                            label = { Text(option.displayName + if (currentSort == option) (if (ascending) " ↑" else " ↓") else "") })
+            item(span = { GridItemSpan(maxLineSpan) }) { filterPlans() }
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Column {
+                    Text("排序", style = MaterialTheme.typography.titleMedium)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LibrarySort.entries.forEach { option ->
+                            FilterChip(currentSort == option, { if (currentSort == option) onToggleDirection() else onSortSelected(option) },
+                                label = { Text(option.displayName + if (currentSort == option) (if (ascending) " ↑" else " ↓") else "") })
+                        }
                     }
                 }
             }
-            item {
+            item(span = { GridItemSpan(maxLineSpan) }) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(onClick = onDisplayRequested) { Text("显示设置") }
                     TextButton(onClick = onManageRequested) { Text("管理收藏") }
                     TextButton(onClick = onGlobalSearchRequested) { Text("全局搜索") }
                 }
             }
-            if (showSubjectType) item {
-                SettingLabel("作品类型")
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(SUBJECT_TYPES) { (key, label) ->
-                        FilterChip(
-                            selected = filters.subjectType == key,
-                            onClick = { onSubjectTypeSelected(key) },
-                            label = { Text(label) },
-                        )
+            if (showSubjectType) item(span = { GridItemSpan(maxLineSpan) }) {
+                Column {
+                    SettingLabel("作品类型")
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(SUBJECT_TYPES) { (key, label) ->
+                            FilterChip(
+                                selected = filters.subjectType == key,
+                                onClick = { onSubjectTypeSelected(key) },
+                                label = { Text(label) },
+                            )
+                        }
                     }
                 }
             }
-            if (years.isNotEmpty()) {
-                item {
+            if (years.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
+                Column {
                     SettingLabel("放送年份")
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         item {
-                            FilterChip(
-                                selected = filters.years.isEmpty(),
-                                onClick = onYearsCleared,
-                                label = { Text("全部") },
-                            )
+                            FilterChip(filters.years.isEmpty(), onYearsCleared, label = { Text("全部") })
                         }
                         items(years) { year ->
-                            FilterChip(
-                                selected = year in filters.years,
-                                onClick = { onYearToggled(year) },
-                                label = { Text(year) },
-                            )
+                            FilterChip(year in filters.years, { onYearToggled(year) }, label = { Text(year) })
                         }
                     }
                 }
             }
             if (tags.isNotEmpty()) {
-                item {
+                item(span = { GridItemSpan(maxLineSpan) }) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         SettingLabel("标签")
                         Spacer(Modifier.weight(1f))
@@ -453,17 +467,47 @@ internal fun AdvancedFilterSheet(
                         Switch(checked = filters.matchAllTags, onCheckedChange = onTagMatchAllChanged)
                     }
                 }
-                item {
+                item(span = { GridItemSpan(maxLineSpan) }) {
                     OutlinedTextField(tagQuery, { tagQuery = it }, Modifier.fillMaxWidth(), placeholder = { Text("搜索标签") },
                         singleLine = true, leadingIcon = { Icon(AppIcons.Search, null) })
-                    androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        tags.filter { it.name.contains(tagQuery, true) }.forEach { tag ->
-                            FilterChip(selected = tag.id in filters.tagIds, onClick = { onTagToggled(tag.id) },
-                                label = { Text(tag.name) }, leadingIcon = {
-                                    Box(Modifier.size(8.dp).clip(CircleShape).background(Color(tag.color ?: 0xFF8A4FD0)))
-                                })
+                }
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Column {
+                        SettingLabel("标签颜色")
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CollectionTagColor.entries.forEach { color ->
+                                FilterChip(tagColor == color, { tagColor = color }, label = { Text(color.label) })
+                            }
+                        }
+                        Text(
+                            "未设颜色的标签显示为紫色",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        SettingLabel("标签类型")
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CollectionTagKind.entries.forEach { kind ->
+                                FilterChip(tagKind == kind, { tagKind = kind }, label = { Text(kind.label) })
+                            }
                         }
                     }
+                }
+                if (shownTags.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
+                    Text("没有符合条件的标签", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                val hiddenSelectionCount = filters.tagIds.size - shownTags.count { it.id in filters.tagIds }
+                if (hiddenSelectionCount > 0) item(span = { GridItemSpan(maxLineSpan) }) {
+                    Text("另有 ${hiddenSelectionCount} 个已选标签仍生效", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                items(shownTags, key = { it.id }, contentType = { "tag" }) { tag ->
+                    FilterChip(
+                        selected = tag.id in filters.tagIds,
+                        onClick = { onTagToggled(tag.id) },
+                        label = { Text(tag.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                        leadingIcon = {
+                            Box(Modifier.size(8.dp).clip(CircleShape).background(Color(tag.color ?: DEFAULT_COLLECTION_TAG_COLOR)))
+                        },
+                    )
                 }
             }
         }

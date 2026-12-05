@@ -5,16 +5,20 @@ use animeow_core::agent::storage::{
 };
 use animeow_core::agent::tools_read::{
     cleanup_orphan_native_covers, compute_cover_baseline_stats, exec_get_work_detail_with_dir,
-    scan_nonstandard_release_dates,
+    exec_query_library, scan_nonstandard_release_dates,
 };
 use animeow_core::agent::tools_write::{
     build_rehydrate_op_from_detail_full, commit_proposal, commit_proposal_as_auto,
     commit_proposals_batch, create_work_mutations_proposal, normalize_studio_name, revert_proposal,
     revert_proposals_batch, should_auto_approve_work_proposal,
 };
-use animeow_core::agent::types::{AgentPolicyConfig, AutoApprovePolicy};
+use animeow_core::agent::types::{
+    ActiveContextChip, AgentPolicyConfig, AutoApprovePolicy, ProposalStatus,
+};
 use animeow_core::cloud::RemoteSubjectDetail;
-use animeow_core::repository::query_curator_items;
+use animeow_core::repository::{
+    query_curator_items, resolve_effective_progress, resolve_effective_progress_parts,
+};
 use animeow_core::schema::{init_local_db, init_sync_db};
 use animeow_core::studio_features::query_duplicate_groups;
 use serde_json::json;
@@ -88,6 +92,7 @@ fn v237_rehydrate_whitelist_tag_filter_studio_norm_and_no_format_leak() {
         external_source: "bangumi".into(),
         external_id: "85374".into(),
         title: Some("约会大作战 OVA".into()),
+        title_cn: None,
         original_title: Some("デート・ア・ライブ OVA".into()),
         cover_url: Some("https://img-bgm.xunlys.top/pic/cover/l/85374.jpg".into()),
         cover_thumb_url: None,
@@ -199,7 +204,7 @@ fn v237_field_level_lock_batch_commit_revert_overlap_noop_and_last_error() {
         "operations": [{ "action": "update", "kind": "anime", "work_id": 1683, "workType": "剧场版" }]
     }))
     .unwrap();
-    assert_eq!(p_noop.status, "noop");
+    assert_eq!(p_noop.status, ProposalStatus::Noop);
     assert!(!p_noop.last_attempt_failed);
 
     // 整批撤销：逆序回滚两份提案
@@ -326,6 +331,54 @@ fn v237_cover_source_semantics_baseline_stats_and_orphan_cleanup() {
 }
 
 #[test]
+fn cover_cleanup_preserves_files_when_collecting_references_fails() {
+    for proposal_reference in [false, true] {
+        let dir = tempdir().unwrap();
+        let sync = init_sync_db(&dir.path().join("sync.db")).unwrap();
+        let local = init_local_db(&dir.path().join("local.db")).unwrap();
+        let native = dir.path().join("covers").join("native");
+        std::fs::create_dir_all(&native).unwrap();
+        let referenced = native.join("referenced.jpg");
+        let orphan = native.join("orphan.jpg");
+        std::fs::write(&referenced, b"referenced cover").unwrap();
+        std::fs::write(&orphan, b"orphan cover").unwrap();
+
+        let (conn, table) = if proposal_reference {
+            local.execute(
+                "INSERT INTO agent_proposals
+                 (id, session_id, kind, title, status, ops_json, diff_preview_json, rollback_snapshot_json, created_at)
+                 VALUES ('p1', 's1', 'work', 'proposal', 'applied', '[]', '[]', ?1, '2026-12-02')",
+                [json!({"coverUrl": "animeow-cover://native/referenced.jpg"}).to_string()],
+            ).unwrap();
+            (&local, "agent_proposals")
+        } else {
+            sync.execute(
+                "INSERT INTO characters (name, imageUrl) VALUES ('Character', 'animeow-cover://native/referenced.jpg')",
+                [],
+            ).unwrap();
+            (&sync, "characters")
+        };
+        conn.execute_batch(&format!("ALTER TABLE {table} RENAME TO hidden_references"))
+            .unwrap();
+
+        let cleanup = cleanup_orphan_native_covers(&sync, &local, dir.path(), false);
+        assert!(referenced.is_file(), "cleanup deleted the protected file when {table} was unreadable");
+        assert!(orphan.is_file(), "cleanup started deleting files before completing the reference scan");
+        assert!(cleanup.is_err(), "cleanup must surface the reference scan failure");
+        assert!(cleanup_orphan_native_covers(&sync, &local, dir.path(), true).is_err());
+        assert!(compute_cover_baseline_stats(&sync, &local, dir.path()).is_err());
+
+        conn.execute_batch(&format!("ALTER TABLE hidden_references RENAME TO {table}"))
+            .unwrap();
+        let result = cleanup_orphan_native_covers(&sync, &local, dir.path(), false).unwrap();
+        assert_eq!(result.orphan_files, ["orphan.jpg"]);
+        assert_eq!(result.removed_count, 1);
+        assert!(!orphan.exists());
+        assert!(referenced.is_file());
+    }
+}
+
+#[test]
 fn v237_auto_approve_redlines_and_auto_applied_revert() {
     let dir = tempdir().unwrap();
     let mut sync = init_sync_db(&dir.path().join("sync.db")).unwrap();
@@ -368,11 +421,11 @@ fn v237_auto_approve_redlines_and_auto_applied_revert() {
     .unwrap();
     assert!(should_auto_approve_work_proposal(&p_safe, &policy, false, "rehydrate_empty", false, &local));
     let applied = commit_proposal_as_auto(&mut sync, &local, &p_safe.id).unwrap();
-    assert_eq!(applied.proposal.status, "auto_applied");
+    assert_eq!(applied.proposal.status, ProposalStatus::AutoApplied);
     assert!(applied.proposal.can_revert);
 
     let reverted = revert_proposal(&mut sync, &local, &p_safe.id).unwrap();
-    assert_eq!(reverted.proposal.status, "reverted");
+    assert_eq!(reverted.proposal.status, ProposalStatus::Reverted);
 }
 
 #[test]
@@ -518,4 +571,201 @@ fn v237_prompt_plain_chinese_vs_diagnostic_and_worktype_auto_approve_redline() {
         !should_auto_approve_work_proposal(&p_ql, &auto_policy, true, "quick_log", true, &local),
         "重生成模式下绝不允许自动审批执行写库"
     );
+}
+
+#[test]
+fn book_novel_effective_progress_read_write_anti_spoiler_and_legacy_undo() {
+    let dir = tempdir().unwrap();
+    let mut sync = init_sync_db(&dir.path().join("sync.db")).unwrap();
+    let local = init_local_db(&dir.path().join("local.db")).unwrap();
+    let sess = create_session(&local, None, None, None).unwrap();
+
+    // 1. 核心复现场景：小说 watchedEpisodes=0, bookReadVolumes=9, mediaFormat="小说"
+    sync.execute(
+        "INSERT INTO animes (id, title, status, watchedEpisodes, totalEpisodes, subjectType, mediaFormat, bookReadVolumes, bookReadChapters, createdAt, updatedAt)
+         VALUES (3001, '我买下了与她的每周密会', '在看', 0, 0, 'book', '小说', 9, NULL, '2026-01-01', 1763596800000)",
+        [],
+    )
+    .unwrap();
+
+    let items = query_curator_items(&sync, &local).unwrap();
+    let novel = items.iter().find(|it| it.id == 3001).unwrap();
+    assert_eq!(resolve_effective_progress(novel), (9, "卷"));
+
+    // 读库详情与清单摘要均应输出 9 卷并附带 bookVolumes
+    let detail = exec_get_work_detail_with_dir(&sync, &local, None, &json!({"kind": "book", "work_id": 3001})).unwrap();
+    assert_eq!(detail["progressPrimary"], 9);
+    assert_eq!(detail["progressUnit"], "卷");
+    assert_eq!(detail["bookVolumes"], 9);
+    assert!(detail["progressText"].as_str().unwrap().starts_with("9/"));
+
+    let list_res = exec_query_library(&sync, &local, &json!({"kind": "book", "keyword": "每周密会"})).unwrap();
+    let list_item = &list_res["items"].as_array().unwrap()[0];
+    assert_eq!(list_item["progressUnit"], "卷");
+    assert_eq!(list_item["bookVolumes"], 9);
+    assert!(list_item["progress"].as_str().unwrap().starts_with("9/"));
+
+    // 防剧透上下文应识别为已读第 9 卷
+    let chip = ActiveContextChip {
+        active_tab: "curator".into(),
+        active_sub_view: Some("gallery".into()),
+        work_kind: Some("book".into()),
+        work_id: Some(3001),
+        work_title: Some("我买下了与她的每周密会".into()),
+        work_status: Some("在看".into()),
+        media_format: Some("小说".into()),
+        progress_unit: Some("卷".into()),
+        progress_primary: Some(9),
+        progress_total: Some(0),
+        anti_spoiler_enabled: true,
+        filter_result_id: None,
+        filter_label: None,
+        filter_count: None,
+    };
+    let reminder = animeow_core::agent::prompt::build_trailing_runtime_reminder(
+        &AgentPolicyConfig::default(),
+        Some(&chip),
+        "",
+    );
+    assert!(reminder.contains("已读第 9 卷"), "reminder was: {reminder}");
+
+    // 2. 双轨与边界情况
+    assert_eq!(
+        resolve_effective_progress_parts("book", Some("小说"), &[], 0, Some(0), Some(17)),
+        (17, "话")
+    );
+    assert_eq!(
+        resolve_effective_progress_parts("book", Some("小说"), &[], 0, Some(9), Some(120)),
+        (9, "卷")
+    );
+    assert_eq!(
+        resolve_effective_progress_parts("book", Some("漫画"), &[], 0, Some(3), Some(45)),
+        (45, "话")
+    );
+    assert_eq!(
+        resolve_effective_progress_parts("book", Some("小说"), &[], 5, None, None),
+        (5, "卷")
+    );
+
+    // 3. 回收站详情同样应使用有效进度
+    sync.execute(
+        "INSERT INTO animes (id, title, status, watchedEpisodes, totalEpisodes, subjectType, mediaFormat, bookReadVolumes, deletedAt, createdAt, updatedAt)
+         VALUES (3002, '已删轻小说', '在看', 0, 0, 'book', '小说', 4, '2026-02-01', '2026-01-01', 1763596800000)",
+        [],
+    )
+    .unwrap();
+    let del_detail = exec_get_work_detail_with_dir(
+        &sync,
+        &local,
+        None,
+        &json!({"kind": "book", "work_id": 3002, "include_deleted": true}),
+    )
+    .unwrap();
+    assert_eq!(del_detail["deleted"], true);
+    assert_eq!(del_detail["progressPrimary"], 4);
+    assert_eq!(del_detail["progressUnit"], "卷");
+    assert_eq!(del_detail["bookVolumes"], 4);
+
+    // 4. AI 写库路由（传 progress_primary: 10 应只写 bookReadVolumes=10 而不污染 watchedEpisodes）与撤销闭环
+    let (p_upd, _) = create_work_mutations_proposal(
+        &sync,
+        &local,
+        &sess.id,
+        &json!({
+            "operations": [{"action": "update", "kind": "book", "work_id": 3001, "progress_primary": 10}]
+        }),
+    )
+    .unwrap();
+    commit_proposal(&mut sync, &local, &p_upd.id, None).unwrap();
+    let (ep_after, vol_after): (i64, Option<i64>) = sync
+        .query_row(
+            "SELECT watchedEpisodes, bookReadVolumes FROM animes WHERE id = 3001",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(ep_after, 0);
+    assert_eq!(vol_after, Some(10));
+
+    // 显式传 book_volumes: 11 也可直接落库并可撤销回 10 -> 9
+    let (p_vol, _) = create_work_mutations_proposal(
+        &sync,
+        &local,
+        &sess.id,
+        &json!({
+            "operations": [{"action": "update", "kind": "book", "work_id": 3001, "book_volumes": 11}]
+        }),
+    )
+    .unwrap();
+    commit_proposal(&mut sync, &local, &p_vol.id, None).unwrap();
+    let vol_11: Option<i64> = sync
+        .query_row("SELECT bookReadVolumes FROM animes WHERE id = 3001", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(vol_11, Some(11));
+
+    revert_proposal(&mut sync, &local, &p_vol.id).unwrap();
+    revert_proposal(&mut sync, &local, &p_upd.id).unwrap();
+    let vol_reverted: Option<i64> = sync
+        .query_row("SELECT bookReadVolumes FROM animes WHERE id = 3001", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(vol_reverted, Some(9));
+
+    // 5. 向后兼容：模拟旧版 17 列快照的 restore_work_fields 仍可安全比对并还原
+    sync.execute(
+        "INSERT INTO animes (id, title, status, watchedEpisodes, totalEpisodes, subjectType, createdAt, updatedAt)
+         VALUES (3003, '旧快照兼容作品', '想看', 0, 12, 'anime', '2026-01-01', 1763596800000)",
+        [],
+    )
+    .unwrap();
+    let old_17: String = sync
+        .query_row(
+            "SELECT json_array(status,watchedEpisodes,totalEpisodes,rating,ratingGrade,memo,review,originalTitle,airDate,coverUrl,studio,mediaFormat,synopsis,watchStartDate,watchFinishDate,statusChangedAt,deletedAt) FROM animes WHERE id = 3003",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    sync.execute("UPDATE animes SET status = '在看', watchedEpisodes = 3 WHERE id = 3003", [])
+        .unwrap();
+    let applied_17: String = sync
+        .query_row(
+            "SELECT json_array(status,watchedEpisodes,totalEpisodes,rating,ratingGrade,memo,review,originalTitle,airDate,coverUrl,studio,mediaFormat,synopsis,watchStartDate,watchFinishDate,statusChangedAt,deletedAt) FROM animes WHERE id = 3003",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let legacy_prop = animeow_core::agent::types::AgentProposal {
+        id: "legacy-17col-undo".into(),
+        session_id: sess.id.clone(),
+        kind: "work_mutations".into(),
+        title: "旧版17列提案".into(),
+        summary: "兼容测试".into(),
+        status: ProposalStatus::Applied,
+        ops: json!([]),
+        diffs: vec![],
+        can_revert: true,
+        applied_count: Some(1),
+        applied_indices: Some(vec![0]),
+        last_attempt_failed: false,
+        last_error: None,
+        batch_group_id: None,
+        overlap_warnings: vec![],
+        created_at: "2026-01-01T00:00:00Z".into(),
+        applied_at: Some("2026-01-01T00:00:00Z".into()),
+    };
+    let legacy_rollback = json!([{
+        "type": "restore_work_fields",
+        "kind": "anime",
+        "id": 3003,
+        "old": old_17,
+        "applied": applied_17
+    }]);
+    animeow_core::agent::storage::save_proposal_record(&local, &legacy_prop, Some(&legacy_rollback)).unwrap();
+    revert_proposal(&mut sync, &local, "legacy-17col-undo").unwrap();
+    let (st_restored, ep_restored): (String, i64) = sync
+        .query_row("SELECT status, watchedEpisodes FROM animes WHERE id = 3003", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(st_restored, "想看");
+    assert_eq!(ep_restored, 0);
 }

@@ -47,7 +47,7 @@ data class LoadedReaderBook(
 class BookReaderRepository(
     context: Context,
     private val database: AniMeowDatabase = AniMeowDatabase.getInstance(context),
-    private val operationLog: OperationLogService? = OperationLogService(context, database),
+    private val operationLog: OperationLogService? = (context.applicationContext as? com.animeow.app.AniMeowApplication)?.operationLog,
 ) {
     private val appContext = context.applicationContext
     private val libraryDao = database.libraryDao()
@@ -57,7 +57,25 @@ class BookReaderRepository(
 
     fun observeRecentStates(limit: Int = 20): Flow<List<BookReadingStateEntity>> = bookDao.observeRecentStates(limit)
 
-    fun observeBookmarks(animeId: Long): Flow<List<BookBookmarkEntity>> = bookDao.observeBookmarks(animeId)
+    fun observeBookmarks(animeId: Long, volumeId: Long? = null): Flow<List<BookBookmarkEntity>> =
+        if (volumeId == null) bookDao.observeBookmarks(animeId)
+        else database.noveliaDao().observeBookmarks(animeId, volumeId)
+
+    internal suspend fun loadNoveliaBook(animeId: Long, volumeId: Long): LoadedReaderBook = withContext(Dispatchers.IO) {
+        val anime = libraryDao.getAnime(animeId)?.takeIf { it.deletedAt == null }
+            ?: throw IllegalStateException("该作品已不存在或已移入回收站")
+        val volume = database.noveliaDao().getVolume(volumeId)?.takeIf { it.novelId in anime.noveliaIds() }
+            ?: throw IllegalStateException("这卷电子书已不在本机")
+        val file = NoveliaLibrary(appContext, database).fileFor(volume)
+        check(file.isFile) { "本机缺少这卷电子书，请在文库重新下载" }
+        val catalog = NoveliaLibrary.validateEpub(file, volume.title)
+        LoadedReaderBook(
+            anime = anime,
+            state = volume.readerState(animeId, catalog.chapters.size),
+            catalog = catalog,
+            fingerprint = BookFileHasher.computeFingerprint(file),
+        )
+    }
 
     /**
      * 从首页快速添加导入本地 `.txt` / `.epub` 并自动创建 `subjectType = "book"` 收藏作品。
@@ -265,6 +283,7 @@ class BookReaderRepository(
         totalBlocksInChapter: Int,
         autoSyncMainProgress: Boolean,
         autoCompleteLastChapter: Boolean,
+        volumeId: Long? = null,
     ): BookReadingStateEntity? = withContext(Dispatchers.IO) {
         val nowIso = Instant.now().toString()
         val safeTotal = totalChapters.coerceAtLeast(1)
@@ -279,6 +298,22 @@ class BookReaderRepository(
             .coerceIn(0, 1000)
 
         database.withTransaction {
+            if (volumeId != null) {
+                val dao = database.noveliaDao()
+                val anime = libraryDao.getAnime(animeId)?.takeIf { it.deletedAt == null } ?: return@withTransaction null
+                val volume = dao.getVolume(volumeId)?.takeIf { it.novelId in anime.noveliaIds() }
+                    ?: return@withTransaction null
+                val next = volume.copy(
+                    chapterIndex = safeChapter,
+                    chapterTitle = chapterTitle,
+                    blockIndex = blockIndex.coerceAtLeast(0),
+                    charOffset = charOffset.coerceAtLeast(0),
+                    progressPermille = permille,
+                    lastReadAt = nowIso,
+                )
+                dao.saveProgress(volumeId, safeChapter, chapterTitle, next.blockIndex, next.charOffset, permille, nowIso)
+                return@withTransaction next.readerState(animeId, safeTotal)
+            }
             val current = bookDao.getState(animeId) ?: return@withTransaction null
             val nextState = current.copy(
                 chapterIndex = safeChapter,
@@ -357,6 +392,7 @@ class BookReaderRepository(
         charOffset: Int,
         snippet: String,
         note: String? = null,
+        volumeId: Long? = null,
     ): BookBookmarkEntity = withContext(Dispatchers.IO) {
         val cleanSnippet = snippet.trim().take(160).ifEmpty { chapterTitle }
         val entity = BookBookmarkEntity(
@@ -369,12 +405,32 @@ class BookReaderRepository(
             note = note?.trim()?.takeIf(String::isNotEmpty),
             createdAt = Instant.now().toString(),
         )
-        val id = bookDao.insertBookmark(entity)
+        val id = if (volumeId == null) bookDao.insertBookmark(entity) else {
+            val dao = database.noveliaDao()
+            database.withTransaction {
+                val novelIds = libraryDao.getAnime(animeId)?.takeIf { it.deletedAt == null }?.noveliaIds().orEmpty()
+                val volume = dao.getVolume(volumeId)
+                check(volume != null && volume.novelId in novelIds) { "这卷电子书已不在本机" }
+                dao.insertBookmark(
+                    NoveliaBookmark(
+                        volumeId = volumeId,
+                        chapterIndex = chapterIndex,
+                        chapterTitle = chapterTitle,
+                        blockIndex = blockIndex,
+                        charOffset = charOffset,
+                        snippet = cleanSnippet,
+                        note = entity.note,
+                        createdAt = entity.createdAt,
+                    ),
+                )
+            }
+        }
         entity.copy(id = id)
     }
 
-    suspend fun removeBookmark(bookmarkId: Long) = withContext(Dispatchers.IO) {
-        bookDao.deleteBookmark(bookmarkId)
+    suspend fun removeBookmark(bookmarkId: Long, volumeId: Long? = null) = withContext(Dispatchers.IO) {
+        if (volumeId == null) bookDao.deleteBookmark(bookmarkId)
+        else database.noveliaDao().deleteBookmark(volumeId, bookmarkId)
     }
 
     suspend fun buildLegadoPreviewFromUri(uri: Uri, autoMarkCompleted: Boolean = false): List<LegadoSyncPreviewItem> =

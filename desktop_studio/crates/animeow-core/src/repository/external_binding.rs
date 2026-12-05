@@ -1,9 +1,14 @@
+mod usage;
+
+pub(crate) use usage::find_external_id_holders;
+
 use super::{update_curator_cell, CellPatch};
 use crate::agent::storage::record_work_field_source;
 use crate::cloud::RemoteSubjectDetail;
 use crate::{Result, StudioError};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -69,6 +74,127 @@ fn conflict(title: &str, id: &str) -> StudioError {
     StudioError::InvalidInput(format!("外部条目 #{id} 已由「{title}」绑定，请合并重复作品或先解绑。"))
 }
 
+pub(crate) fn has_anime_external_id(conn: &Connection, work_id: i64) -> Result<bool> {
+    let bound = conn
+        .query_row(
+            "SELECT coalesce(trim(externalId), '') NOT IN ('', 'null') FROM animes WHERE id = ?1",
+            [work_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    Ok(bound)
+}
+
+pub(crate) fn collect_bangumi_id_sets(conn: &Connection) -> Result<(HashSet<i64>, HashSet<i64>)> {
+    let mut active_ids = HashSet::new();
+    let mut trashed_ids = HashSet::new();
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT externalId, deletedAt IS NULL
+             FROM animes
+             WHERE externalSource = 'bangumi' AND COALESCE(TRIM(externalId), '') NOT IN ('', 'null')",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })?;
+        for row in rows.flatten() {
+            if let Ok(id) = row.0.trim().parse::<i64>() {
+                if id > 0 {
+                    if row.1 {
+                        active_ids.insert(id);
+                    } else {
+                        trashed_ids.insert(id);
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT bangumiId, deletedAt IS NULL
+             FROM games
+             WHERE bangumiId IS NOT NULL AND bangumiId > 0",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))
+        })?;
+        for row in rows.flatten() {
+            if row.0 > 0 {
+                if row.1 {
+                    active_ids.insert(row.0);
+                } else {
+                    trashed_ids.insert(row.0);
+                }
+            }
+        }
+    }
+
+    Ok((active_ids, trashed_ids))
+}
+
+pub(crate) fn read_work_external_tuple(conn: &Connection, kind: &str, id: i64) -> Result<Value> {
+    match kind {
+        "game" => {
+            let (bgm, vndb): (Option<i64>, Option<String>) = conn.query_row(
+                "SELECT bangumiId, vndbId FROM games WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok(json!({ "bangumiId": bgm, "vndbId": vndb }))
+        }
+        "audio" => {
+            let (code, url): (Option<String>, Option<String>) = conn.query_row(
+                "SELECT workCode, sourceUrl FROM audio_works WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok(json!({ "workCode": code, "sourceUrl": url }))
+        }
+        _ => {
+            let (src, eid, url): (Option<String>, Option<String>, Option<String>) = conn.query_row(
+                "SELECT externalSource, externalId, externalUrl FROM animes WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            Ok(json!({ "externalSource": src, "externalId": eid, "externalUrl": url }))
+        }
+    }
+}
+
+pub(crate) fn write_work_external_tuple(conn: &Connection, kind: &str, id: i64, ext: &Value) -> Result<()> {
+    match kind {
+        "game" => {
+            let bgm = ext.get("bangumiId").and_then(Value::as_i64);
+            let vndb = ext.get("vndbId").and_then(Value::as_str);
+            conn.execute(
+                "UPDATE games SET bangumiId = ?1, vndbId = ?2 WHERE id = ?3",
+                params![bgm, vndb, id],
+            )?;
+        }
+        "audio" => {
+            let code = ext.get("workCode").and_then(Value::as_str);
+            let url = ext.get("sourceUrl").and_then(Value::as_str);
+            conn.execute(
+                "UPDATE audio_works SET workCode = ?1, sourceUrl = ?2 WHERE id = ?3",
+                params![code, url, id],
+            )?;
+        }
+        _ => {
+            let src = ext.get("externalSource").and_then(Value::as_str);
+            let eid = ext.get("externalId").and_then(Value::as_str);
+            let url = ext.get("externalUrl").and_then(Value::as_str);
+            conn.execute(
+                "UPDATE animes SET externalSource = ?1, externalId = ?2, externalUrl = ?3 WHERE id = ?4",
+                params![src, eid, url, id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn replace_anime_bangumi_binding(conn: &Connection, id: i64, external_id: &str) -> Result<Value> {
     if let Some((_, _, title)) = find_active_bangumi_holder(conn, external_id, id)? {
         return Err(conflict(&title, external_id));
@@ -99,6 +225,43 @@ pub(crate) fn replace_anime_bangumi_binding(conn: &Connection, id: i64, external
         params![external_id, format!("https://bgm.tv/subject/{external_id}"), Utc::now().timestamp_millis(), id],
     )?;
     Ok(json!({"previous": [previous_source, previous_id], "previousUrl": previous_url, "applied": ["bangumi", external_id], "releasedDeletedLinks": released}))
+}
+
+pub(crate) fn revert_anime_bangumi_binding(conn: &Connection, id: i64, link: &Value) -> Result<()> {
+    let current: (Option<String>, Option<String>) = conn.query_row(
+        "SELECT externalSource, externalId FROM animes WHERE id = ?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if json!(current) != link["applied"] {
+        return Err(StudioError::InvalidInput("外部绑定已有变化，无法安全撤销。".into()));
+    }
+    let previous: (Option<String>, Option<String>) = serde_json::from_value(link["previous"].clone())?;
+    conn.execute(
+        "UPDATE animes SET externalSource = ?1, externalId = ?2, externalUrl = CASE WHEN ?4 THEN ?5 ELSE externalUrl END WHERE id = ?3",
+        params![
+            previous.0,
+            previous.1,
+            id,
+            link.get("previousUrl").is_some(),
+            link["previousUrl"].as_str()
+        ],
+    )?;
+    if let Some(released) = link.get("releasedDeletedLinks").and_then(Value::as_array) {
+        for rel in released {
+            if let Some(did) = rel.get("id").and_then(Value::as_i64) {
+                let dsrc = rel.get("externalSource").and_then(Value::as_str);
+                let deid = rel.get("externalId").and_then(Value::as_str);
+                let durl = rel.get("externalUrl").and_then(Value::as_str);
+                conn.execute(
+                    "UPDATE animes SET externalSource = ?1, externalId = ?2, externalUrl = ?3
+                     WHERE id = ?4 AND deletedAt IS NOT NULL",
+                    params![dsrc, deid, durl, did],
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn update_work_external_binding(
@@ -347,5 +510,45 @@ mod tests {
         let fields = crate::agent::storage::load_work_field_sources(&local, "anime", 1).unwrap();
         assert!(fields.contains_key("synopsis"));
         assert!(!fields.contains_key("original_title"));
+    }
+
+    #[test]
+    fn external_binding_domain_helpers_and_revert_preserve_deleted_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let sync = init_sync_db(&temp.path().join("sync.db")).unwrap();
+        sync.execute_batch(
+            "INSERT INTO animes(id,title,subjectType,externalSource,externalId) VALUES
+             (1,'空绑定','anime',NULL,''),
+             (2,'字符串null','anime','bangumi','null'),
+             (3,'已绑定','anime','bangumi','100');
+             INSERT INTO animes(id,title,deletedAt,externalSource,externalId,externalUrl) VALUES
+             (4,'回收站占位','2026-11-22','bangumi','200','https://bgm.tv/subject/200');
+             INSERT INTO games(id,syncId,title,bangumiId,vndbId,updatedAt) VALUES(1,'g1','游戏',55,'v88','2026-11-22');
+             INSERT INTO audio_works(id,syncId,title,workCode,sourceUrl,updatedAt) VALUES(1,'a1','音声','RJ123456','https://example.com','2026-11-22');"
+        ).unwrap();
+
+        assert!(!has_anime_external_id(&sync, 1).unwrap());
+        assert!(!has_anime_external_id(&sync, 2).unwrap());
+        assert!(has_anime_external_id(&sync, 3).unwrap());
+        assert!(!has_anime_external_id(&sync, 999).unwrap());
+
+        let g_ext = read_work_external_tuple(&sync, "game", 1).unwrap();
+        assert_eq!(g_ext["bangumiId"], 55);
+        assert_eq!(g_ext["vndbId"], "v88");
+        write_work_external_tuple(&sync, "game", 1, &json!({ "bangumiId": 77, "vndbId": "v99" })).unwrap();
+        assert_eq!(read_work_external_tuple(&sync, "game", 1).unwrap()["bangumiId"], 77);
+
+        let a_ext = read_work_external_tuple(&sync, "audio", 1).unwrap();
+        assert_eq!(a_ext["workCode"], "RJ123456");
+
+        let link = replace_anime_bangumi_binding(&sync, 1, "200").unwrap();
+        assert_eq!(read_work_external_tuple(&sync, "anime", 4).unwrap()["externalId"], Value::Null);
+
+        revert_anime_bangumi_binding(&sync, 1, &link).unwrap();
+        assert_eq!(read_work_external_tuple(&sync, "anime", 1).unwrap()["externalId"], "");
+        assert_eq!(read_work_external_tuple(&sync, "anime", 4).unwrap()["externalId"], "200");
+
+        // 外链被篡改后拒绝撤销
+        assert!(revert_anime_bangumi_binding(&sync, 3, &link).is_err());
     }
 }

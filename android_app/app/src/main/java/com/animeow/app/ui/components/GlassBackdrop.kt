@@ -19,6 +19,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
@@ -34,10 +35,15 @@ import com.animeow.app.ui.theme.LocalHighContrast
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
+private const val BLUR_DOWNSAMPLE = 0.5f
+
 @Stable
 class GlassBackdrop internal constructor(internal val layer: GraphicsLayer) {
     internal var position by mutableStateOf(Offset.Zero)
     internal var ready by mutableStateOf(false)
+    internal var recordedSize: IntSize = IntSize.Zero
+    internal var recordedKey: Any? = null
+    internal var recordCount: Int = 0
 }
 
 @Composable
@@ -48,11 +54,26 @@ fun rememberGlassBackdrop(): GlassBackdrop {
 
 /** Capture only the page layer, never the glass overlay itself. No screenshots or CPU copies. */
 @Composable
-fun Modifier.glassBackdropSource(backdrop: GlassBackdrop, enabled: Boolean = true): Modifier =
-    if (!enabled || Build.VERSION.SDK_INT < 31 || com.animeow.app.ui.theme.LocalGlassQuality.current == com.animeow.app.ui.theme.GlassQuality.LOW) this else
+fun Modifier.glassBackdropSource(
+    backdrop: GlassBackdrop,
+    enabled: Boolean = true,
+    staticSource: Boolean = false,
+    invalidationKey: Any? = Unit,
+): Modifier =
+    if (!enabled || Build.VERSION.SDK_INT < 31 || LocalGlassQuality.current == GlassQuality.LOW) this else
         onGloballyPositioned { backdrop.position = it.positionInRoot() }.drawWithContent {
-            backdrop.layer.record { this@drawWithContent.drawContent() }
-            backdrop.ready = true
+            val currentSize = IntSize(size.width.roundToInt(), size.height.roundToInt())
+            val needsRecord = !staticSource ||
+                !backdrop.ready ||
+                backdrop.recordedSize != currentSize ||
+                backdrop.recordedKey != invalidationKey
+            if (needsRecord) {
+                backdrop.layer.record { this@drawWithContent.drawContent() }
+                backdrop.recordedSize = currentSize
+                backdrop.recordedKey = invalidationKey
+                backdrop.ready = true
+                backdrop.recordCount += 1
+            }
             drawLayer(backdrop.layer)
         }
 
@@ -62,17 +83,25 @@ fun Modifier.glassBackdropEffect(
     opacity: Float,
     blurRadius: Int,
     tint: Color,
+    blurIndependentOfTint: Boolean = false,
 ): Modifier {
     val quality = LocalGlassQuality.current
     val alpha = if (LocalHighContrast.current) opacity.coerceIn(0.9f, 1f) else opacity.coerceIn(0f, 1f)
+    val keepBlur = blurIndependentOfTint && blurRadius > 0
+    val fallbackAlpha = if (keepBlur) alpha.coerceAtLeast(0.35f) else alpha
     // 轻量档必须在进入含新平台类型的绘制实现前返回，不能只关闭背景采样。
     if (Build.VERSION.SDK_INT < 31 || quality == GlassQuality.LOW || backdrop == null) {
-        return drawWithContent {
-            drawGlassTint(tint, alpha, blurred = false)
-            drawContent()
+        return drawWithCache {
+            val highlightBrush = createGlassHighlightBrush(fallbackAlpha)
+            onDrawWithContent {
+                drawGlassTint(tint, fallbackAlpha, blurred = false, highlightBrush = highlightBrush)
+                drawContent()
+            }
         }
     }
-    return with(GlassBackdropApi31) { effect(backdrop, alpha, blurRadius, tint, quality) }
+    return with(GlassBackdropApi31) {
+        effect(backdrop, alpha, if (keepBlur) 1f else alpha, fallbackAlpha, blurRadius, tint, quality)
+    }
 }
 
 @RequiresApi(31)
@@ -81,7 +110,9 @@ private object GlassBackdropApi31 {
     @Composable
     fun Modifier.effect(
         backdrop: GlassBackdrop,
-        alpha: Float,
+        tintAlpha: Float,
+        backdropAlpha: Float,
+        fallbackAlpha: Float,
         blurRadius: Int,
         tint: Color,
         quality: GlassQuality,
@@ -89,31 +120,54 @@ private object GlassBackdropApi31 {
         val blurLayer = rememberGraphicsLayer()
         var position by remember { mutableStateOf(Offset.Zero) }
         val radius = with(LocalDensity.current) { blurRadius.coerceIn(0, 40).dp.toPx() }
-        val gaussian = remember(radius) {
+        val downsample = if (radius > 0f) BLUR_DOWNSAMPLE else 1f
+        val scaledRadius = radius * downsample
+        val gaussian = remember(scaledRadius) {
             try {
-                if (radius > 0f) RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP) else null
+                if (scaledRadius > 0f) RenderEffect.createBlurEffect(scaledRadius, scaledRadius, Shader.TileMode.CLAMP) else null
             } catch (_: RuntimeException) {
                 null
             }
         }
+        val lensStrengthPx = with(LocalDensity.current) { 5.dp.toPx() * downsample }
         return onGloballyPositioned { position = it.positionInRoot() }.drawWithCache {
-            val inset = ceil(radius * 2).toInt()
-            val layerSize = IntSize(size.width.roundToInt() + inset * 2, size.height.roundToInt() + inset * 2)
+            val inset = ceil(scaledRadius * 2f).toInt()
+            val scaledWidth = ceil(size.width * downsample).toInt().coerceAtLeast(1)
+            val scaledHeight = ceil(size.height * downsample).toInt().coerceAtLeast(1)
+            val layerSize = IntSize(scaledWidth + inset * 2, scaledHeight + inset * 2)
             blurLayer.renderEffect = if (Build.VERSION.SDK_INT >= 33 && quality != GlassQuality.BLUR) {
-                LiquidGlassApi33.createEffect(gaussian, layerSize, 5.dp.toPx())
+                LiquidGlassApi33.createEffect(gaussian, layerSize, lensStrengthPx)
                     ?: gaussian?.asComposeRenderEffect()
             } else gaussian?.asComposeRenderEffect()
+            val blurredHighlightBrush = createGlassHighlightBrush(tintAlpha)
+            val fallbackHighlightBrush = createGlassHighlightBrush(fallbackAlpha)
             onDrawWithContent {
-                if (alpha > 0f) {
+                if (backdropAlpha > 0f) {
                     val canBlur = backdrop.ready && (blurLayer.renderEffect != null || radius == 0f)
                     if (canBlur) {
                         blurLayer.record(size = layerSize) {
-                            translate(backdrop.position.x - position.x + inset, backdrop.position.y - position.y + inset) { drawLayer(backdrop.layer) }
+                            translate(inset.toFloat(), inset.toFloat()) {
+                                scale(downsample, downsample, Offset.Zero) {
+                                    translate(backdrop.position.x - position.x, backdrop.position.y - position.y) {
+                                        drawLayer(backdrop.layer)
+                                    }
+                                }
+                            }
                         }
-                        blurLayer.alpha = alpha
-                        translate(-inset.toFloat(), -inset.toFloat()) { drawLayer(blurLayer) }
+                        blurLayer.alpha = backdropAlpha
+                        val invScale = 1f / downsample
+                        translate(-inset * invScale, -inset * invScale) {
+                            scale(invScale, invScale, Offset.Zero) {
+                                drawLayer(blurLayer)
+                            }
+                        }
                     }
-                    drawGlassTint(tint, alpha, blurred = canBlur)
+                    drawGlassTint(
+                        tint = tint,
+                        alpha = if (canBlur) tintAlpha else fallbackAlpha,
+                        blurred = canBlur,
+                        highlightBrush = if (canBlur) blurredHighlightBrush else fallbackHighlightBrush,
+                    )
                 }
                 drawContent()
             }
@@ -121,10 +175,27 @@ private object GlassBackdropApi31 {
     }
 }
 
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawGlassTint(tint: Color, alpha: Float, blurred: Boolean) {
+private fun createGlassHighlightBrush(alpha: Float): Brush? =
+    if (alpha <= 0f) null
+    else Brush.verticalGradient(
+        listOf(
+            Color.White.copy(alpha = 0.24f * alpha),
+            Color.Transparent,
+            Color.White.copy(alpha = 0.08f * alpha),
+        ),
+    )
+
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawGlassTint(
+    tint: Color,
+    alpha: Float,
+    blurred: Boolean,
+    highlightBrush: Brush?,
+) {
     if (alpha <= 0f) return
-    drawRect(tint.copy(alpha = alpha * if (blurred) 0.20f else 0.72f))
-    drawRect(Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.20f * alpha), Color.Transparent, Color.White.copy(alpha = 0.04f * alpha))))
+    drawRect(tint.copy(alpha = alpha * if (blurred) 0.38f else 0.78f))
+    if (highlightBrush != null) {
+        drawRect(highlightBrush)
+    }
 }
 
 // RuntimeShader 类型只存在于 Android 13+；Android 12 的高斯路径不应解析它。

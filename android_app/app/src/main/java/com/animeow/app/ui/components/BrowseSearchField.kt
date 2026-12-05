@@ -1,7 +1,9 @@
 package com.animeow.app.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -53,13 +55,14 @@ internal fun BrowseSearchField(
                     searchAction()
                 }
             },
-            singleLine = true, shape = RoundedCornerShape(24.dp),
+            singleLine = true, shape = RoundedCornerShape(22.dp),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = { keyboard?.hide(); focus.clearFocus(); onSearch() }),
             colors = OutlinedTextFieldDefaults.colors(
-                unfocusedBorderColor = androidx.compose.ui.graphics.Color.Transparent,
+                unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                focusedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.8f),
                 unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
             ),
         )
         controls()
@@ -68,11 +71,21 @@ internal fun BrowseSearchField(
 
 @Composable
 internal fun BrowseFilterButton(count: Int, onClick: () -> Unit, label: String = "筛选") {
-    FilledTonalButton(onClick = onClick, modifier = Modifier.heightIn(min = 48.dp).semantics {
-        contentDescription = if (count > 0) "$label，已选 $count 项条件" else label
-    }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
-        Icon(AppIcons.Filter, null, Modifier.size(18.dp))
+    FilledTonalButton(
+        onClick = onClick,
+        shape = CircleShape,
+        colors = ButtonDefaults.filledTonalButtonColors(
+            containerColor = if (count > 0) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = if (count > 0) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSecondaryContainer,
+        ),
+        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+        modifier = Modifier.heightIn(min = 44.dp).semantics {
+            contentDescription = if (count > 0) "$label，已选 $count 项条件" else label
+        },
+        contentPadding = PaddingValues(horizontal = 13.dp, vertical = 8.dp),
+    ) {
+        Icon(AppIcons.Filter, null, Modifier.size(17.dp))
         Spacer(Modifier.width(4.dp))
-        Text(if (count > 0) "$label · $count" else label, maxLines = 1)
+        Text(if (count > 0) "$label · $count" else label, maxLines = 1, style = MaterialTheme.typography.labelLarge)
     }
 }

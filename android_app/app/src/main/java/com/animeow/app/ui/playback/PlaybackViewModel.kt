@@ -12,11 +12,12 @@ import com.animeow.app.data.local.AnimeEntity
 import com.animeow.app.data.playback.*
 import com.animeow.app.data.preferences.AppearancePreferences
 import com.animeow.app.data.remote.*
+import com.animeow.app.ui.search.SearchTerms
+import com.animeow.app.ui.search.rankedSearch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -26,6 +27,18 @@ data class PlaybackSession(val id: Long, val source: String, val work: PlaybackW
     val stream: PlaybackStream, val checkpoint: PlaybackCheckpoint, val offline: Boolean = false, val downloadId: String? = null)
 data class PlaybackSearchGroup(val source: PlaybackSource, val loading: Boolean = true,
     val results: List<PlaybackWork> = emptyList(), val error: String? = null)
+
+internal fun List<PlaybackSearchGroup>.playbackSearchResults(query: String, sourceId: String?): List<Pair<PlaybackSource, PlaybackWork>> {
+    if (sourceId != null) {
+        val group = firstOrNull { it.source.id == sourceId } ?: return emptyList()
+        return group.results.map { group.source to it }
+    }
+
+    val terms = SearchTerms(query)
+    return flatMap { group -> group.results.map { group.source to it } }
+        .rankedSearch { (_, work) -> terms.rank(work.title) ?: Int.MAX_VALUE }
+}
+
 data class PlaybackLineCheck(val phase: String, val detail: String = "", val checkedAt: Long = 0, val running: Boolean = true)
 data class DownloadRetryResult(val id: String, val title: String, val episode: String, val status: String, val detail: String = "")
 data class PlaybackUiState(val anime: AnimeEntity? = null, val loaded: Boolean = false, val sources: List<PlaybackSource> = emptyList(),
@@ -40,7 +53,19 @@ data class PlaybackUiState(val anime: AnimeEntity? = null, val loaded: Boolean =
     val openingEpisode: String? = null, val playbackStatus: String = "正在准备", val upscaleStatus: String = "",
     val offlineOnly: Boolean = false,
     val openingTarget: PlaybackEpisode? = null,
-    val sourcesLoading: Boolean = false, val sourcesError: String? = null)
+    val openingLine: String? = null,
+    val sourcesLoading: Boolean = false, val sourcesError: String? = null,
+    val autoNextSeconds: Int? = null,
+    val storageDownloadedBytes: Long? = null)
+
+internal fun availableNextEpisode(state: PlaybackUiState, session: PlaybackSession): PlaybackEpisode? =
+    nextPlaybackEpisode(session.episode, state.lines).takeIf { session.source == state.source && session.work.id == state.work?.id }
+
+private fun PlaybackLine.matchEpisode(current: PlaybackEpisode): PlaybackEpisode? =
+    episodes.singleOrNull {
+        if (current.number != null) it.number == current.number
+        else it.number == null && it.label.trim().equals(current.label.trim(), ignoreCase = true)
+    }
 
 class PlaybackViewModel internal constructor(application: Application, private val animeId: Long,
     private val catalog: MediaCatalogService = MediaCatalogService(), private val initialDownloadId: String? = null,
@@ -54,12 +79,14 @@ class PlaybackViewModel internal constructor(application: Application, private v
     private val mutable = MutableStateFlow(PlaybackUiState(settings = preferences.read()))
     val state = mutable.asStateFlow()
     private var request: Job? = null
+    private var retryOpening: (() -> Unit)? = null
     private var requestSerial = 0L
-    private var searchRequest: Job? = null
+    private var diagnosticRetrySession: Long? = null
+    private val searchRequests = mutableMapOf<String, Job>()
     private var sourceRequest: Job? = null
-    private var searchSerial = 0L
     private var rememberedSession = 0L
     private var endedSession = 0L
+    private var autoNextRequest: Job? = null
     private var sequence = 0L
     private var checkpoint: PlaybackCheckpoint? = null
     private var lastPosition: Long? = null
@@ -116,22 +143,32 @@ class PlaybackViewModel internal constructor(application: Application, private v
         }
     }
     fun query(value: String) {
-        searchSerial++; searchRequest?.cancel()
+        cancelSourceSearches()
         mutable.update { it.copy(query = value.take(100), searchGroups = emptyList()) }
     }
     fun status(value: String) { mutable.update { it.copy(playbackStatus = value) } }
     fun upscaleStatus(value: String) { mutable.update { it.copy(upscaleStatus = value) } }
-    fun cancelOpening() { requestSerial++; request?.cancel(); mutable.update { it.copy(busy = false, openingEpisode = null, openingTarget = null,
+    fun cancelOpening() { requestSerial++; request?.cancel(); retryOpening = null; mutable.update { it.copy(busy = false, openingEpisode = null, openingTarget = null, openingLine = null,
         playbackStatus = if (it.session != null) "已暂停" else it.playbackStatus, error = null) } }
     fun dismissError() { mutable.update { it.copy(error = null) } }
     fun source(value: String) {
         if (value == state.value.source || state.value.sources.none { it.id == value }) return
-        requestSerial++; request?.cancel(); flush()
-        mutable.update { it.copy(source = value, work = null, lines = emptyList(), line = "", busy = false, error = null, openingTarget = null, openingEpisode = null) }
+        requestSerial++; request?.cancel(); retryOpening = null; flush()
+        mutable.update { it.copy(source = value, work = null, lines = emptyList(), line = "", busy = false,
+            error = null, openingTarget = null, openingEpisode = null, openingLine = null) }
     }
     fun line(value: String) {
-        if (state.value.lines.none { it.id == value }) return
-        mutable.update { it.copy(line = value) }; saveAssociation()
+        val snapshot = state.value
+        val line = snapshot.lines.firstOrNull { it.id == value } ?: return
+        if (value == snapshot.line) return
+        val target = snapshot.copy(line = value)
+        val session = snapshot.session
+        if (session == null) {
+            mutable.update { it.copy(line = value, notice = null) }
+            saveAssociation()
+        } else {
+            runRequest { switchPlayback(target, session, line.matchEpisode(session.episode)) }
+        }
     }
     private fun saveAssociation() {
         val snapshot = state.value; val work = snapshot.work ?: return
@@ -154,70 +191,124 @@ class PlaybackViewModel internal constructor(application: Application, private v
             }
         }.also { sourceRequest = it }
     }
+    private fun cancelSourceSearches() {
+        searchRequests.values.forEach { it.cancel() }
+        searchRequests.clear()
+    }
+
     fun search(onlySource: String? = null) {
         val snapshot = state.value
         if (snapshot.sources.isEmpty() || snapshot.query.isBlank()) return
-        searchRequest?.cancel()
-        val serial = ++searchSerial
+        if (onlySource == null) cancelSourceSearches() else searchRequests.remove(onlySource)?.cancel()
         val selectedSources = snapshot.sources.filter { onlySource == null || it.id == onlySource }
         mutable.update { it.copy(searchGroups = snapshot.sources.map { source ->
             if (source in selectedSources) PlaybackSearchGroup(source)
             else snapshot.searchGroups.firstOrNull { it.source.id == source.id } ?: PlaybackSearchGroup(source, loading = false)
         }) }
-        searchRequest = viewModelScope.launch {
-            supervisorScope {
-                selectedSources.forEach { source -> launch {
-                    val group = try { PlaybackSearchGroup(source, loading = false, results = catalog.search(source.id, snapshot.query.trim())) }
-                    catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) { PlaybackSearchGroup(source, loading = false, error = "此来源读取失败，可重试；其他来源仍可选择") }
-                    if (serial == searchSerial) mutable.update { it.copy(searchGroups = it.searchGroups.map { old -> if (old.source.id == source.id) group else old }) }
-                } }
+        selectedSources.forEach { source ->
+            searchRequests[source.id] = viewModelScope.launch {
+                val group = try { PlaybackSearchGroup(source, loading = false, results = catalog.search(source.id, snapshot.query.trim())) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { PlaybackSearchGroup(source, loading = false, error = "此来源暂时无法查找") }
+                currentCoroutineContext().ensureActive()
+                mutable.update { it.copy(searchGroups = it.searchGroups.map { old -> if (old.source.id == source.id) group else old }) }
             }
         }
     }
     fun choose(work: PlaybackWork) = choose(state.value.source, work)
-    fun choose(source: String, work: PlaybackWork) {
+    fun choose(source: String, work: PlaybackWork, continuePlayback: Boolean = false) {
         if (state.value.sources.none { it.id == source }) return
         runRequest {
             val values = catalog.episodes(source, work.id)
             currentCoroutineContext().ensureActive()
-            check(values.any { it.episodes.isNotEmpty() }) { "此作品暂时没有可用集数，请选择其他来源" }
-            flush()
+            val firstLine = values.firstOrNull { it.episodes.isNotEmpty() } ?: error("此作品暂时没有可用集数，请选择其他来源")
+            val snapshot = state.value
+            val selectedLine = values.firstOrNull { source == snapshot.source && work.id == snapshot.work?.id &&
+                it.id == snapshot.line && it.episodes.isNotEmpty() } ?: firstLine
+            val target = snapshot.copy(source = source, work = work, lines = values, line = selectedLine.id, offlineOnly = false)
             checks.values.forEach { it.cancel() }; checks.clear()
-            mutable.update { it.copy(source = source, work = work, lines = values, line = values.firstOrNull()?.id.orEmpty(), checks = emptyMap(),
-                offlineOnly = false) }
-            saveAssociation()
+            mutable.update { it.copy(checks = emptyMap()) }
+            val session = snapshot.session?.takeIf { continuePlayback && (it.source != source || it.work.id != work.id) }
+            if (session == null) {
+                flush()
+                mutable.update { it.withSelection(target) }
+                saveAssociation()
+            } else {
+                val match = values.firstNotNullOfOrNull { line ->
+                    line.matchEpisode(session.episode)?.let { line to it }
+                }
+                switchPlayback(target.copy(line = match?.first?.id ?: firstLine.id), session, match?.second)
+            }
         }
     }
     fun reloadEpisodes() { state.value.work?.let(::choose) }
     fun play(episode: PlaybackEpisode) {
-        val snapshot = state.value; val work = snapshot.work ?: return
-        flush()
-        pausePlayback?.invoke()
-        mutable.update { it.copy(openingEpisode = episode.id, openingTarget = episode, busy = true, error = null, playbackStatus = "正在解析视频地址") }
-        runRequest {
-            // A cached episode plays from the card; the session keeps the full online line and
-            // any other episode resolves online, so lines stay selectable.
-            val local = downloads.find(playbackDownloadId(workKey, snapshot.source, work.id, episode.id))
-                ?.takeIf { it.state == Download.STATE_COMPLETED }
-            val stream = resolvePlaybackStream(local?.let { PlaybackStream(it.request.uri.toString(), it.request.mimeType.orEmpty(), emptyMap()) },
-                snapshot.offlineOnly) { catalog.resolve(snapshot.source, work.id, episode.id) }
-            currentCoroutineContext().ensureActive()
+        val snapshot = state.value
+        if (snapshot.work == null) return
+        val line = snapshot.lines.firstOrNull { it.id == snapshot.line && it.episodes.any { ep -> ep.id == episode.id } }
+            ?: snapshot.lines.firstOrNull { it.episodes.any { ep -> ep.id == episode.id } }
+        runRequest { openEpisode(snapshot.copy(line = line?.id ?: snapshot.line), episode) }
+    }
+    private fun PlaybackUiState.withSelection(target: PlaybackUiState) = copy(
+        source = target.source, work = target.work, lines = target.lines, line = target.line, offlineOnly = target.offlineOnly,
+    )
+    private suspend fun switchPlayback(target: PlaybackUiState, previous: PlaybackSession, episode: PlaybackEpisode?) {
+        if (episode == null) {
+            cancelAutoNext()
+            pausePlayback?.invoke()
             flush()
-            checkpoint = history.readEpisode(workKey, snapshot.source, work.id, episode.id)
-                ?: PlaybackCheckpoint(snapshot.source, work.id, episode.id)
-            resetSampling()
-            mutable.update { it.copy(session = PlaybackSession(++sequence, snapshot.source, work, episode, stream, checkpoint!!, local != null, local?.request?.id),
-                line = snapshot.lines.firstOrNull { line -> line.episodes.any { ep -> ep.id == episode.id } }?.id ?: it.line,
-                playbackStatus = "正在准备", openingTarget = null, undo = null, notice = null) }
+            checkpoint = null
+            mutable.update { it.withSelection(target).copy(session = null, undo = null,
+                notice = "这条线路没有当前集，请选择要播放的集数") }
             saveAssociation()
+            return
         }
+        openEpisode(target, episode, previous.id)
+    }
+    private suspend fun openEpisode(snapshot: PlaybackUiState, episode: PlaybackEpisode, continueFrom: Long? = null) {
+        val work = snapshot.work ?: return
+        cancelAutoNext()
+        pausePlayback?.invoke()
+        flush()
+        val position = continueFrom?.let(::checkpointFor)?.takeUnless(::playbackCompleted)?.positionMs
+        retryOpening = { runRequest(retrying = true) { openEpisode(snapshot, episode, continueFrom) } }
+        val line = listOfNotNull(
+            snapshot.sources.firstOrNull { it.id == snapshot.source }?.name,
+            snapshot.lines.firstOrNull { it.id == snapshot.line }?.name,
+        ).joinToString(" · ")
+        mutable.update { it.copy(openingEpisode = episode.id, openingTarget = episode, openingLine = line,
+            busy = true, error = null, playbackStatus = "正在解析视频地址") }
+        // A cached episode keeps the full line selectable so other episodes can still resolve online.
+        val local = downloads.find(playbackDownloadId(workKey, snapshot.source, work.id, episode.id))
+            ?.takeIf { it.state == Download.STATE_COMPLETED }
+        val stream = try {
+            resolvePlaybackStream(local?.let { PlaybackStream(it.request.uri.toString(), it.request.mimeType.orEmpty(), emptyMap()) },
+                snapshot.offlineOnly) { catalog.resolve(snapshot.source, work.id, episode.id) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            app.operationLog.recordOutcome("播放", "打开视频", "失败", "解析视频", failure.javaClass.simpleName)
+            throw failure
+        }
+        currentCoroutineContext().ensureActive()
+        flush()
+        val saved = history.readEpisode(workKey, snapshot.source, work.id, episode.id)
+            ?: PlaybackCheckpoint(snapshot.source, work.id, episode.id)
+        val start = position?.let { saved.copy(positionMs = it) } ?: saved
+        checkpoint = start
+        resetSampling()
+        retryOpening = null
+        mutable.update { it.withSelection(snapshot).copy(
+            session = PlaybackSession(++sequence, snapshot.source, work, episode, stream, start, local != null, local?.request?.id),
+            playbackStatus = "正在准备", openingTarget = null, openingLine = null,
+            undo = it.undo.takeIf { continueFrom != null }, notice = it.notice.takeIf { continueFrom != null }) }
+        saveAssociation()
     }
     fun retry() {
-        state.value.openingTarget?.let { play(it); return }
+        retryOpening?.takeIf { state.value.openingTarget != null }?.let { it(); return }
         val session = state.value.session ?: return
         flush()
-        runRequest {
+        runRequest(retrying = true) {
             val stream = if (session.offline) session.stream else catalog.resolve(session.source, session.work.id, session.episode.id)
             currentCoroutineContext().ensureActive()
             checkpoint = history.readEpisode(workKey, session.source, session.work.id, session.episode.id) ?: session.checkpoint
@@ -225,7 +316,32 @@ class PlaybackViewModel internal constructor(application: Application, private v
             mutable.update { it.copy(session = session.copy(id = ++sequence, stream = stream, checkpoint = checkpoint!!)) }
         }
     }
-    fun settings(value: PlaybackSettings) { preferences.save(value); mutable.update { it.copy(settings = value) } }
+    fun recordPlayerFailure(sessionId: Long, code: Int) {
+        if (state.value.session?.id != sessionId) return
+        app.operationLog.recordOutcome("播放", "播放器", "失败", "播放视频", code.toString())
+        if (diagnosticRetrySession == sessionId) {
+            diagnosticRetrySession = null
+            app.operationLog.recordOutcome("播放", "重试播放", "失败", "播放视频", code.toString())
+        }
+    }
+
+    fun recordPlayerFallback(sessionId: Long) {
+        if (state.value.session?.id != sessionId) return
+        diagnosticRetrySession = sessionId
+        app.operationLog.recordOutcome("播放", "重试播放", "已发起", "恢复原画播放")
+    }
+
+    fun recordPlayerReady(sessionId: Long) {
+        if (diagnosticRetrySession != sessionId || state.value.session?.id != sessionId) return
+        diagnosticRetrySession = null
+        app.operationLog.recordOutcome("播放", "重试播放", "已恢复", "播放视频")
+    }
+
+    fun settings(value: PlaybackSettings) {
+        if (!value.autoNext) cancelAutoNext()
+        preferences.save(value)
+        mutable.update { it.copy(settings = value) }
+    }
     fun checkLine(line: PlaybackLine) {
         val snapshot = state.value; val work = snapshot.work ?: return
         if (snapshot.offlineOnly || checks[line.id]?.isActive == true) return
@@ -256,14 +372,34 @@ class PlaybackViewModel internal constructor(application: Application, private v
         val snapshot = state.value
         if (snapshot.busy) return
         val session = snapshot.session ?: return
-        if (session.source != snapshot.source || session.work.id != snapshot.work?.id) return
-        nextPlaybackEpisode(session.episode, snapshot.lines)?.let(::play)
+        availableNextEpisode(snapshot, session)?.let(::play)
     }
     fun ended(id: Long, foreground: Boolean) {
         val snapshot = state.value
         if (snapshot.session?.id != id || !foreground || snapshot.busy || endedSession == id) return
         endedSession = id; flush()
-        if (snapshot.settings.autoNext) nextEpisode()
+        val session = snapshot.session
+        val next = availableNextEpisode(snapshot, session) ?: return
+        if (!snapshot.settings.autoNext) return
+        autoNextRequest = viewModelScope.launch {
+            try {
+                for (seconds in 5 downTo 1) {
+                    mutable.update { it.copy(autoNextSeconds = seconds) }
+                    delay(1_000)
+                    val current = state.value
+                    if (current.session?.id != id || current.busy || !current.settings.autoNext ||
+                        availableNextEpisode(current, session) != next) return@launch
+                }
+                autoNextRequest = null
+                play(next)
+            } finally {
+                mutable.update { it.copy(autoNextSeconds = null) }
+            }
+        }
+    }
+    fun cancelAutoNext() {
+        autoNextRequest?.cancel()
+        autoNextRequest = null
     }
     fun resume(nextFrom: String? = null) {
         val previous = state.value.resume ?: return
@@ -331,7 +467,11 @@ class PlaybackViewModel internal constructor(application: Application, private v
                             if (download.state == Download.STATE_DOWNLOADING) (download.bytesDownloaded - (previous[download.request.id] ?: download.bytesDownloaded)).coerceAtLeast(0) else 0)
                     }
                     previous = rows.associate { it.id to it.bytes }
-                    mutable.update { it.copy(downloads = rows, wifiOnly = downloads.wifiOnly, availableBytes = downloads.availableBytes, bufferedBytes = downloads.bufferedBytes) }
+                    val downloadedBytes = downloads.cache.cacheSpace
+                    val availableBytes = downloads.availableBytes
+                    val bufferedBytes = downloads.bufferedBytes
+                    mutable.update { it.copy(downloads = rows, wifiOnly = downloads.wifiOnly, availableBytes = availableBytes,
+                        bufferedBytes = bufferedBytes, storageDownloadedBytes = downloadedBytes) }
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { mutable.update { it.copy(downloadNotice = "缓存任务暂时无法读取，请重新打开重试") } }
                 delay(1000)
@@ -425,6 +565,9 @@ class PlaybackViewModel internal constructor(application: Application, private v
                 PlaybackStream(stored.request.uri.toString(), stored.request.mimeType.orEmpty(), emptyMap()), checkpoint!!, true, stored.request.id)) }
     }
     private fun resetSampling() { lastPosition = null; lastSample = 0; lastPlaying = false }
+    internal fun episodeCheckpoint(source: String, workId: String?, episodeId: String): PlaybackCheckpoint? =
+        workId?.takeIf { workKey.isNotEmpty() }?.let { history.readEpisode(workKey, source, it, episodeId) }
+
     internal fun checkpointFor(id: Long): PlaybackCheckpoint? = state.value.session?.takeIf { it.id == id }?.let { checkpoint ?: it.checkpoint }
     fun discontinuity(id: Long) { if (state.value.session?.id == id) resetSampling() }
     fun sample(id: Long, positionMs: Long, durationMs: Long, playing: Boolean, speed: Float) {
@@ -485,14 +628,35 @@ class PlaybackViewModel internal constructor(application: Application, private v
         }
     }
     fun flush() { checkpoint?.let { if (workKey.isNotBlank()) history.save(workKey, it) }; lastSaved = SystemClock.elapsedRealtime() }
-    private fun runRequest(action: suspend () -> Unit) {
+    private fun runRequest(retrying: Boolean = false, action: suspend () -> Unit) {
         request?.cancel()
         val serial = ++requestSerial
         request = viewModelScope.launch {
             mutable.update { it.copy(busy = true, error = null) }
-            try { action() }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (failure: Exception) { if (serial == requestSerial) mutable.update { it.copy(error = if (failure is IllegalStateException) failure.message?.takeIf { text -> text.length <= 120 } ?: "来源读取失败，请重试" else "来源读取失败，请检查网络后重试") } }
+            val previousSession = state.value.session?.id
+            if (retrying) app.operationLog.recordOutcome("播放", "重试播放", "已发起", "重新准备视频")
+            try {
+                action()
+                if (retrying && serial == requestSerial) {
+                    diagnosticRetrySession = state.value.session?.id?.takeIf { it != previousSession }
+                    if (diagnosticRetrySession != null) {
+                        app.operationLog.recordOutcome("播放", "重试播放", "已准备", "重新准备视频")
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (serial == requestSerial) {
+                    if (retrying) app.operationLog.recordOutcome(
+                        "播放", "重试播放", "失败", "重新准备视频", failure.javaClass.simpleName,
+                    )
+                    mutable.update {
+                        it.copy(error = if (failure is IllegalStateException)
+                            failure.message?.takeIf { text -> text.length <= 120 } ?: "来源读取失败，请重试"
+                        else "来源读取失败，请检查网络后重试")
+                    }
+                }
+            }
             finally { if (serial == requestSerial) mutable.update { it.copy(busy = false, openingEpisode = null) } }
         }
     }

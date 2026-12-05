@@ -1,11 +1,20 @@
 use chrono::DateTime;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 pub type Row = Map<String, Value>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MergeItemDecision {
+    KeepLocal,
+    UseRemote,
+    Skip,
+}
 
 const RATING_GRADES: &[&str] = &["A", "B", "C", "D"];
 pub const SERIES_ROLES: &[&str] = &["原作", "改编", "前传", "续作", "番外／衍生"];
@@ -21,6 +30,48 @@ pub struct BinaryEntry<'a> {
     pub content: &'a [u8],
 }
 
+/// 分段流式计算《原生备份格式契约》SHA-256 指纹，与 `compute_data_fingerprint` 保持字节级一致。
+pub struct DataFingerprintHasher {
+    hasher: Sha256,
+}
+
+impl DataFingerprintHasher {
+    pub fn new(
+        database_json_text: &str,
+        settings_json_text: &str,
+        configuration_profiles_json_text: &str,
+    ) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(database_json_text.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(settings_json_text.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(b"configuration_profiles.json");
+        hasher.update([0u8]);
+        hasher.update(configuration_profiles_json_text.as_bytes());
+        Self { hasher }
+    }
+
+    pub fn begin_cover(&mut self, relative_path: &str) {
+        self.hasher.update([0u8]);
+        self.hasher.update(relative_path.as_bytes());
+    }
+
+    pub fn begin_branding(&mut self, relative_path: &str) {
+        self.hasher.update([0u8]);
+        self.hasher.update(b"branding/");
+        self.hasher.update(relative_path.as_bytes());
+    }
+
+    pub fn update_bytes(&mut self, chunk: &[u8]) {
+        self.hasher.update(chunk);
+    }
+
+    pub fn finish(self) -> String {
+        hex::encode(self.hasher.finalize())
+    }
+}
+
 /// 按《原生备份格式契约》对原始文本字节与排序后的资产增量计算 SHA-256 指纹
 pub fn compute_data_fingerprint(
     database_json_text: &str,
@@ -29,32 +80,27 @@ pub fn compute_data_fingerprint(
     covers: &[BinaryEntry<'_>],
     branding_files: &[BinaryEntry<'_>],
 ) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(database_json_text.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(settings_json_text.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(b"configuration_profiles.json");
-    hasher.update([0u8]);
-    hasher.update(configuration_profiles_json_text.as_bytes());
+    let mut hasher = DataFingerprintHasher::new(
+        database_json_text,
+        settings_json_text,
+        configuration_profiles_json_text,
+    );
 
     let mut sorted_covers: Vec<&BinaryEntry<'_>> = covers.iter().collect();
     sorted_covers.sort_by(|a, b| a.relative_path.cmp(b.relative_path));
     for cover in sorted_covers {
-        hasher.update([0u8]);
-        hasher.update(cover.relative_path.as_bytes());
-        hasher.update(cover.content);
+        hasher.begin_cover(cover.relative_path);
+        hasher.update_bytes(cover.content);
     }
 
     let mut sorted_branding: Vec<&BinaryEntry<'_>> = branding_files.iter().collect();
     sorted_branding.sort_by(|a, b| a.relative_path.cmp(b.relative_path));
     for file in sorted_branding {
-        hasher.update([0u8]);
-        hasher.update(format!("branding/{}", file.relative_path).as_bytes());
-        hasher.update(file.content);
+        hasher.begin_branding(file.relative_path);
+        hasher.update_bytes(file.content);
     }
 
-    hex::encode(hasher.finalize())
+    hasher.finish()
 }
 
 pub fn normalize_subject_type(raw: Option<&str>) -> String {
@@ -291,9 +337,26 @@ pub fn merge_native_snapshots(
     include_core: bool,
     include_analysis: bool,
 ) -> Row {
+    merge_native_snapshots_with_decisions(
+        local,
+        remote,
+        include_core,
+        include_analysis,
+        &HashMap::new(),
+    )
+}
+
+/// 支持逐条差异决策（保留本机 / 采用云端 / 跳过新增）的 22 表快照合并
+pub fn merge_native_snapshots_with_decisions(
+    local: &Row,
+    remote: &Row,
+    include_core: bool,
+    include_analysis: bool,
+    decisions: &HashMap<String, MergeItemDecision>,
+) -> Row {
     let mut result = local.clone();
     if include_core {
-        merge_core(&mut result, remote);
+        merge_core_with_decisions(&mut result, remote, decisions);
     }
     if include_analysis {
         merge_analysis(&mut result, remote);
@@ -685,11 +748,18 @@ fn merge_anime(local: &mut Row, incoming: &mut Row) {
     }
 
     let local_status = text(local, "status");
+    let inc_status = text(incoming, "status");
+    let local_is_unstarted =
+        local_status.is_none() || matches!(local_status.as_deref(), Some("想看" | "未看"));
+    let inc_is_progressed = matches!(
+        inc_status.as_deref(),
+        Some("在看" | "搁置" | "看完" | "抛弃" | "弃番")
+    );
     if local_status.is_none()
-        || (matches!(local_status.as_deref(), Some("想看" | "未看"))
-            && non_negative_int(incoming, "watchedEpisodes") > 0)
+        || (local_is_unstarted
+            && (non_negative_int(incoming, "watchedEpisodes") > 0 || inc_is_progressed))
     {
-        if let Some(st) = text(incoming, "status") {
+        if let Some(st) = inc_status {
             local.insert("status".into(), Value::String(st));
         }
     }
@@ -754,14 +824,44 @@ fn merge_simple_entity_table<FKeys, FPrep, FCan, FMerge>(
     remote: &Row,
     table: &str,
     keys_fn: FKeys,
+    prep_fn: FPrep,
+    can_match_fn: FCan,
+    merge_fn: FMerge,
+) -> HashMap<i64, i64>
+where
+    FKeys: Fn(&Row) -> Vec<String>,
+    FPrep: FnMut(&mut Row) -> bool,
+    FCan: Fn(&Row, &Row) -> bool,
+    FMerge: FnMut(&mut Row, &mut Row),
+{
+    merge_simple_entity_table_filtered(
+        result,
+        remote,
+        table,
+        keys_fn,
+        prep_fn,
+        can_match_fn,
+        |_| true,
+        merge_fn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_simple_entity_table_filtered<FKeys, FPrep, FCan, FAllowInsert, FMerge>(
+    result: &mut Row,
+    remote: &Row,
+    table: &str,
+    keys_fn: FKeys,
     mut prep_fn: FPrep,
     can_match_fn: FCan,
+    mut allow_insert_fn: FAllowInsert,
     mut merge_fn: FMerge,
 ) -> HashMap<i64, i64>
 where
     FKeys: Fn(&Row) -> Vec<String>,
     FPrep: FnMut(&mut Row) -> bool,
     FCan: Fn(&Row, &Row) -> bool,
+    FAllowInsert: FnMut(&Row) -> bool,
     FMerge: FnMut(&mut Row, &mut Row),
 {
     let mut local_rows = take_rows(result, table);
@@ -789,7 +889,7 @@ where
             let target_id = long_value(&local_rows[idx], "id");
             id_map.insert(remote_id, target_id);
             merge_fn(&mut local_rows[idx], &mut incoming);
-        } else {
+        } else if allow_insert_fn(&incoming) {
             let target_id = allocate_id(remote_id, &used_ids);
             incoming.insert("id".into(), Value::from(target_id));
             used_ids.insert(target_id);
@@ -882,17 +982,133 @@ fn merge_id_entity_table<FPrep, FKey, FMerge>(
     put_rows(result, table, local_rows);
 }
 
-fn merge_core(result: &mut Row, remote: &Row) {
+fn anime_diff_item_key(row: &Row) -> Option<String> {
+    let subj = text(row, "subjectType").unwrap_or_else(|| "anime".to_string());
+    let is_book = matches!(subj.trim(), "book" | "manga" | "novel");
+    let kind_bucket = if is_book { "book" } else { "anime" };
+    if let (Some(src), Some(id)) = (text(row, "externalSource"), text(row, "externalId")) {
+        return Some(format!(
+            "anime_ext:{kind_bucket}:{}:{}",
+            src.trim().to_lowercase(),
+            id.trim().to_lowercase()
+        ));
+    }
+    text(row, "title").map(|t| format!("anime_title:{kind_bucket}:{}", t.trim().to_lowercase()))
+}
+
+pub(crate) fn game_merge_keys(row: &Row) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(sync_id) = normalized_text(row, "syncId") {
+        keys.push(format!("sync:{sync_id}"));
+    }
+    if let Some(bangumi_id) = positive_long(row, "bangumiId") {
+        keys.push(format!("bgm:{bangumi_id}"));
+    }
+    if let Some(vndb_id) = normalized_text(row, "vndbId").filter(|id| VNDB_ID_RE.is_match(id)) {
+        keys.push(format!("vndb:{vndb_id}"));
+    }
+    keys
+}
+
+fn game_diff_item_key(row: &Row) -> Option<String> {
+    if let Some(sync_id) = text(row, "syncId") {
+        return Some(format!("game_sync:{}", sync_id.trim().to_lowercase()));
+    }
+    text(row, "title").map(|t| format!("game_title:{}", t.trim().to_lowercase()))
+}
+
+fn audio_diff_item_key(row: &Row) -> Option<String> {
+    if let Some(sync_id) = text(row, "syncId") {
+        return Some(format!("audio_sync:{}", sync_id.trim().to_lowercase()));
+    }
+    text(row, "title").map(|t| format!("audio_title:{}", t.trim().to_lowercase()))
+}
+
+fn lookup_item_decision(
+    decisions: &HashMap<String, MergeItemDecision>,
+    local: Option<&Row>,
+    incoming: &Row,
+    key_fn: fn(&Row) -> Option<String>,
+) -> Option<MergeItemDecision> {
+    if decisions.is_empty() {
+        return None;
+    }
+    if let Some(l) = local {
+        if let Some(k) = key_fn(l) {
+            if let Some(&d) = decisions.get(&k) {
+                return Some(d);
+            }
+        }
+    }
+    key_fn(incoming).and_then(|k| decisions.get(&k).copied())
+}
+
+fn apply_anime_use_remote(local: &mut Row, incoming: &mut Row) {
+    normalize_anime_values(local);
+    normalize_anime_values(incoming);
+    for f in [
+        "status",
+        "watchedEpisodes",
+        "totalEpisodes",
+        "tvEpisodes",
+        "spEpisodes",
+        "rating",
+        "ratingGrade",
+        "funRatingTier",
+        "review",
+        "memo",
+        "watchStartDate",
+        "watchFinishDate",
+        "bookReadVolumes",
+        "bookReadChapters",
+        "statusChangedAt",
+        "updatedAt",
+    ] {
+        local.insert(
+            f.into(),
+            incoming.get(f).cloned().unwrap_or(Value::Null),
+        );
+    }
+    if has_meaningful(incoming, "coverUrl") {
+        local.insert(
+            "coverUrl".into(),
+            incoming.get("coverUrl").cloned().unwrap_or(Value::Null),
+        );
+    }
+    let merged_sources = merge_anime_source_references(
+        local.get("mergedSourcesJson"),
+        incoming.get("mergedSourcesJson"),
+    );
+    local.insert("mergedSourcesJson".into(), merged_sources);
+    local.insert("deletedAt".into(), Value::Null);
+}
+
+fn merge_core_with_decisions(
+    result: &mut Row,
+    remote: &Row,
+    decisions: &HashMap<String, MergeItemDecision>,
+) {
     // 1. audio_works & games
-    merge_simple_entity_table(
+    merge_simple_entity_table_filtered(
         result,
         remote,
         "audio_works",
         |r| normalized_text(r, "syncId").map(|s| vec![format!("sync:{s}")]).unwrap_or_default(),
         |_| true,
         |_, _| true,
+        |incoming| {
+            lookup_item_decision(decisions, None, incoming, audio_diff_item_key)
+                != Some(MergeItemDecision::Skip)
+        },
         |local, incoming| {
-            if incoming_is_newer(local, incoming) {
+            let decision =
+                lookup_item_decision(decisions, Some(local), incoming, audio_diff_item_key);
+            let should_apply_remote = match decision {
+                Some(MergeItemDecision::UseRemote) => true,
+                Some(MergeItemDecision::KeepLocal | MergeItemDecision::Skip) => false,
+                None => incoming_is_newer(local, incoming),
+            };
+            if should_apply_remote {
                 for (k, v) in incoming.iter() {
                     if k != "id" && k != "syncId" {
                         local.insert(k.clone(), v.clone());
@@ -902,27 +1118,26 @@ fn merge_core(result: &mut Row, remote: &Row) {
         },
     );
 
-    let game_map = merge_simple_entity_table(
+    let game_map = merge_simple_entity_table_filtered(
         result,
         remote,
         "games",
-        |r| {
-            let mut ks = Vec::new();
-            if let Some(s) = normalized_text(r, "syncId") {
-                ks.push(format!("sync:{s}"));
-            }
-            if let Some(b) = positive_long(r, "bangumiId") {
-                ks.push(format!("bgm:{b}"));
-            }
-            if let Some(vn) = normalized_text(r, "vndbId").filter(|v| VNDB_ID_RE.is_match(v)) {
-                ks.push(format!("vndb:{vn}"));
-            }
-            ks
-        },
+        game_merge_keys,
         |_| true,
         |_, _| true,
+        |incoming| {
+            lookup_item_decision(decisions, None, incoming, game_diff_item_key)
+                != Some(MergeItemDecision::Skip)
+        },
         |local, incoming| {
-            if incoming_is_newer(local, incoming) {
+            let decision =
+                lookup_item_decision(decisions, Some(local), incoming, game_diff_item_key);
+            let should_apply_remote = match decision {
+                Some(MergeItemDecision::UseRemote) => true,
+                Some(MergeItemDecision::KeepLocal | MergeItemDecision::Skip) => false,
+                None => incoming_is_newer(local, incoming),
+            };
+            if should_apply_remote {
                 for (k, v) in incoming.iter() {
                     if k != "id" && k != "syncId" {
                         local.insert(k.clone(), v.clone());
@@ -1173,7 +1388,7 @@ fn merge_core(result: &mut Row, remote: &Row) {
     );
 
     // 4. animes
-    let anime_map = merge_simple_entity_table(
+    let anime_map = merge_simple_entity_table_filtered(
         result,
         remote,
         "animes",
@@ -1184,7 +1399,24 @@ fn merge_core(result: &mut Row, remote: &Row) {
             true
         },
         can_match_anime,
-        merge_anime,
+        |incoming| {
+            lookup_item_decision(decisions, None, incoming, anime_diff_item_key)
+                != Some(MergeItemDecision::Skip)
+        },
+        |local, incoming| {
+            match lookup_item_decision(decisions, Some(local), incoming, anime_diff_item_key) {
+                Some(MergeItemDecision::UseRemote) => apply_anime_use_remote(local, incoming),
+                Some(MergeItemDecision::KeepLocal | MergeItemDecision::Skip) => {
+                    // 用户明确选择保留本机：不覆盖本机状态、集数、评分、感想
+                    let merged_sources = merge_anime_source_references(
+                        local.get("mergedSourcesJson"),
+                        incoming.get("mergedSourcesJson"),
+                    );
+                    local.insert("mergedSourcesJson".into(), merged_sources);
+                }
+                None => merge_anime(local, incoming),
+            }
+        },
     );
 
     // 5. child & relation tables
@@ -1193,8 +1425,26 @@ fn merge_core(result: &mut Row, remote: &Row) {
         remote,
         "watch_records",
         |r| normalize_required_int(r, "episode", 0, i32::MAX as i64, None) && remap_required(r, "animeId", &anime_map),
-        |r| format!("{}|{}|{}", long_value(r, "animeId"), non_negative_int(r, "episode"), text(r, "recordDate").unwrap_or_default()),
-        |local, incoming| fill_missing_from(local, incoming, &["status", "recordDate"]),
+        |r| {
+            let identity = text(r, "recordSyncId").map_or_else(
+                || format!("legacy:{}", text(r, "originalRecordDate").or_else(|| text(r, "recordDate")).unwrap_or_default()),
+                |sync_id| format!("sync:{sync_id}"),
+            );
+            format!("{}|{}|{identity}", long_value(r, "animeId"), non_negative_int(r, "episode"))
+        },
+        |local, incoming| {
+            let local_edit = positive_long(local, "recordDateEditedAt").unwrap_or_default();
+            let incoming_edit = positive_long(incoming, "recordDateEditedAt").unwrap_or_default();
+            if incoming_edit > local_edit || (incoming_edit > 0 && incoming_edit == local_edit
+                && text(incoming, "recordDate") > text(local, "recordDate")) {
+                for field in ["recordDate", "originalRecordDate", "recordDateEditedAt"] {
+                    if let Some(value) = incoming.get(field) {
+                        local.insert(field.into(), value.clone());
+                    }
+                }
+            }
+            fill_missing_from(local, incoming, &["status", "recordDate"]);
+        },
     );
 
     merge_composite_table(

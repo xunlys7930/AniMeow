@@ -13,6 +13,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
+internal class BangumiPreparationSkipped(message: String) : IllegalStateException(message)
+
+internal fun bangumiPreparationSkipReason(status: Int, code: String, message: String): String? =
+    message.takeIf {
+        status == 400 && code == "bangumi_upload_invalid" && it in setOf(
+            "作品编号与所选分类不一致",
+            "本篇剧集无法连续对应，本次请保留进度",
+            "集数超出已读取本篇范围，本次请保留进度",
+            "存在跳集、特殊标记或进度不一致，本次请保留进度",
+        )
+    }
+
 internal interface BangumiUploadRemoteClient {
     suspend fun captureAccount(): BangumiUploadAccount
     suspend fun verifyAccount(account: BangumiUploadAccount)
@@ -93,7 +105,12 @@ internal class BangumiUploadClient(context: Context,
         } catch (error: RemoteHttpException) {
             if (error.statusCode == 404) error("云端服务暂未开启收藏对比同步功能，请稍后再试")
             if (error.statusCode == 401) throw bangumiFailure(error.statusCode, error.responseBody, session)
-            val message = runCatching { JSONObject(error.responseBody).optString("message") }.getOrNull()
+            val failure = runCatching { JSONObject(error.responseBody) }.getOrNull()
+            val message = failure?.optString("message")
+            if (path == "/prepare" && failure?.opt("may_have_written") == false) {
+                bangumiPreparationSkipReason(error.statusCode, failure.optString("code"), message.orEmpty())
+                    ?.let { throw BangumiPreparationSkipped(it) }
+            }
             throw IllegalStateException(safeCloudMessage(message) ?: "上传暂时失败，请重新读取对比后重试")
         }
         verifySession()

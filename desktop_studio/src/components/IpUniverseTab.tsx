@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { createUniverseGraphLoader } from '../utils/universeGraphLoader'
+import React, { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { studioApi } from '../api'
 import { CanvasQuickEditBar, type CanvasEditTarget } from './CanvasQuickEditBar'
 import { CoverImage } from './CoverImage'
@@ -56,7 +57,7 @@ function loadCanvasPrefs(): { gridStyle: GridStyle; edgeStyle: EdgeStyle } {
   }
 }
 
-export const IpUniverseTab: React.FC<IpUniverseTabProps> = ({
+export const IpUniverseTab: React.FC<IpUniverseTabProps> = memo(function IpUniverseTab({
   items,
   mediaBaseUrl = '',
   refreshRevision = 0,
@@ -66,8 +67,13 @@ export const IpUniverseTab: React.FC<IpUniverseTabProps> = ({
   onOpenCharacterManage,
   onOpenSeriesManage,
   onDataChanged
-}) => {
-  const [mode, setMode] = useState<UniverseMode>('ip')
+}) {
+  const [mode, setSelectedMode] = useState<UniverseMode>('ip')
+  const activeMode = useRef(mode)
+  const setMode = (next: UniverseMode) => {
+    activeMode.current = next
+    setSelectedMode(next)
+  }
   const [scopeWorkNodeId, setScopeWorkNodeId] = useState<string | null>(null)
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null)
   const [focusSearch, setFocusSearch] = useState<string>('')
@@ -302,21 +308,12 @@ export const IpUniverseTab: React.FC<IpUniverseTabProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [])
 
-  const loadGraph = async (targetMode: UniverseMode) => {
-    setLoading(true)
-    try {
-      const [g, custom] = await Promise.all([
-        studioApi.queryUniverseGraph(targetMode),
-        studioApi.loadCanvasCustom(targetMode).catch(() => ({ nodes: [], edges: [] }))
-      ])
-      latestNodesRef.current = g.nodes
-      latestCustomRef.current = custom
-      setGraph(g)
-      setCustomState(custom)
-    } finally {
-      setLoading(false)
-    }
-  }
+  const loadGraph = useMemo(() => createUniverseGraphLoader(setLoading, (nextGraph, custom) => {
+    latestNodesRef.current = nextGraph.nodes
+    latestCustomRef.current = custom
+    setGraph(nextGraph)
+    setCustomState(custom)
+  }, () => activeMode.current), [])
 
   useEffect(() => {
     setConnectMode(false)
@@ -2527,4 +2524,4 @@ export const IpUniverseTab: React.FC<IpUniverseTabProps> = ({
       </div>
     </div>
   )
-}
+})

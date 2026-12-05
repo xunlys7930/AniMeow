@@ -59,6 +59,10 @@ fun SettingsScreen(
     onStartDestinationSelected: (String) -> Unit,
     onCustomizationRequested: () -> Unit,
     modifier: Modifier = Modifier,
+    onShowAssistantChanged: ((Boolean) -> Unit)? = null,
+    onShowAgentEntryInHomeChanged: ((Boolean) -> Unit)? = null,
+    onShowAgentEntryInProfileChanged: ((Boolean) -> Unit)? = null,
+    onShowAgentEntryInDetailChanged: ((Boolean) -> Unit)? = null,
     onCloudAccountRequested: () -> Unit = {},
     onToolsRequested: () -> Unit = {},
     onAboutRequested: () -> Unit = {},
@@ -81,7 +85,19 @@ fun SettingsScreen(
     var pendingFrontend by rememberSaveable { mutableStateOf<FrontendMode?>(null) }
     var showWidgetSetup by rememberSaveable { mutableStateOf(false) }
     var communityExpanded by rememberSaveable(initialSection) { mutableStateOf(initialSection == "community") }
-    val section = initialSection?.takeIf { it in setOf("appearance", "navigation", "behavior", "data", "account", "tools", "community", "widget", "help") }
+    val normalizedSection = when (initialSection?.trim()) {
+        "外观与配色", "外观与阅读" -> "appearance"
+        "导航与启动" -> "navigation"
+        "操作与反馈" -> "behavior"
+        "账号与数据" -> "data"
+        "账号与同步" -> "account"
+        "工具与内容" -> "tools"
+        "社区" -> "community"
+        "桌面小组件" -> "widget"
+        "帮助与维护" -> "help"
+        else -> initialSection
+    }
+    val section = normalizedSection?.takeIf { it in setOf("appearance", "navigation", "behavior", "data", "account", "tools", "community", "widget", "help") }
     val motionLevel = LocalMotionLevel.current
     AnimatedContent(
         targetState = section,
@@ -190,6 +206,38 @@ fun SettingsScreen(
                             settings.showStatistics,
                             onShowStatisticsChanged,
                             enabled = settings.canSetNavigationDestinationVisible("statistics", !settings.showStatistics),
+                        )
+                        SettingsDivider()
+                        TogglePreferenceRow(
+                            "显示助手",
+                            "将 AI 助手加入可排序主导航（默认关闭）",
+                            settings.showAssistant,
+                            { value -> onShowAssistantChanged?.invoke(value) ?: appearanceViewModel.setShowAssistant(value) },
+                            enabled = settings.canSetNavigationDestinationVisible("assistant", !settings.showAssistant),
+                        )
+                    }
+                }
+                item(key = "agent-entries") {
+                    SettingsSurface {
+                        TogglePreferenceRow(
+                            "首页顶部助手入口",
+                            "在收藏页顶栏显示 AI 助手入口（关闭后仍可在全部工具打开）",
+                            settings.showAgentEntryInHome,
+                            { value -> onShowAgentEntryInHomeChanged?.invoke(value) ?: appearanceViewModel.setShowAgentEntryInHome(value) },
+                        )
+                        SettingsDivider()
+                        TogglePreferenceRow(
+                            "我的页助手入口",
+                            "在“我的”页顶栏显示 AI 助手入口",
+                            settings.showAgentEntryInProfile,
+                            { value -> onShowAgentEntryInProfileChanged?.invoke(value) ?: appearanceViewModel.setShowAgentEntryInProfile(value) },
+                        )
+                        SettingsDivider()
+                        TogglePreferenceRow(
+                            "详情页助手入口",
+                            "在作品详情页顶栏显示“问 AI 助手”",
+                            settings.showAgentEntryInDetail,
+                            { value -> onShowAgentEntryInDetailChanged?.invoke(value) ?: appearanceViewModel.setShowAgentEntryInDetail(value) },
                         )
                     }
                 }

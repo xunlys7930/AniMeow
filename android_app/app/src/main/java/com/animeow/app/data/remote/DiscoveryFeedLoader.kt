@@ -39,7 +39,9 @@ internal suspend fun loadDiscoverySources(
         }
     } finally { channel.close() }
     if (completed.isNotEmpty() && completed.values.all { it.isFailure }) {
-        error("在线资料来源暂时不可用，请检查网络后重试")
+        throw IllegalStateException("在线资料来源暂时不可用，请检查网络后重试").apply {
+            completed.values.mapNotNull { it.exceptionOrNull() }.forEach(::addSuppressed)
+        }
     }
     snapshot()
 }

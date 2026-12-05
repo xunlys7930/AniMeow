@@ -27,12 +27,13 @@ internal class CustomModelKeyStore(context: Context) {
 
     fun save(endpoint: String, apiKey: String, remember: Boolean) {
         val base = customModelBaseUrl(endpoint)
-        require(!remember || apiKey.isNotBlank()) { "请填写需要记住的 API Key" }
+        val cleanKey = if (remember) validateCustomModelApiKey(apiKey) else ""
+        require(!remember || cleanKey.isNotBlank()) { "请填写需要记住的 API Key" }
         val edit = preferences.edit()
-        if (remember && apiKey.isNotBlank()) {
+        if (remember && cleanKey.isNotBlank()) {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, secretKey(true))
-            val encrypted = cipher.doFinal(apiKey.trim().toByteArray(Charsets.UTF_8))
+            val encrypted = cipher.doFinal(cleanKey.toByteArray(Charsets.UTF_8))
             edit.putString(base, Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" + Base64.encodeToString(encrypted, Base64.NO_WRAP))
         } else {
             edit.remove(base)

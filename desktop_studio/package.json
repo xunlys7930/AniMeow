@@ -1,12 +1,13 @@
 {
   "name": "animeow-desktop-studio",
   "private": true,
-  "version": "2.3.12",
+  "version": "2.3.24",
   "description": "追番喵桌面工坊 (AniMeow Studio) - Rust + Tauri 2",
   "type": "module",
   "scripts": {
     "dev": "vite --port 5178 --strictPort",
     "typecheck": "tsc --noEmit",
+    "test": "vitest run",
     "build": "tsc --noEmit && vite build",
     "build:exe": "tauri build --no-bundle",
     "build:nsis": "tauri build --bundles nsis",
@@ -16,6 +17,7 @@
     "@tauri-apps/api": "^2.2.0",
     "@tauri-apps/plugin-dialog": "^2.2.0",
     "hls.js": "^1.7.4",
+    "jassub": "2.5.38",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
@@ -25,6 +27,7 @@
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.4",
     "typescript": "^5.7.2",
-    "vite": "^6.0.5"
+    "vite": "^6.0.5",
+    "vitest": "^3.2.7"
   }
 }

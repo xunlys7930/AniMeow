@@ -129,7 +129,7 @@ internal fun HomePlaybackModule(onOpen: (Long) -> Unit) {
 @Composable
 internal fun RecentPlaybackCard(row: PlaybackHistoryEntry, onOpen: () -> Unit, onResume: () -> Unit, modifier: Modifier = Modifier, onNext: (() -> Unit)? = null) {
     Surface(modifier, shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),

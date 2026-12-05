@@ -153,6 +153,7 @@ class AppNavigationInteractionTest {
         compose.waitForIdle()
         activity!!.onActivity { it.onBackPressedDispatcher.dispatchOnBackProgressed(BackEventCompat(160f, 350f, 0.6f, BackEventCompat.EDGE_LEFT)) }
         compose.waitForIdle()
+        route("tracker").assertIsDisplayed()
         activity!!.onActivity { it.onBackPressedDispatcher.dispatchOnBackCancelled() }
         compose.waitForIdle()
         route("profile").assertIsDisplayed()

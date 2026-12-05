@@ -64,6 +64,7 @@ class TagOrderingTest {
             val anime = db.libraryDao().insertAnime(AnimeEntity(title = "保留作品", watchedEpisodes = 7))
             val sqlite = db.openHelper.writableDatabase
             sqlite.execSQL("ALTER TABLE animes DROP COLUMN statusChangedAt")
+            sqlite.dropWatchDateEditColumnsForLegacyFixture()
             sqlite.execSQL("ALTER TABLE animes DROP COLUMN updatedAt")
             sqlite.execSQL("DROP TABLE tags")
             sqlite.execSQL("CREATE TABLE tags (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, name TEXT NOT NULL, color INTEGER, blocked INTEGER NOT NULL)")

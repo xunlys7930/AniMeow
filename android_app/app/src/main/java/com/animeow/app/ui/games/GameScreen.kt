@@ -16,6 +16,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -38,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
@@ -197,34 +199,37 @@ fun GameScreen(settings: AppearanceSettings, modifier: Modifier = Modifier, page
         "grid" -> {
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val columns = effectiveGameColumns(settings.gameGridColumns, maxWidth.value - 32f, LocalDensity.current.fontScale)
-                LazyVerticalGrid(columns = GridCells.Fixed(columns), contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, bottomPadding),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxSize()) {
+                LazyVerticalGrid(columns = GridCells.Fixed(columns), contentPadding = PaddingValues(12.dp, 8.dp, 12.dp, bottomPadding),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
                     item(key = "game-header", span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) { gameHeader() }
-                    items(shown, key = { it.id }) { game ->
+                    items(shown, key = { it.id }, contentType = { "game-grid" }) { game ->
                         val isSelected = game.id in selection
                         val cardColor by animateColorAsState(
                             targetValue = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
                             animationSpec = motionAnimationSpec(180),
                             label = "gameGridCardColor",
                         )
-                        Card(modifier = motionAnimateItem().clip(RoundedCornerShape(20.dp)).animatedPressClick(onClick = { open(game) }, onLongClick = { select(game) }, onLongClickLabel = "选择游戏")
+                        val platformSummary = buildList {
+                            add(game.selectedPlatform.ifBlank { gamePlatforms(game.platforms).ifBlank { "平台待补充" } })
+                            if (game.vndbId != null && game.catalogSource.isNotBlank()) add(game.catalogSource)
+                        }.joinToString(" · ")
+                        Card(modifier = motionAnimateItem().clip(RoundedCornerShape(16.dp)).animatedPressClick(onClick = { open(game) }, onLongClick = { select(game) }, onLongClickLabel = "选择游戏")
                             .semantics { this.selected = isSelected },
-                            shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = cardColor)) {
-                            Box { GameCover(game, Modifier.fillMaxWidth().aspectRatio(0.72f)); Surface(Modifier.align(Alignment.TopStart).padding(8.dp), color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(8.dp)) { Text(game.status, Modifier.padding(horizontal = 8.dp, vertical = 4.dp), style = MaterialTheme.typography.labelMedium) } }
-                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text((if (isSelected) "已选 · " else "") + game.title, minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
-                                Text(game.selectedPlatform.ifBlank { gamePlatforms(game.platforms).ifBlank { "平台待补充" } }, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                if (game.vndbId != null) Text(game.catalogSource, style = MaterialTheme.typography.labelSmall)
-                Text(gamePlayTime(game.playMinutes), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                            shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = cardColor)) {
+                            Box { GameCover(game, Modifier.fillMaxWidth().aspectRatio(0.72f)); Surface(Modifier.align(Alignment.TopStart).padding(6.dp), color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(6.dp)) { Text(game.status, Modifier.padding(horizontal = 6.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall) } }
+                            Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text((if (isSelected) "已选 · " else "") + game.title, minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall.copy(lineHeight = 16.sp))
+                                Text(platformSummary, minLines = 1, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(gamePlayTime(game.playMinutes), minLines = 1, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                             }
                         }
                     }
                 }
             }
         }
-        else -> LazyColumn(contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, bottomPadding), verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxSize()) {
+        else -> LazyColumn(contentPadding = PaddingValues(12.dp, 8.dp, 12.dp, bottomPadding), verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
             item(key = "game-header") { gameHeader() }
-            items(shown, key = { it.id }) { game -> GameRow(game, settings.gameLayout == GameLayout.LIST, { open(game) }, if (selectionMode) null else ({ record = game }), { select(game) }, game.id in selection, modifier = motionAnimateItem()) }
+            items(shown, key = { it.id }, contentType = { "game-list" }) { game -> GameRow(game, settings.gameLayout == GameLayout.LIST, { open(game) }, if (selectionMode) null else ({ record = game }), { select(game) }, game.id in selection, modifier = motionAnimateItem()) }
         }
         }
         }
@@ -266,6 +271,10 @@ fun GameScreen(settings: AppearanceSettings, modifier: Modifier = Modifier, page
         confirmButton = { TextButton(enabled = !busy, onClick = { viewModel.updateSelection(selection, delete = true) { batchDelete = false; finishSelection() } }) { Text("移除") } },
         dismissButton = { TextButton(enabled = !busy, onClick = { batchDelete = false }) { Text("取消") } })
     if (controls) com.animeow.app.ui.components.StableModalBottomSheet(onDismissRequest = { controls = false }) {
+        var tagQuery by remember { mutableStateOf("") }
+        val shownTags = remember(allTags, tagQuery) {
+            if (tagQuery.isBlank()) allTags else allTags.filter { it.contains(tagQuery, ignoreCase = true) }
+        }
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("筛选与显示", style = MaterialTheme.typography.headlineSmall)
             com.animeow.app.ui.components.CollectionFilterPlans("game",
@@ -278,9 +287,15 @@ fun GameScreen(settings: AppearanceSettings, modifier: Modifier = Modifier, page
                 (listOf("全部") + gameStatuses).forEach { value -> FilterChip(status == value, { status = value }, label = { Text(value) }) }
             }
             Text("标签", style = MaterialTheme.typography.titleMedium)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(tagFilter == null, { tagFilter = null }, label = { Text("全部标签") })
-                allTags.forEach { name -> FilterChip(tagFilter == name, { tagFilter = if (tagFilter == name) null else name }, label = { Text(name) }) }
+            if (allTags.isNotEmpty()) {
+                OutlinedTextField(tagQuery, { tagQuery = it }, Modifier.fillMaxWidth(),
+                    placeholder = { Text("搜索标签") }, singleLine = true)
+            }
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item { FilterChip(tagFilter == null, { tagFilter = null }, label = { Text("全部标签") }) }
+                items(shownTags, key = { it }) { name ->
+                    FilterChip(tagFilter == name, { tagFilter = if (tagFilter == name) null else name }, label = { Text(name) })
+                }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             Text("管理与资料", style = MaterialTheme.typography.titleMedium)
@@ -367,13 +382,21 @@ fun GameScreen(settings: AppearanceSettings, modifier: Modifier = Modifier, page
 
 @Composable
 internal fun GameCover(game: GameEntity, modifier: Modifier) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val crossfadeMs = com.animeow.app.ui.components.coverCrossfadeMillis(com.animeow.app.ui.theme.LocalMotionLevel.current)
+    val request = remember(context, game.coverUrl, crossfadeMs) {
+        coil.request.ImageRequest.Builder(context)
+            .data(game.coverUrl)
+            .diskCacheKey("game-cover:${game.coverUrl}")
+            .precision(coil.size.Precision.INEXACT)
+            .allowRgb565(true)
+            .apply {
+                if (crossfadeMs > 0) crossfade(crossfadeMs) else crossfade(false)
+            }
+            .build()
+    }
     var failed by remember(game.coverUrl) { mutableStateOf(false) }
     var loaded by remember(game.coverUrl) { mutableStateOf(false) }
-    val coverAlpha by animateFloatAsState(
-        targetValue = if (loaded) 1f else 0f,
-        animationSpec = motionAnimationSpec(220),
-        label = "gameCoverAlpha",
-    )
     Box(modifier.background(MaterialTheme.colorScheme.secondaryContainer), contentAlignment = Alignment.Center) {
         if (!loaded) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -382,12 +405,12 @@ internal fun GameCover(game: GameEntity, modifier: Modifier) {
             }
         }
         if (game.coverUrl.isNotBlank()) AsyncImage(
-            model = coil.request.ImageRequest.Builder(androidx.compose.ui.platform.LocalContext.current).data(game.coverUrl).diskCacheKey("game-cover:${game.coverUrl}").build(),
+            model = request,
             contentDescription = null,
             contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize().graphicsLayer { alpha = coverAlpha },
-            onError = { failed = true; loaded = false },
-            onSuccess = { failed = false; loaded = true },
+            modifier = Modifier.fillMaxSize(),
+            onError = { if (!failed) failed = true; if (loaded) loaded = false },
+            onSuccess = { if (failed) failed = false; if (!loaded) loaded = true },
         )
     }
 }

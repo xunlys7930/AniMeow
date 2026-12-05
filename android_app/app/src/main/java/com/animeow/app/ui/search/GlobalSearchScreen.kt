@@ -78,8 +78,13 @@ import com.animeow.app.data.local.TagEntity
 import com.animeow.app.data.local.isBookSubjectType
 import com.animeow.app.data.remote.RemoteAnime
 import com.animeow.app.data.remote.RemoteCatalogSource
+import com.animeow.app.ui.components.AnimeSharedOrigin
+import com.animeow.app.ui.components.LocalAnimeSharedTransitionState
 import com.animeow.app.ui.components.animatedPressClick
+import com.animeow.app.ui.components.animeSharedCover
+import com.animeow.app.ui.components.animeSharedTitle
 import com.animeow.app.ui.components.motionAnimateContentSize
+import com.animeow.app.ui.components.motionAnimateItem
 import com.animeow.app.ui.components.ConfirmationDialog
 import com.animeow.app.ui.components.motionFadeIn
 import com.animeow.app.ui.components.motionFadeOut
@@ -140,12 +145,16 @@ fun GlobalSearchScreen(
         searchSeriesSuggestions(state.animes, state.membersBySeriesId)
     }
 
+    val sharedTransitionState = LocalAnimeSharedTransitionState.current
     LaunchedEffect(Unit) { focusRequester.requestFocus() }
     LaunchedEffect(viewModel) {
         viewModel.events.collect { event ->
             when (event) {
                 is GlobalSearchEvent.Message -> snackbar.showSnackbar(event.value)
-                is GlobalSearchEvent.OpenAnime -> onAnimeClick(event.animeId)
+                is GlobalSearchEvent.OpenAnime -> {
+                    sharedTransitionState?.clearOrigin(event.animeId)
+                    onAnimeClick(event.animeId)
+                }
             }
         }
     }
@@ -265,18 +274,22 @@ fun GlobalSearchScreen(
                 }
                 if (matchingActions.isNotEmpty()) item { SearchSectionHeader("快捷入口", matchingActions.size) }
                 items(matchingActions, key = GlobalSearchAction::title) { action ->
-                    SearchActionRow(action) {
-                        viewModel.rememberCurrentQuery()
-                        action.onClick(state.query)
+                    Box(modifier = motionAnimateItem()) {
+                        SearchActionRow(action) {
+                            viewModel.rememberCurrentQuery()
+                            action.onClick(state.query)
+                        }
                     }
                 }
             } else {
                 if (state.statuses.isNotEmpty()) {
                     item { SearchSectionHeader("收藏状态", state.statuses.size) }
                     items(state.statuses, key = { "status:${it.id}" }) { status ->
-                        SearchListItem(status.name, "查看此状态的收藏", { Icon(AppIcons.Tracker, null) }) {
-                            viewModel.rememberCurrentQuery()
-                            onStatusClick(status.name)
+                        Box(modifier = motionAnimateItem()) {
+                            SearchListItem(status.name, "查看此状态的收藏", { Icon(AppIcons.Tracker, null) }) {
+                                viewModel.rememberCurrentQuery()
+                                onStatusClick(status.name)
+                            }
                         }
                     }
                 }
@@ -285,24 +298,28 @@ fun GlobalSearchScreen(
                     items(state.animes, key = { "anime:${it.id}" }) { anime ->
                         val series = anime.seriesId?.let { state.seriesById[it] }?.takeIf { anime.id in seriesSuggestions }
                         val siblings = seriesSuggestions[anime.id].orEmpty()
-                        AnimeSearchRow(
-                            anime = anime,
-                            seriesName = series?.name,
-                            siblings = siblings,
-                            onSeriesClick = series?.let { s -> { onSeriesClick(s.id) } },
-                            onAnimeClick = {
-                                viewModel.rememberCurrentQuery()
-                                onAnimeClick(anime.id)
-                            },
-                        )
+                        Box(modifier = motionAnimateItem()) {
+                            AnimeSearchRow(
+                                anime = anime,
+                                seriesName = series?.name,
+                                siblings = siblings,
+                                onSeriesClick = series?.let { s -> { onSeriesClick(s.id) } },
+                                onAnimeClick = {
+                                    viewModel.rememberCurrentQuery()
+                                    onAnimeClick(anime.id)
+                                },
+                            )
+                        }
                     }
                 }
                 if (state.series.isNotEmpty()) {
                     item { SearchSectionHeader("系列", state.series.size) }
                     items(state.series, key = { "series:${it.id}" }) { series ->
-                        SeriesSearchRow(series) {
-                            viewModel.rememberCurrentQuery()
-                            onSeriesClick(series.id)
+                        Box(modifier = motionAnimateItem()) {
+                            SeriesSearchRow(series) {
+                                viewModel.rememberCurrentQuery()
+                                onSeriesClick(series.id)
+                            }
                         }
                     }
                 }
@@ -310,9 +327,11 @@ fun GlobalSearchScreen(
                     item { SearchSectionHeader("本地游戏", state.games.size) }
                     items(state.games, key = { "game:${it.id}" }) { game ->
                         val detail = listOf(game.status, game.developer, game.originalTitle).filter(String::isNotBlank).joinToString(" · ")
-                        SearchListItem(game.title, detail, { Icon(AppIcons.Tracker, null) }) {
-                            viewModel.rememberCurrentQuery()
-                            onGameClick(game.id)
+                        Box(modifier = motionAnimateItem()) {
+                            SearchListItem(game.title, detail, { Icon(AppIcons.Tracker, null) }) {
+                                viewModel.rememberCurrentQuery()
+                                onGameClick(game.id)
+                            }
                         }
                     }
                 }
@@ -320,63 +339,77 @@ fun GlobalSearchScreen(
                     item { SearchSectionHeader("本地音声", state.audioWorks.size) }
                     items(state.audioWorks, key = { "audio:${it.id}" }) { audio ->
                         val detail = listOf(audio.status, audio.workCode, audio.circle, audio.voiceActors).filter(String::isNotBlank).joinToString(" · ")
-                        SearchListItem(audio.title, detail, { Icon(AppIcons.Book, null) }) {
-                            viewModel.rememberCurrentQuery()
-                            onAudioClick(audio.id)
+                        Box(modifier = motionAnimateItem()) {
+                            SearchListItem(audio.title, detail, { Icon(AppIcons.Book, null) }) {
+                                viewModel.rememberCurrentQuery()
+                                onAudioClick(audio.id)
+                            }
                         }
                     }
                 }
                 if (state.episodes.isNotEmpty()) {
                     item { SearchSectionHeader("分集标题", state.episodes.size) }
                     items(state.episodes, key = { "episode:${it.episode.animeId}:${it.episode.episode}" }) { result ->
-                        SearchListItem(result.episode.title, "${result.workTitle} · 第 ${result.episode.episode} ${result.unit}", { Icon(AppIcons.Book, null) }) {
-                            viewModel.rememberCurrentQuery()
-                            onEpisodeClick(result.episode.animeId, result.episode.episode)
+                        Box(modifier = motionAnimateItem()) {
+                            SearchListItem(result.episode.title, "${result.workTitle} · 第 ${result.episode.episode} ${result.unit}", { Icon(AppIcons.Book, null) }) {
+                                viewModel.rememberCurrentQuery()
+                                onEpisodeClick(result.episode.animeId, result.episode.episode)
+                            }
                         }
                     }
                 }
                 if (state.tags.isNotEmpty()) {
                     item { SearchSectionHeader("标签", state.tags.size) }
                     items(state.tags, key = { "tag:${it.id}" }) { tag ->
-                        TagSearchRow(tag) {
-                            viewModel.rememberCurrentQuery()
-                            onTagClick(tag.id)
+                        Box(modifier = motionAnimateItem()) {
+                            TagSearchRow(tag) {
+                                viewModel.rememberCurrentQuery()
+                                onTagClick(tag.id)
+                            }
                         }
                     }
                 }
                 if (state.characters.isNotEmpty()) {
                     item { SearchSectionHeader("角色", state.characters.size) }
                     items(state.characters, key = { "character:${it.character.id}" }) { character ->
-                        CharacterSearchRow(character) {
-                            viewModel.rememberCurrentQuery()
-                            onCharacterClick(character.character.id)
+                        Box(modifier = motionAnimateItem()) {
+                            CharacterSearchRow(character) {
+                                viewModel.rememberCurrentQuery()
+                                onCharacterClick(character.character.id)
+                            }
                         }
                     }
                 }
                 if (state.groups.isNotEmpty()) {
                     item { SearchSectionHeader("角色组", state.groups.size) }
                     items(state.groups, key = { "group:${it.group.id}" }) { group ->
-                        GroupSearchRow(group) {
-                            viewModel.rememberCurrentQuery()
-                            onGroupClick(group.group.id)
+                        Box(modifier = motionAnimateItem()) {
+                            GroupSearchRow(group) {
+                                viewModel.rememberCurrentQuery()
+                                onGroupClick(group.group.id)
+                            }
                         }
                     }
                 }
                 if (matchingActions.isNotEmpty()) {
                     item { SearchSectionHeader("设置与工具", matchingActions.size) }
                     items(matchingActions, key = GlobalSearchAction::title) { action ->
-                        SearchActionRow(action) {
-                            viewModel.rememberCurrentQuery()
-                            action.onClick(state.query)
+                        Box(modifier = motionAnimateItem()) {
+                            SearchActionRow(action) {
+                                viewModel.rememberCurrentQuery()
+                                action.onClick(state.query)
+                            }
                         }
                     }
                 }
                 if (matchingTopics.isNotEmpty()) {
                     item { SearchSectionHeader("使用手册", matchingTopics.size) }
                     items(matchingTopics, key = { "manual:${it.title}" }) { topic ->
-                        SearchListItem(topic.title, topic.location, { Icon(AppIcons.Book, null) }) {
-                            viewModel.rememberCurrentQuery()
-                            onManualTopicClick(topic.title)
+                        Box(modifier = motionAnimateItem()) {
+                            SearchListItem(topic.title, topic.location, { Icon(AppIcons.Book, null) }) {
+                                viewModel.rememberCurrentQuery()
+                                onManualTopicClick(topic.title)
+                            }
                         }
                     }
                 }
@@ -397,12 +430,14 @@ fun GlobalSearchScreen(
                         val title = if (type == "anime") "在线动画" else "在线书籍"
                         if (results.isNotEmpty()) item { SearchSectionHeader(title, results.size) }
                         items(results, key = RemoteAnime::globalSearchKey) { remote ->
-                            RemoteSearchRow(
-                                remote = remote,
-                                alreadyLocal = state.isAlreadyLocal(remote),
-                                importing = state.importingRemoteKey == remote.globalSearchKey,
-                                onImport = { viewModel.importRemote(remote) },
-                            )
+                            Box(modifier = motionAnimateItem()) {
+                                RemoteSearchRow(
+                                    remote = remote,
+                                    alreadyLocal = state.isAlreadyLocal(remote),
+                                    importing = state.importingRemoteKey == remote.globalSearchKey,
+                                    onImport = { viewModel.importRemote(remote) },
+                                )
+                            }
                         }
                         if (type in state.remoteHasMore) item(key = "more:$type") {
                             TextButton(onClick = { viewModel.loadMoreOnline(type) }, enabled = type !in state.remoteLoadingTypes) {
@@ -473,6 +508,7 @@ private fun AnimeSearchRow(
     onSeriesClick: (() -> Unit)? = null,
     onAnimeClick: (Long) -> Unit,
 ) {
+    val sharedTransitionState = LocalAnimeSharedTransitionState.current
     ElevatedCard(
         modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
         colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -483,9 +519,18 @@ private fun AnimeSearchRow(
                 supporting = listOfNotNull(anime.originalTitle, anime.studio, "${anime.status} · ${anime.watchedEpisodes}/${anime.totalEpisodes.takeIf { it > 0 } ?: "?"}")
                     .joinToString(" · "),
                 leading = {
-                    SearchCover(anime.coverUrl, anime.title)
+                    SearchCover(
+                        url = anime.coverUrl,
+                        title = anime.title,
+                        animeId = anime.id,
+                        sharedOrigin = AnimeSharedOrigin.SEARCH,
+                    )
                 },
-                onClick = { onAnimeClick(anime.id) },
+                headlineModifier = Modifier.animeSharedTitle(anime.id, AnimeSharedOrigin.SEARCH),
+                onClick = {
+                    sharedTransitionState?.markOpening(anime.id, AnimeSharedOrigin.SEARCH)
+                    onAnimeClick(anime.id)
+                },
             )
             if (!seriesName.isNullOrBlank() && onSeriesClick != null) {
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -516,7 +561,10 @@ private fun AnimeSearchRow(
                                 modifier = Modifier
                                     .clip(MaterialTheme.shapes.extraSmall)
                                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                    .clickable { onAnimeClick(sibling.id) }
+                                    .clickable {
+                                        sharedTransitionState?.clearOrigin(sibling.id)
+                                        onAnimeClick(sibling.id)
+                                    }
                                     .padding(horizontal = 6.dp, vertical = 2.dp),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -603,6 +651,7 @@ private fun SearchListItem(
     headline: String,
     supporting: String,
     leading: @Composable () -> Unit,
+    headlineModifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     ElevatedCard(
@@ -613,7 +662,15 @@ private fun SearchListItem(
         ),
     ) {
         ListItem(
-            headlineContent = { Text(headline, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold) },
+            headlineContent = {
+                Text(
+                    headline,
+                    modifier = headlineModifier,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
             supportingContent = { Text(supporting, maxLines = 2, overflow = TextOverflow.Ellipsis) },
             leadingContent = leading,
         )
@@ -667,9 +724,18 @@ private fun RemoteSearchRow(
 }
 
 @Composable
-private fun SearchCover(url: String?, title: String) {
+private fun SearchCover(
+    url: String?,
+    title: String,
+    animeId: Long = 0L,
+    sharedOrigin: String? = null,
+) {
     Box(
-        modifier = Modifier.width(46.dp).height(62.dp).clip(MaterialTheme.shapes.medium)
+        modifier = Modifier
+            .width(46.dp)
+            .height(62.dp)
+            .animeSharedCover(animeId, sharedOrigin, MaterialTheme.shapes.medium)
+            .clip(MaterialTheme.shapes.medium)
             .background(MaterialTheme.colorScheme.surfaceVariant),
         contentAlignment = Alignment.Center,
     ) {

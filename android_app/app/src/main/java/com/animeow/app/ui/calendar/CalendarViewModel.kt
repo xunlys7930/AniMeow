@@ -78,6 +78,7 @@ data class CalendarEvent(
     val time: String? = null,
     val coverUrl: String? = null,
     val watchRecordId: Long? = null,
+    val editableRecord: WatchRecordEntity? = null,
 )
 
 data class CalendarRepairState(
@@ -431,6 +432,10 @@ class CalendarViewModel(application: Application) : AndroidViewModel(application
         if (!repairState.value.isRunning) repairState.value = CalendarRepairState()
     }
 
+    internal suspend fun changeWatchRecordDate(event: CalendarEvent, date: LocalDate) {
+        repository.changeWatchRecordDate(requireNotNull(event.editableRecord), date)
+    }
+
     suspend fun deleteWatchRecord(recordId: Long) {
         repository.deleteWatchRecord(recordId)
     }
@@ -481,7 +486,11 @@ internal fun buildCalendarEvents(
         }
         .toMap()
     val recordedCompletionDates = records.filter { it.id in completionNumbers }
-        .mapNotNull { record -> record.recordDate.toLocalDateOrNull()?.let { record.animeId to it } }
+        .flatMap { record ->
+            // A corrected completion record also replaces the day it originally represented.
+            listOfNotNull(record.recordDate.toLocalDateOrNull(), record.originalRecordDate.toLocalDateOrNull())
+                .map { record.animeId to it }
+        }
         .toSet()
     val rangeStart = visibleMonth.minusMonths(1).atDay(1)
     val rangeEnd = visibleMonth.plusMonths(1).atEndOfMonth()
@@ -557,6 +566,7 @@ internal fun buildCalendarEvents(
                     type = if (completionNumber != null) CalendarEventType.WATCH_FINISH else CalendarEventType.WATCH_RECORD,
                     coverUrl = anime.coverUrl,
                     watchRecordId = record.id,
+                    editableRecord = record.takeUnless { anime.subjectType.isBookSubjectType() },
                 ),
             )
         }

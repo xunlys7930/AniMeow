@@ -1,6 +1,7 @@
+import { MiniPlaybackWindow } from './MiniPlaybackWindow'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { studioApi } from '../api'
+import { formatArchiveCode, formatItemCarrierLabel, setDefaultMediaBaseUrl, studioApi } from '../api'
 import type {
   AgentActiveContextChip,
   AgentUiActionCommand,
@@ -18,13 +19,15 @@ import {
 } from '../utils/desktopSettings'
 import {
   emitPopoutSync,
+  listenAgentPillAction,
   listenPopoutSync,
   openQuickCapturePopout,
   startNativeWindowDragFromEvent,
-  type ParsedPopoutRoute,
-  type PopoutDockPanel
+  type AgentPillSnapshot,
+  type ParsedPopoutRoute
 } from '../utils/popout'
 import { AgentDrawer } from './agent/AgentDrawer'
+import { AgentFloatingPillWindow } from './agent/AgentFloatingPillWindow'
 import { CommandPaletteModal, type CommandPaletteTab } from './CommandPaletteModal'
 import { QuickCaptureHud } from './QuickCaptureHud'
 import { WorkEditorWindow } from './WorkEditorWindow'
@@ -67,14 +70,25 @@ interface PopoutWindowHostProps {
 }
 
 export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
+  if (route.kind === 'mini-playback' && route.mini) return <MiniPlaybackWindow {...route.mini} />
+  if (route.kind === 'agent-pill') {
+    return <AgentFloatingPillWindow />
+  }
+  return <StandardPopoutWindowHost route={route} />
+}
+
+function StandardPopoutWindowHost({ route }: PopoutWindowHostProps) {
   const [settings, setSettings] = useState<DesktopSettings>(() => loadLocalDesktopSettings())
   const [items, setItems] = useState<CuratorItem[]>([])
   const [mediaBaseUrl, setMediaBaseUrl] = useState<string>('')
   const [loading, setLoading] = useState<boolean>(true)
   const [toastMsg, setToastMsg] = useState<string | null>(null)
   const [isMaximized, setIsMaximized] = useState<boolean>(false)
+  const [editorDirty, setEditorDirty] = useState<boolean>(false)
+  const editorCloseRef = useRef<(() => void) | null>(null)
   const [agentRunning, setAgentRunning] = useState<boolean>(false)
-  const [agentGuardAction, setAgentGuardAction] = useState<null | 'close' | 'dock'>(null)
+  const [agentFloating, setAgentFloating] = useState<boolean>(false)
+  const [agentCloseGuardOpen, setAgentCloseGuardOpen] = useState<boolean>(false)
   const [syncedContextChip, setSyncedContextChip] = useState<AgentActiveContextChip | null>(null)
   const [syncedFilterLabel, setSyncedFilterLabel] = useState<string>('当前全部藏品')
   const [syncedFilteredKeys, setSyncedFilteredKeys] = useState<string[] | null>(null)
@@ -85,9 +99,20 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
     kind: MediaCarrier
     id: number
   } | null>(null)
+
   const agentRunningRef = useRef(false)
   agentRunningRef.current = agentRunning
+  const agentFloatingRef = useRef(false)
+  agentFloatingRef.current = agentFloating
   const allowAgentCloseRef = useRef(false)
+  const latestPillSnapshotRef = useRef<AgentPillSnapshot>({
+    status: 'idle',
+    title: 'AI 助手',
+    detail: '',
+    pendingProposalCount: 0,
+    canStop: false
+  })
+  const agentExternalControlsRef = useRef<{ stop: () => void } | null>(null)
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg)
@@ -98,6 +123,18 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
 
   const closeSelfWindow = useCallback(() => {
     allowAgentCloseRef.current = true
+    if (route.kind === 'agent') {
+      void studioApi.closeAgentAndPill().catch(() => {
+        try {
+          void getCurrentWindow().close().catch(() => {
+            window.close()
+          })
+        } catch {
+          window.close()
+        }
+      })
+      return
+    }
     try {
       void getCurrentWindow().close().catch(() => {
         window.close()
@@ -105,39 +142,29 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
     } catch {
       window.close()
     }
-  }, [])
+  }, [route.kind])
 
-  const dockBackToMain = useCallback(async () => {
-    const dockPanel: PopoutDockPanel = {
-      kind: route.kind,
-      workKind: route.workKind,
-      workId: route.workId,
-      initialTab: route.initialTab
+  const requestCloseWindow = useCallback(() => {
+    if (route.kind === 'work-editor' && editorCloseRef.current) {
+      editorCloseRef.current()
+      return
     }
-    try {
-      await studioApi.showMainWindow()
-      await emitPopoutSync({ domain: 'dock', dockPanel })
-    } catch {
-      // 忽略环境回退错误，继续关闭当前独立窗
-    }
-    closeSelfWindow()
-  }, [closeSelfWindow, route.initialTab, route.kind, route.workId, route.workKind])
-
-  const requestCloseNonEditor = useCallback(() => {
     if (route.kind === 'agent' && agentRunningRef.current) {
-      setAgentGuardAction('close')
+      setAgentCloseGuardOpen(true)
       return
     }
     closeSelfWindow()
   }, [closeSelfWindow, route.kind])
 
-  const requestDockNonEditor = useCallback(() => {
-    if (route.kind === 'agent' && agentRunningRef.current) {
-      setAgentGuardAction('dock')
-      return
+  const enterAgentFloatingPill = useCallback(async () => {
+    setAgentFloating(true)
+    try {
+      await studioApi.enterAgentFloatingPill(latestPillSnapshotRef.current)
+    } catch (err) {
+      setAgentFloating(false)
+      showToast(err instanceof Error ? err.message : '切换悬浮球失败')
     }
-    void dockBackToMain()
-  }, [dockBackToMain, route.kind])
+  }, [showToast])
 
   // 独立 AI 助手流式运行中拦截系统关窗防手误
   useEffect(() => {
@@ -149,7 +176,7 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
         .onCloseRequested((event) => {
           if (agentRunningRef.current && !allowAgentCloseRef.current) {
             event.preventDefault()
-            setAgentGuardAction('close')
+            setAgentCloseGuardOpen(true)
           }
         })
         .then((fn) => {
@@ -159,15 +186,61 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
             unlisten = fn
           }
         })
-        .catch(() => {})
+        .catch((err) => {
+          console.warn('[PopoutWindowHost] 注册关窗拦截失败:', err)
+        })
     } catch {
-      // ignore
+      // 非 Tauri 环境忽略
     }
     return () => {
       disposed = true
       unlisten?.()
     }
   }, [route.kind])
+
+  // 监听来自独立系统悬浮球的操作事件（展开、停止生成、关闭助手）
+  useEffect(() => {
+    if (route.kind !== 'agent') return
+    let unlisten: (() => void) | null = null
+    let disposed = false
+    void listenAgentPillAction((action) => {
+      if (action === 'expanded') {
+        setAgentFloating(false)
+      } else if (action === 'stop') {
+        agentExternalControlsRef.current?.stop()
+      } else if (action === 'close') {
+        if (agentRunningRef.current) {
+          void studioApi
+            .exitAgentFloatingPill(true)
+            .catch((err) => console.warn('[PopoutWindowHost] 展开 AI 助手失败:', err))
+          setAgentFloating(false)
+          setAgentCloseGuardOpen(true)
+        } else {
+          closeSelfWindow()
+        }
+      }
+    }).then((fn) => {
+      if (disposed) fn()
+      else unlisten = fn
+    })
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [closeSelfWindow, route.kind])
+
+  // 独立检索窗与灵感速记微窗支持按 Esc 快速关闭
+  useEffect(() => {
+    if (route.kind !== 'command-palette' && route.kind !== 'quick-capture') return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault()
+        closeSelfWindow()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [closeSelfWindow, route.kind])
 
   const minimizeSelfWindow = useCallback(() => {
     try {
@@ -212,6 +285,7 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
         ])
         if (!active) return
         setMediaBaseUrl(boot.mediaBaseUrl)
+        setDefaultMediaBaseUrl(boot.mediaBaseUrl)
         setItems(list)
         if (remoteSettings && typeof remoteSettings === 'object') {
           const normalized = normalizeDesktopSettings(
@@ -312,7 +386,9 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
     setSettings((prev) => {
       const next = { ...prev, theme: nextTheme }
       persistLocalDesktopSettings(next)
-      void studioApi.saveDesktopSettings(next as unknown as Record<string, unknown>).catch(() => {})
+      void studioApi.saveDesktopSettings(next as unknown as Record<string, unknown>).catch((err) => {
+        console.warn('[PopoutWindowHost] 保存主题设置失败:', err)
+      })
       void emitPopoutSync({
         domain: 'appearance',
         theme: next.theme,
@@ -331,7 +407,9 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
         DEFAULT_DESKTOP_SETTINGS
       )
       persistLocalDesktopSettings(next)
-      void studioApi.saveDesktopSettings(next as unknown as Record<string, unknown>).catch(() => {})
+      void studioApi.saveDesktopSettings(next as unknown as Record<string, unknown>).catch((err) => {
+        console.warn('[PopoutWindowHost] 保存外观补丁失败:', err)
+      })
       void emitPopoutSync({
         domain: 'appearance',
         theme: next.theme,
@@ -341,6 +419,15 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
       })
       return next
     })
+  }, [])
+
+  const handlePillStateChange = useCallback((snap: AgentPillSnapshot) => {
+    latestPillSnapshotRef.current = snap
+    if (agentFloatingRef.current || snap.status === 'running') {
+      void studioApi.syncAgentPillState(snap).catch((err) => {
+        console.warn('[PopoutWindowHost] 同步悬浮球状态失败:', err)
+      })
+    }
   }, [])
 
   const targetWorkItem =
@@ -374,13 +461,13 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
   const headerLabel =
     route.kind === 'work-editor'
       ? targetWorkItem
-        ? `独立窗口 · 编辑《${targetWorkItem.title}》`
-        : '独立窗口 · 编辑作品资料'
+        ? `编辑《${targetWorkItem.title}》`
+        : '编辑作品资料'
       : route.kind === 'agent'
-        ? '独立窗口 · 追番喵 AI 助手'
+        ? '追番喵 AI 助手'
         : route.kind === 'quick-capture'
-          ? '独立窗口 · 灵感速记微窗'
-          : '独立窗口 · 检索与多源入库'
+          ? '灵感速记微窗'
+          : '检索与多源入库'
 
   return (
     <div
@@ -396,14 +483,14 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
         boxSizing: 'border-box'
       }}
     >
-      {/* 极简原生窗口拖拽栏：可拖出主应用到副屏，双击最大化 */}
+      {/* 原生独立窗口拖拽栏：可拖到桌面任意位置或副屏，双击最大化 */}
       <div
         onMouseDown={startNativeWindowDragFromEvent}
         title="按住拖动到桌面任意位置或副屏，双击切换最大化"
         style={{
-          height: 28,
-          padding: '0 8px 0 10px',
-          background: 'var(--bg-surface)',
+          height: 32,
+          padding: '0 0 0 10px',
+          background: 'var(--bg-panel)',
           borderBottom: '1px solid var(--border-subtle)',
           display: 'flex',
           alignItems: 'center',
@@ -420,7 +507,7 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
             alignItems: 'center',
             gap: 6,
             minWidth: 0,
-            fontSize: '0.8462rem',
+            fontSize: '0.8846rem',
             color: 'var(--text-secondary)'
           }}
         >
@@ -433,63 +520,88 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
               flexShrink: 0
             }}
           />
+          {route.kind === 'work-editor' && targetWorkItem && (
+            <span className={`badge badge-carrier-${targetWorkItem.kind}`} style={{ flexShrink: 0 }}>
+              {formatItemCarrierLabel(targetWorkItem)}
+            </span>
+          )}
           <span
+            className="heading-font"
             style={{
               overflow: 'hidden',
               textOverflow: 'ellipsis',
               whiteSpace: 'nowrap',
-              fontWeight: 600
+              fontWeight: 700,
+              color: 'var(--text-primary)'
             }}
+            title={headerLabel}
           >
             {headerLabel}
           </span>
+          {route.kind === 'work-editor' && targetWorkItem && (
+            <span className="mono" style={{ fontSize: '0.8077rem', color: 'var(--text-muted)', flexShrink: 0 }}>
+              {formatArchiveCode(targetWorkItem)}
+            </span>
+          )}
+          {route.kind === 'work-editor' && editorDirty && (
+            <span className="badge badge-accent" style={{ fontSize: '0.7692rem', flexShrink: 0 }}>
+              未保存
+            </span>
+          )}
+          {route.kind === 'command-palette' && (
+            <span className="badge badge-accent mono" style={{ flexShrink: 0 }}>
+              Ctrl+K
+            </span>
+          )}
+          {route.kind === 'quick-capture' && (
+            <span className="badge badge-accent mono" style={{ flexShrink: 0 }}>
+              Alt+Space
+            </span>
+          )}
         </div>
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
-          {route.kind !== 'work-editor' && (
+        <div style={{ display: 'inline-flex', alignItems: 'center', height: '100%', flexShrink: 0 }}>
+          {route.kind === 'agent' && (
             <button
               type="button"
               className="btn btn-ghost"
-              style={{ height: 22, padding: '0 6px', fontSize: '0.7692rem' }}
-              title="将当前窗口收回主窗口内显示"
-              onClick={requestDockNonEditor}
+              style={{ height: 22, padding: '0 7px', fontSize: '0.7692rem', marginRight: 4 }}
+              title="收起为桌面悬浮球（可拖到窗口外与副屏，后台保持运行）"
+              onClick={() => void enterAgentFloatingPill()}
             >
-              收回主窗
+              悬浮球
             </button>
           )}
-          <button
-            type="button"
-            className="btn btn-ghost"
-            style={{ width: 26, height: 22, padding: 0, fontSize: '0.8462rem' }}
-            title="最小化窗口"
-            onClick={minimizeSelfWindow}
-          >
-            −
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            style={{ width: 26, height: 22, padding: 0, fontSize: '0.8462rem' }}
-            title={isMaximized ? '还原窗口' : '最大化窗口'}
-            onClick={toggleMaximizeSelfWindow}
-          >
-            {isMaximized ? '❐' : '□'}
-          </button>
-          {route.kind !== 'work-editor' && (
+          <div className="win-controls" style={{ marginLeft: 0 }}>
             <button
               type="button"
-              className="btn btn-ghost"
-              style={{ width: 26, height: 22, padding: 0, fontSize: '0.8462rem' }}
-              title="关闭独立窗口"
-              onClick={requestCloseNonEditor}
+              className="win-ctrl-btn"
+              title="最小化"
+              onClick={minimizeSelfWindow}
+            >
+              —
+            </button>
+            <button
+              type="button"
+              className="win-ctrl-btn"
+              title={isMaximized ? '向下还原' : '最大化'}
+              onClick={toggleMaximizeSelfWindow}
+            >
+              {isMaximized ? '❐' : '▢'}
+            </button>
+            <button
+              type="button"
+              className="win-ctrl-btn win-close"
+              title="关闭窗口"
+              onClick={requestCloseWindow}
             >
               ✕
             </button>
-          )}
+          </div>
         </div>
       </div>
 
-      {/* AI 独立窗口运行中关窗/收回轻提醒 */}
-      {agentGuardAction && (
+      {/* AI 独立窗口运行中关窗轻提醒 */}
+      {agentCloseGuardOpen && (
         <div
           role="alertdialog"
           style={{
@@ -505,33 +617,24 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
             fontSize: '0.8462rem'
           }}
         >
-          <span>
-            {agentGuardAction === 'dock'
-              ? 'AI 助手仍在生成回复，现在收回主窗口将中断当前流式视图，确定继续吗？'
-              : 'AI 助手仍在生成回复，确定直接关闭此独立窗口吗？'}
-          </span>
+          <span>AI 助手仍在生成回复，确定直接关闭此独立窗口吗？</span>
           <div style={{ display: 'inline-flex', gap: 6 }}>
             <button
               type="button"
               className="btn btn-primary"
               style={{ height: 24, fontSize: '0.8077rem' }}
               onClick={() => {
-                const act = agentGuardAction
-                setAgentGuardAction(null)
-                if (act === 'dock') {
-                  void dockBackToMain()
-                } else {
-                  closeSelfWindow()
-                }
+                setAgentCloseGuardOpen(false)
+                closeSelfWindow()
               }}
             >
-              {agentGuardAction === 'dock' ? '仍要收回' : '仍要关闭'}
+              仍要关闭
             </button>
             <button
               type="button"
               className="btn btn-ghost"
               style={{ height: 24, fontSize: '0.8077rem' }}
-              onClick={() => setAgentGuardAction(null)}
+              onClick={() => setAgentCloseGuardOpen(false)}
             >
               继续等待
             </button>
@@ -562,8 +665,9 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
               windowIndex={0}
               focusSeq={1}
               standalone
+              externalCloseRef={editorCloseRef}
+              onDirtyChange={setEditorDirty}
               onClose={closeSelfWindow}
-              onDockToMain={() => void dockBackToMain()}
               onUpdateCell={handleUpdateCell}
               onRefreshItems={handleItemsMutated}
             />
@@ -611,13 +715,16 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
                     selectWork: { kind: item.kind, id: item.id }
                   })
                 )
-                .catch(() => {})
+                .catch((err) => {
+                  console.warn('[PopoutWindowHost] 跳转主窗口失败:', err)
+                })
               showToast(`已在主窗口定位《${item.title}》`)
             }}
             onSwitchTheme={handleSwitchTheme}
             onOpenQuickCapture={() => {
-              void emitPopoutSync({ domain: 'window-open', closeInlinePanel: 'quick-capture' })
-              void openQuickCapturePopout(null)
+              void openQuickCapturePopout(null).catch((err) => {
+                showToast(err instanceof Error ? err.message : '打开灵感速记失败')
+              })
             }}
             onItemCreated={handleItemsMutated}
           />
@@ -625,9 +732,11 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
           <AgentDrawer
             open
             standalone
-            floating={false}
-            onClose={requestCloseNonEditor}
+            floating={agentFloating}
+            onClose={requestCloseWindow}
             onRunningChange={setAgentRunning}
+            onPillStateChange={handlePillStateChange}
+            externalControlsRef={agentExternalControlsRef}
             contextChip={syncedContextChip}
             filteredItems={agentFilteredItems}
             filterLabel={syncedFilterLabel}
@@ -637,7 +746,9 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
               void studioApi
                 .showMainWindow()
                 .then(() => emitPopoutSync({ domain: 'ui-action', uiAction: cmd }))
-                .catch(() => {})
+                .catch((err) => {
+                  console.warn('[PopoutWindowHost] 同步主窗口操作失败:', err)
+                })
               showToast(`已在主窗口执行：${cmd.label}`)
             }}
             onOpenWork={(kind, id) => {
@@ -645,7 +756,9 @@ export function PopoutWindowHost({ route }: PopoutWindowHostProps) {
                 void studioApi
                   .showMainWindow()
                   .then(() => emitPopoutSync({ domain: 'items', selectWork: { kind, id } }))
-                  .catch(() => {})
+                  .catch((err) => {
+                    console.warn('[PopoutWindowHost] 定位主窗口作品失败:', err)
+                  })
               }
             }}
             onDomainsChanged={() => {

@@ -5,8 +5,14 @@ import { SeriesManagePanel } from './SeriesManagePanel'
 import { useStudioDialog } from './StudioDialog'
 import { StudioSelect } from './StudioSelect'
 import { useDraggablePanel, useFloatingLayer } from '../utils/floatingLayer'
+import { useModalFocusRestore } from '../hooks/useModalFocusRestore'
 import { TagManagePanel } from './TagManagePanel'
+import { WatchStatusManagePanel } from './WatchStatusManagePanel'
 import { CharacterManagePanel } from './CharacterManagePanel'
+import { BangumiTitleAlignPanel } from './BangumiTitleAlignPanel'
+import { isSafeBackdropClick } from '../hooks/titleAlignLogic'
+import { notifyTaxonomyChanged } from '../utils/taxonomy'
+import type { TitleAlignTaskController } from '../hooks/useTitleAlignTask'
 import type {
   CharacterManageItem,
   CsvImportReport,
@@ -16,15 +22,18 @@ import type {
   SeriesManageItem,
   SeriesSuggestionGroup,
   TagManageItem,
-  TrashItem
+  TrashItem,
+  WatchStatusItem
 } from '../types'
 
 export type MaintenanceSection =
   | 'trash'
   | 'duplicates'
   | 'series'
+  | 'title_align'
   | 'series_manage'
   | 'tags_manage'
+  | 'statuses_manage'
   | 'characters_manage'
   | 'csv'
 
@@ -35,6 +44,7 @@ interface LibraryMaintenanceModalProps {
   initialCharacterSeq?: number
   allItems: CuratorItem[]
   mediaBaseUrl: string
+  titleAlign: TitleAlignTaskController
   onClose: () => void
   onDataChanged: () => Promise<void>
   onOpenCanvasCharacters?: () => void
@@ -131,6 +141,7 @@ export const LibraryMaintenanceModal: React.FC<LibraryMaintenanceModalProps> = (
   initialCharacterSeq = 0,
   allItems,
   mediaBaseUrl,
+  titleAlign,
   onClose,
   onDataChanged,
   onOpenCanvasCharacters
@@ -138,12 +149,16 @@ export const LibraryMaintenanceModal: React.FC<LibraryMaintenanceModalProps> = (
   const dialog = useStudioDialog()
   const { zIndex: modalZ, bringToFront } = useFloatingLayer(open, 'modal')
   const { offset: modalOffset, isMoved: modalMoved, dragHandlers: modalDragHandlers } = useDraggablePanel({ open, resetOnOpen: true, minY: -220 })
+  const modalRef = useRef<HTMLDivElement | null>(null)
+  const backdropPointerDownRef = useRef(false)
+  useModalFocusRestore(open, modalRef, { onEscape: onClose })
   const [section, setSection] = useState<MaintenanceSection>(initialSection)
   const [trash, setTrash] = useState<TrashItem[]>([])
   const [duplicates, setDuplicates] = useState<DuplicateGroup[]>([])
   const [seriesSuggestions, setSeriesSuggestions] = useState<SeriesSuggestionGroup[]>([])
   const [seriesManageList, setSeriesManageList] = useState<SeriesManageItem[]>([])
   const [tagsManageList, setTagsManageList] = useState<TagManageItem[]>([])
+  const [watchStatusesManageList, setWatchStatusesManageList] = useState<WatchStatusItem[]>([])
   const [charactersManageList, setCharactersManageList] = useState<CharacterManageItem[]>([])
   const [selectedKeepMap, setSelectedKeepMap] = useState<Record<string, number>>({})
   const [dupFilter, setDupFilter] = useState<'all' | 'exact' | 'suspected'>('all')
@@ -181,7 +196,7 @@ export const LibraryMaintenanceModal: React.FC<LibraryMaintenanceModalProps> = (
   }, [open, initialSection])
 
   const loadSection = useCallback(async (target: MaintenanceSection, force = false) => {
-    if (target === 'csv') return
+    if (target === 'csv' || target === 'title_align') return
     if (!force && loadedSectionsRef.current[target]) return
     setLoading(true)
     setErrorMsg(null)
@@ -222,6 +237,9 @@ export const LibraryMaintenanceModal: React.FC<LibraryMaintenanceModalProps> = (
       } else if (target === 'tags_manage') {
         const tmList = await studioApi.listTagsManage()
         setTagsManageList(tmList)
+      } else if (target === 'statuses_manage') {
+        const wsList = await studioApi.listWatchStatuses()
+        setWatchStatusesManageList(wsList)
       } else if (target === 'characters_manage') {
         const cmList = await studioApi.listCharactersManage()
         setCharactersManageList(cmList)
@@ -537,10 +555,25 @@ export const LibraryMaintenanceModal: React.FC<LibraryMaintenanceModalProps> = (
         padding: 20
       }}
       onPointerDownCapture={bringToFront}
-      onClick={onClose}
+      onPointerDown={(e) => {
+        backdropPointerDownRef.current = e.target === e.currentTarget
+      }}
+      onClick={(e) => {
+        const safe = isSafeBackdropClick(
+          backdropPointerDownRef.current,
+          e.target === e.currentTarget
+        )
+        backdropPointerDownRef.current = false
+        if (safe) onClose()
+      }}
     >
       <div
-        className="card-box"
+        ref={modalRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label="藏品库整理与管理"
+        className="card-box library-maintenance-modal"
         style={{
           width: 'min(1040px, 96vw)',
           maxHeight: '88vh',
@@ -586,10 +619,28 @@ export const LibraryMaintenanceModal: React.FC<LibraryMaintenanceModalProps> = (
               智能归类{loadedSections.series ? ` (${visibleSeriesSuggestions.length})` : ''}
             </button>
             <button
+              className={`segmented-btn ${section === 'title_align' ? 'active' : ''}`}
+              onClick={() => setSection('title_align')}
+            >
+              {titleAlign.scanStatus === 'scanning'
+                ? `标题对齐 (${titleAlign.scanProgress.done}/${titleAlign.scanProgress.total})`
+                : titleAlign.scanStatus === 'stopped' && titleAlign.previewRows.length > 0
+                  ? '标题对齐 (已暂停)'
+                  : titleAlign.scanStatus === 'completed' && titleAlign.counts.actionable > 0
+                    ? `标题对齐 (${titleAlign.counts.actionable}待确认)`
+                    : '标题对齐'}
+            </button>
+            <button
               className={`segmented-btn ${section === 'tags_manage' ? 'active' : ''}`}
               onClick={() => setSection('tags_manage')}
             >
               标签管理{loadedSections.tags_manage ? ` (${tagsManageList.length})` : ''}
+            </button>
+            <button
+              className={`segmented-btn ${section === 'statuses_manage' ? 'active' : ''}`}
+              onClick={() => setSection('statuses_manage')}
+            >
+              状态管理{loadedSections.statuses_manage ? ` (${watchStatusesManageList.length})` : ''}
             </button>
             <button
               className={`segmented-btn ${section === 'characters_manage' ? 'active' : ''}`}
@@ -617,14 +668,16 @@ export const LibraryMaintenanceModal: React.FC<LibraryMaintenanceModalProps> = (
             </button>
           </div>
           <div style={{ flex: 1 }} />
-          <button
-            className="btn"
-            style={{ fontSize: '0.8846rem' }}
-            disabled={loading}
-            onClick={() => void loadAll()}
-          >
-            重新扫描
-          </button>
+          {section !== 'title_align' && section !== 'csv' && (
+            <button
+              className="btn"
+              style={{ fontSize: '0.8846rem' }}
+              disabled={loading}
+              onClick={() => void loadAll()}
+            >
+              重新扫描
+            </button>
+          )}
           <button className="btn" onClick={onClose}>
             关闭
           </button>
@@ -1259,6 +1312,13 @@ export const LibraryMaintenanceModal: React.FC<LibraryMaintenanceModalProps> = (
                 </>
               )}
             </div>
+          ) : section === 'title_align' ? (
+            <BangumiTitleAlignPanel
+              controller={titleAlign}
+              busy={Boolean(busyMsg)}
+              onBusy={setBusyMsg}
+              onMinimizeToBackground={onClose}
+            />
           ) : section === 'series_manage' ? (
             <SeriesManagePanel
               seriesList={seriesManageList}
@@ -1282,6 +1342,19 @@ export const LibraryMaintenanceModal: React.FC<LibraryMaintenanceModalProps> = (
               onRefresh={async () => {
                 await onDataChanged()
                 await loadAll()
+              }}
+            />
+          ) : section === 'statuses_manage' ? (
+            <WatchStatusManagePanel
+              statuses={watchStatusesManageList}
+              busy={Boolean(busyMsg)}
+              onBusy={setBusyMsg}
+              onNotice={(msg) => setNotice(msg)}
+              onError={(msg) => setErrorMsg(msg || null)}
+              onRefresh={async () => {
+                await onDataChanged()
+                await loadAll()
+                notifyTaxonomyChanged()
               }}
             />
           ) : section === 'characters_manage' ? (

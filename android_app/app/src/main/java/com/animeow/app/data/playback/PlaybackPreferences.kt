@@ -6,14 +6,22 @@ import com.animeow.app.data.remote.PlaybackEpisode
 import com.animeow.app.data.remote.PlaybackLine
 
 enum class WatchingLayout(val title: String, val description: String) {
-    TABBED("分区观看台", "视频下分区显示选集与下载"),
+    TABBED("分区观看台", "视频下分区显示选集、弹幕与讨论和离线缓存"),
     COMPACT("紧凑选集", "视频下直接显示集数网格"),
     CONTINUE("接续观看", "突出下一集与接续列表")
 }
+enum class PlaybackVisualStyle(val title: String) {
+    AURORA("极光玻璃"), CINEMA("暗房胶片"), PAPER("暖纸物语");
+
+    companion object {
+        fun fromStorage(value: String?) = entries.firstOrNull { it.name == value } ?: AURORA
+    }
+}
+
 data class PlaybackSettings(val speed: Float = 1f, val skipSeconds: Int = 10, val autoNext: Boolean = false,
     val layout: WatchingLayout = WatchingLayout.TABBED, val crop: Boolean = false, val autoLock: Boolean = false,
     val upscale: PlaybackUpscale = PlaybackUpscale.OFF, val aiQuality: PlaybackAiQuality = PlaybackAiQuality.EFFICIENT,
-    val autoMarkProgress: Boolean = true)
+    val autoMarkProgress: Boolean = true, val visualStyle: PlaybackVisualStyle = PlaybackVisualStyle.AURORA)
 
 enum class PlaybackAiQuality(val title: String, val model: String, val description: String) {
     EFFICIENT("效率", "S", "轻量修复并放大画质，兼顾流畅与省电"),
@@ -37,7 +45,8 @@ internal class PlaybackPreferences(context: Context) {
         prefs.getBoolean("crop", false), prefs.getBoolean("autoLock", false),
         PlaybackUpscale.entries.firstOrNull { it.name == prefs.getString("upscale", null) } ?: PlaybackUpscale.OFF,
         PlaybackAiQuality.entries.firstOrNull { it.name == prefs.getString("aiQuality", null) } ?: PlaybackAiQuality.EFFICIENT,
-        prefs.getBoolean("autoMarkProgress", true))
+        prefs.getBoolean("autoMarkProgress", true),
+        PlaybackVisualStyle.fromStorage(prefs.getString("visualStyle", null)))
     fun save(value: PlaybackSettings) {
         require(value.speed in playbackSpeeds && value.skipSeconds in playbackSkipSeconds)
         prefs.edit {
@@ -46,6 +55,7 @@ internal class PlaybackPreferences(context: Context) {
             putString("upscale", value.upscale.name)
             putString("aiQuality", value.aiQuality.name)
             putBoolean("autoMarkProgress", value.autoMarkProgress)
+            putString("visualStyle", value.visualStyle.name)
         }
     }
     fun preferredSource(workKey: String): String? = prefs.getString("source:$workKey", null)

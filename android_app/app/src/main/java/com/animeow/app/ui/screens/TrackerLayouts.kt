@@ -3,6 +3,7 @@ package com.animeow.app.ui.screens
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 
+import com.animeow.app.ui.components.motionAnimateItem
 import com.animeow.app.ui.icons.AppIcons
 
 import com.animeow.app.ui.theme.densityFor
@@ -43,6 +44,8 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -157,11 +160,15 @@ import com.animeow.app.data.preferences.CoverFitMode
 import com.animeow.app.data.preferences.TRACKER_START_ALL_STATUS
 import com.animeow.app.data.preferences.TRACKER_START_LAST_STATUS
 import com.animeow.app.data.preferences.TrackerSettings
+import com.animeow.app.ui.components.AnimeSharedOrigin
+import com.animeow.app.ui.components.LocalAnimeSharedTransitionState
 import com.animeow.app.ui.components.StableModalBottomSheet
 import com.animeow.app.ui.components.WatchStatusBadge
 import com.animeow.app.ui.components.StatusBadgeControls
 import com.animeow.app.data.preferences.StatusBadgeBackground
 import com.animeow.app.ui.components.animatedPressClick
+import com.animeow.app.ui.components.animeSharedCover
+import com.animeow.app.ui.components.animeSharedTitle
 import com.animeow.app.ui.components.NewTagDialog
 import com.animeow.app.ui.components.motionFadeIn
 import com.animeow.app.ui.components.motionFadeOut
@@ -217,22 +224,105 @@ internal fun BentoLayout(
 ) {
     val densityScale = settings.densityFor("tracker").scale
     val gridColumns = readableGridColumns(settings.gridColumns)
-    val effectiveItems = if (isDefaultMode && trackerSettings.homeBottomScope == HomeBottomScope.ANIME_ONLY) {
-        items.filter { item ->
-            item is LibraryDisplayItem.SeriesItem ||
-                normalizeSubjectType((item as? LibraryDisplayItem.AnimeItem)?.anime?.subjectType) == "anime"
+    val effectiveItems = remember(isDefaultMode, trackerSettings.homeBottomScope, items) {
+        if (isDefaultMode && trackerSettings.homeBottomScope == HomeBottomScope.ANIME_ONLY) {
+            items.filter { item ->
+                item is LibraryDisplayItem.SeriesItem ||
+                    normalizeSubjectType((item as? LibraryDisplayItem.AnimeItem)?.anime?.subjectType) == "anime"
+            }
+        } else {
+            items
         }
-    } else {
-        items
+    }
+    if (trackerSettings.bentoCollectionLayout == BentoCollectionLayout.GRID) {
+        val gridState = rememberLazyGridState()
+        SeriesDragAutoScroll(gridState)
+        val gridSpacing = spacing.coerceAtMost(8.dp)
+        LazyVerticalGrid(
+            state = gridState,
+            columns = GridCells.Fixed(gridColumns),
+            contentPadding = PaddingValues(
+                start = (10 * densityScale).dp,
+                top = (4 * densityScale).dp,
+                end = (10 * densityScale).dp,
+                bottom = maxOf(72.dp, LocalFloatingNavigationInset.current + 16.dp),
+            ),
+            horizontalArrangement = Arrangement.spacedBy(gridSpacing),
+            verticalArrangement = Arrangement.spacedBy(gridSpacing),
+        ) {
+            item(key = "library-controls", span = { GridItemSpan(maxLineSpan) }) { header() }
+            if (emptyContent != null) {
+                item(key = "library-empty", span = { GridItemSpan(maxLineSpan) }) { emptyContent() }
+            } else {
+                if (
+                    isDefaultMode &&
+                    trackerSettings.showStandaloneBookshelf &&
+                    homeSections.books.isNotEmpty()
+                ) {
+                    item(key = "books_strip", span = { GridItemSpan(maxLineSpan) }) {
+                        HomePosterStrip(
+                            title = "书籍",
+                            subtitle = "书籍作品 · ${homeSections.books.size} 部",
+                            animes = homeSections.books,
+                            settings = settings,
+                            trackerSettings = trackerSettings,
+                            selectedIds = selectedIds,
+                            onClick = { onItemClick(LibraryDisplayItem.AnimeItem(it)) },
+                            onLongClick = { onItemLongClick(LibraryDisplayItem.AnimeItem(it)) },
+                        )
+                    }
+                }
+                item(key = "bento-collection-header", span = { GridItemSpan(maxLineSpan) }) {
+                    BentoCollectionHeader(
+                        title = if (isDefaultMode && trackerSettings.homeBottomScope == HomeBottomScope.ANIME_ONLY) "全部动画" else "全部作品",
+                        subtitle = "${effectiveItems.sumOf { it.memberAnimeIds.size }} 部",
+                        scope = trackerSettings.homeBottomScope.takeIf { isDefaultMode },
+                        layout = trackerSettings.bentoCollectionLayout,
+                        onScopeSelected = onHomeBottomScopeSelected,
+                        onLayoutSelected = onBentoCollectionLayoutSelected,
+                    )
+                }
+                items(
+                    items = effectiveItems,
+                    key = LibraryDisplayItem::stableKey,
+                    contentType = { if (it is LibraryDisplayItem.SeriesItem) "series-grid" else "anime-grid" },
+                ) { item ->
+                    when (item) {
+                        is LibraryDisplayItem.AnimeItem -> PosterAnimeCard(
+                            anime = item.anime,
+                            settings = settings,
+                            trackerSettings = trackerSettings,
+                            selected = item.anime.id in selectedIds,
+                            onClick = { onItemClick(item) },
+                            onLongClick = { onItemLongClick(item) },
+                            swipeEnabled = swipeEnabled,
+                            onSwipe = onSwipe,
+                            modifier = motionAnimateItem(enableFade = false),
+                            sharedOrigin = AnimeSharedOrigin.MAIN,
+                        )
+                        is LibraryDisplayItem.SeriesItem -> PosterSeriesCard(
+                            item = item,
+                            settings = settings,
+                            trackerSettings = trackerSettings,
+                            selected = item.memberAnimeIds.isNotEmpty() && item.memberAnimeIds.all(selectedIds::contains),
+                            onClick = { onItemClick(item) },
+                            onLongClick = { onItemLongClick(item) },
+                            modifier = motionAnimateItem(enableFade = false),
+                        )
+                    }
+                }
+            }
+        }
+        return
     }
     val dragScrollState = rememberLazyListState()
     SeriesDragAutoScroll(dragScrollState)
     LazyColumn(
         state = dragScrollState,
         contentPadding = PaddingValues(
-            start = (16 * densityScale).dp,
+            start = (10 * densityScale).dp,
             top = (4 * densityScale).dp,
-            end = (16 * densityScale).dp,
+            end = (10 * densityScale).dp,
             bottom = maxOf(72.dp, LocalFloatingNavigationInset.current + 16.dp),
         ),
         verticalArrangement = Arrangement.spacedBy(spacing),
@@ -270,69 +360,46 @@ internal fun BentoLayout(
                 )
             }
             when (trackerSettings.bentoCollectionLayout) {
-                BentoCollectionLayout.GRID -> {
-                    val columns = gridColumns
-                    items(
-                        items = effectiveItems.chunked(columns),
-                        key = { row -> row.joinToString("|") { it.stableKey } },
-                    ) { rowItems ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(spacing.coerceAtMost(12.dp)),
-                        ) {
-                            rowItems.forEach { item ->
-                                Box(modifier = Modifier.weight(1f)) {
-                                    when (item) {
-                                        is LibraryDisplayItem.AnimeItem -> PosterAnimeCard(
-                                            anime = item.anime,
-                                            settings = settings,
-                                            trackerSettings = trackerSettings,
-                                            selected = item.anime.id in selectedIds,
-                                            onClick = { onItemClick(item) },
-                                            onLongClick = { onItemLongClick(item) },
-                                            swipeEnabled = swipeEnabled,
-                                            onSwipe = onSwipe,
-                                        )
-                                        is LibraryDisplayItem.SeriesItem -> PosterSeriesCard(
-                                            item = item,
-                                            settings = settings,
-                                            trackerSettings = trackerSettings,
-                                            selected = item.memberAnimeIds.isNotEmpty() && item.memberAnimeIds.all(selectedIds::contains),
-                                            onClick = { onItemClick(item) },
-                                            onLongClick = { onItemLongClick(item) },
-                                        )
-                                    }
-                                }
-                            }
-                            repeat(columns - rowItems.size) { Spacer(Modifier.weight(1f)) }
-                        }
+                BentoCollectionLayout.GRID -> Unit
+                BentoCollectionLayout.LIST -> items(
+                    items = effectiveItems,
+                    key = LibraryDisplayItem::stableKey,
+                    contentType = { if (it is LibraryDisplayItem.SeriesItem) "series-list" else "anime-list" },
+                ) { item ->
+                    Box(modifier = motionAnimateItem(enableFade = false)) {
+                        LibraryListItemCard(
+                            item = item,
+                            settings = settings,
+                            trackerSettings = trackerSettings,
+                            selected = item.memberAnimeIds.isNotEmpty() && item.memberAnimeIds.all(selectedIds::contains),
+                            onClick = { onItemClick(item) },
+                            onLongClick = { onItemLongClick(item) },
+                            onCheckIn = onCheckIn,
+                            swipeEnabled = swipeEnabled,
+                            onSwipe = onSwipe,
+                            sharedOrigin = AnimeSharedOrigin.MAIN,
+                        )
                     }
                 }
-                BentoCollectionLayout.LIST -> items(effectiveItems, key = LibraryDisplayItem::stableKey) { item ->
-                    LibraryListItemCard(
-                        item = item,
-                        settings = settings,
-                        trackerSettings = trackerSettings,
-                        selected = item.memberAnimeIds.isNotEmpty() && item.memberAnimeIds.all(selectedIds::contains),
-                        onClick = { onItemClick(item) },
-                        onLongClick = { onItemLongClick(item) },
-                        onCheckIn = onCheckIn,
-                        swipeEnabled = swipeEnabled,
-                        onSwipe = onSwipe,
-                    )
-                }
-                BentoCollectionLayout.COMPACT -> items(effectiveItems, key = LibraryDisplayItem::stableKey) { item ->
-                    CompactIndexRow(
-                        item = item,
-                        settings = settings,
-                        trackerSettings = trackerSettings,
-                        selectedIds = selectedIds,
-                        onItemClick = onItemClick,
-                        onItemLongClick = onItemLongClick,
-                        onCheckIn = onCheckIn,
-                        swipeEnabled = swipeEnabled,
-                        onSwipe = onSwipe,
-                    )
+                BentoCollectionLayout.COMPACT -> items(
+                    items = effectiveItems,
+                    key = LibraryDisplayItem::stableKey,
+                    contentType = { if (it is LibraryDisplayItem.SeriesItem) "series-compact" else "anime-compact" },
+                ) { item ->
+                    Box(modifier = motionAnimateItem(enableFade = false)) {
+                        CompactIndexRow(
+                            item = item,
+                            settings = settings,
+                            trackerSettings = trackerSettings,
+                            selectedIds = selectedIds,
+                            onItemClick = onItemClick,
+                            onItemLongClick = onItemLongClick,
+                            onCheckIn = onCheckIn,
+                            swipeEnabled = swipeEnabled,
+                            onSwipe = onSwipe,
+                            sharedOrigin = AnimeSharedOrigin.MAIN,
+                        )
+                    }
                 }
             }
         }
@@ -360,9 +427,9 @@ internal fun CardFeedLayout(
     LazyColumn(
         state = dragScrollState,
         contentPadding = PaddingValues(
-            start = (16 * densityScale).dp,
-            top = (8 * densityScale).dp,
-            end = (16 * densityScale).dp,
+            start = (12 * densityScale).dp,
+            top = (6 * densityScale).dp,
+            end = (12 * densityScale).dp,
             bottom = maxOf(72.dp, LocalFloatingNavigationInset.current + 16.dp),
         ),
         verticalArrangement = Arrangement.spacedBy(spacing),
@@ -371,27 +438,34 @@ internal fun CardFeedLayout(
         if (emptyContent != null) {
             item(key = "library-empty") { emptyContent() }
         } else {
-            items(items, key = LibraryDisplayItem::stableKey) { item ->
-                when (item) {
-                    is LibraryDisplayItem.AnimeItem -> LargeAnimeCard(
-                        anime = item.anime,
-                        settings = settings,
-                        trackerSettings = trackerSettings,
-                        selected = item.anime.id in selectedIds,
-                        onClick = { onItemClick(item) },
-                        onLongClick = { onItemLongClick(item) },
-                        onCheckIn = { onCheckIn(item.anime) },
-                        swipeEnabled = swipeEnabled,
-                        onSwipe = onSwipe,
-                    )
-                    is LibraryDisplayItem.SeriesItem -> LargeSeriesCard(
-                        item = item,
-                        settings = settings,
-                        trackerSettings = trackerSettings,
-                        selected = item.memberAnimeIds.isNotEmpty() && item.memberAnimeIds.all(selectedIds::contains),
-                        onClick = { onItemClick(item) },
-                        onLongClick = { onItemLongClick(item) },
-                    )
+            items(
+                items = items,
+                key = LibraryDisplayItem::stableKey,
+                contentType = { if (it is LibraryDisplayItem.SeriesItem) "series" else "anime" },
+            ) { item ->
+                Box(modifier = motionAnimateItem(enableFade = false)) {
+                    when (item) {
+                        is LibraryDisplayItem.AnimeItem -> LargeAnimeCard(
+                            anime = item.anime,
+                            settings = settings,
+                            trackerSettings = trackerSettings,
+                            selected = item.anime.id in selectedIds,
+                            onClick = { onItemClick(item) },
+                            onLongClick = { onItemLongClick(item) },
+                            onCheckIn = { onCheckIn(item.anime) },
+                            swipeEnabled = swipeEnabled,
+                            onSwipe = onSwipe,
+                            sharedOrigin = AnimeSharedOrigin.MAIN,
+                        )
+                        is LibraryDisplayItem.SeriesItem -> LargeSeriesCard(
+                            item = item,
+                            settings = settings,
+                            trackerSettings = trackerSettings,
+                            selected = item.memberAnimeIds.isNotEmpty() && item.memberAnimeIds.all(selectedIds::contains),
+                            onClick = { onItemClick(item) },
+                            onLongClick = { onItemLongClick(item) },
+                        )
+                    }
                 }
             }
         }
@@ -440,19 +514,23 @@ internal fun PosterGridLayout(
                 }
             },
         contentPadding = PaddingValues(
-            start = (12 * densityScale).dp,
-            top = (8 * densityScale).dp,
-            end = (12 * densityScale).dp,
+            start = (8 * densityScale).dp,
+            top = (6 * densityScale).dp,
+            end = (8 * densityScale).dp,
             bottom = maxOf(72.dp, LocalFloatingNavigationInset.current + 16.dp),
         ),
-        horizontalArrangement = Arrangement.spacedBy(spacing.coerceAtMost(12.dp)),
-        verticalArrangement = Arrangement.spacedBy(spacing.coerceAtMost(12.dp)),
+        horizontalArrangement = Arrangement.spacedBy(spacing.coerceAtMost(8.dp)),
+        verticalArrangement = Arrangement.spacedBy(spacing.coerceAtMost(8.dp)),
     ) {
         item(key = "library-controls", span = { GridItemSpan(maxLineSpan) }) { header() }
         if (emptyContent != null) {
             item(key = "library-empty", span = { GridItemSpan(maxLineSpan) }) { emptyContent() }
         } else {
-            items(items, key = LibraryDisplayItem::stableKey) { item ->
+            items(
+                items = items,
+                key = LibraryDisplayItem::stableKey,
+                contentType = { if (it is LibraryDisplayItem.SeriesItem) "series" else "anime" },
+            ) { item ->
                 when (item) {
                     is LibraryDisplayItem.AnimeItem -> PosterAnimeCard(
                         anime = item.anime,
@@ -463,6 +541,8 @@ internal fun PosterGridLayout(
                         onLongClick = { onItemLongClick(item) },
                         swipeEnabled = swipeEnabled,
                         onSwipe = onSwipe,
+                        modifier = motionAnimateItem(enableFade = false),
+                        sharedOrigin = AnimeSharedOrigin.MAIN,
                     )
                     is LibraryDisplayItem.SeriesItem -> PosterSeriesCard(
                         item = item,
@@ -471,6 +551,7 @@ internal fun PosterGridLayout(
                         selected = item.memberAnimeIds.isNotEmpty() && item.memberAnimeIds.all(selectedIds::contains),
                         onClick = { onItemClick(item) },
                         onLongClick = { onItemLongClick(item) },
+                        modifier = motionAnimateItem(enableFade = false),
                     )
                 }
             }
@@ -511,13 +592,13 @@ internal fun TimelineLayout(
         columns = GridCells.Fixed(readableGridColumns(columns)),
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
-            start = (12 * densityScale).dp,
-            top = (8 * densityScale).dp,
-            end = (12 * densityScale).dp,
+            start = (8 * densityScale).dp,
+            top = (6 * densityScale).dp,
+            end = (8 * densityScale).dp,
             bottom = maxOf(72.dp, LocalFloatingNavigationInset.current + 16.dp),
         ),
-        horizontalArrangement = Arrangement.spacedBy(spacing.coerceAtMost(12.dp)),
-        verticalArrangement = Arrangement.spacedBy(spacing.coerceAtMost(12.dp)),
+        horizontalArrangement = Arrangement.spacedBy(spacing.coerceAtMost(8.dp)),
+        verticalArrangement = Arrangement.spacedBy(spacing.coerceAtMost(8.dp)),
     ) {
         item(key = "library-controls", span = { GridItemSpan(maxLineSpan) }) { header() }
         if (emptyContent != null) {
@@ -545,7 +626,11 @@ internal fun TimelineLayout(
                         )
                     }
                 }
-                items(group.items, key = LibraryDisplayItem::stableKey) { item ->
+                items(
+                    items = group.items,
+                    key = LibraryDisplayItem::stableKey,
+                    contentType = { if (it is LibraryDisplayItem.SeriesItem) "series" else "anime" },
+                ) { item ->
                     when (item) {
                         is LibraryDisplayItem.AnimeItem -> PosterAnimeCard(
                             anime = item.anime,
@@ -556,6 +641,8 @@ internal fun TimelineLayout(
                             onLongClick = { onItemLongClick(item) },
                             swipeEnabled = swipeEnabled,
                             onSwipe = onSwipe,
+                            modifier = motionAnimateItem(enableFade = false),
+                            sharedOrigin = AnimeSharedOrigin.MAIN,
                         )
                         is LibraryDisplayItem.SeriesItem -> PosterSeriesCard(
                             item = item,
@@ -564,6 +651,7 @@ internal fun TimelineLayout(
                             selected = item.memberAnimeIds.isNotEmpty() && item.memberAnimeIds.all(selectedIds::contains),
                             onClick = { onItemClick(item) },
                             onLongClick = { onItemLongClick(item) },
+                            modifier = motionAnimateItem(enableFade = false),
                         )
                     }
                 }
@@ -732,6 +820,29 @@ internal fun CompactIndexLayout(
                             CompactSectionHeader(section.label)
                         }
                         items(section.items, key = LibraryDisplayItem::stableKey) { item ->
+                            Box(modifier = motionAnimateItem(enableFade = false)) {
+                                CompactIndexRow(
+                                    item = item,
+                                    settings = settings,
+                                    trackerSettings = trackerSettings,
+                                    selectedIds = selectedIds,
+                                    onItemClick = onItemClick,
+                                    onItemLongClick = onItemLongClick,
+                                    onCheckIn = onCheckIn,
+                                    swipeEnabled = swipeEnabled,
+                                    onSwipe = onSwipe,
+                                    sharedOrigin = AnimeSharedOrigin.MAIN,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    items(
+                items = items,
+                key = LibraryDisplayItem::stableKey,
+                contentType = { if (it is LibraryDisplayItem.SeriesItem) "series" else "anime" },
+            ) { item ->
+                        Box(modifier = motionAnimateItem(enableFade = false)) {
                             CompactIndexRow(
                                 item = item,
                                 settings = settings,
@@ -742,22 +853,9 @@ internal fun CompactIndexLayout(
                                 onCheckIn = onCheckIn,
                                 swipeEnabled = swipeEnabled,
                                 onSwipe = onSwipe,
+                                sharedOrigin = AnimeSharedOrigin.MAIN,
                             )
                         }
-                    }
-                } else {
-                    items(items, key = LibraryDisplayItem::stableKey) { item ->
-                        CompactIndexRow(
-                            item = item,
-                            settings = settings,
-                            trackerSettings = trackerSettings,
-                            selectedIds = selectedIds,
-                            onItemClick = onItemClick,
-                            onItemLongClick = onItemLongClick,
-                            onCheckIn = onCheckIn,
-                            swipeEnabled = swipeEnabled,
-                            onSwipe = onSwipe,
-                        )
                     }
                 }
             }
@@ -909,6 +1007,7 @@ internal fun CompactIndexRow(
     onCheckIn: (AnimeEntity) -> Unit,
     swipeEnabled: Boolean,
     onSwipe: (AnimeEntity, SwipeAction) -> Unit,
+    sharedOrigin: String? = null,
 ) {
     when (item) {
         is LibraryDisplayItem.AnimeItem -> CompactAnimeRow(
@@ -921,6 +1020,7 @@ internal fun CompactIndexRow(
             onCheckIn = { onCheckIn(item.anime) },
             swipeEnabled = swipeEnabled,
             onSwipe = onSwipe,
+            sharedOrigin = sharedOrigin,
         )
         is LibraryDisplayItem.SeriesItem -> CompactSeriesRow(
             item = item,
@@ -976,7 +1076,7 @@ internal fun WatchingAnimeStrip(
             SectionHeader("继续记录", "最近记录 · ${animes.size} 部")
             LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 items(animes, key = AnimeEntity::id) { anime ->
-                    Box(Modifier.width((304 * itemScale).dp)) {
+                    Box(Modifier.width((304 * itemScale).dp).then(motionAnimateItem(enableFade = false))) {
                         ClassicAnimeListCard(anime, settings, trackerSettings, anime.id in selectedIds,
                             { onClick(anime) }, { onLongClick(anime) }, { onCheckIn(anime) }, false, { _, _ -> })
                     }
@@ -985,6 +1085,7 @@ internal fun WatchingAnimeStrip(
         }
         return
     }
+    val sharedTransitionState = LocalAnimeSharedTransitionState.current
     Column(verticalArrangement = Arrangement.spacedBy((10 * densityScale).dp)) {
         SectionHeader("正在追", "按最近操作排序 · ${animes.size} 部")
         LazyRow(horizontalArrangement = Arrangement.spacedBy((10 * densityScale).dp)) {
@@ -993,10 +1094,14 @@ internal fun WatchingAnimeStrip(
                 ElevatedCard(
                     modifier = Modifier
                         .size(width = (252 * itemScale).dp, height = (132 * itemScale).dp)
+                        .then(motionAnimateItem(enableFade = false))
                         .semantics { this.selected = selected }
                         .animatedPressClick(
                             onLongClick = { onLongClick(anime) },
-                            onClick = { onClick(anime) },
+                            onClick = {
+                                sharedTransitionState?.markOpening(anime.id, AnimeSharedOrigin.WATCHING)
+                                onClick(anime)
+                            },
                         ),
                     shape = MaterialTheme.shapes.large,
                     elevation = CardDefaults.elevatedCardElevation(defaultElevation = 0.dp),
@@ -1014,6 +1119,7 @@ internal fun WatchingAnimeStrip(
                             modifier = Modifier
                                 .width((84 * itemScale).dp)
                                 .fillMaxHeight()
+                                .animeSharedCover(anime.id, AnimeSharedOrigin.WATCHING, MaterialTheme.shapes.large)
                                 .background(MaterialTheme.colorScheme.primaryContainer),
                         ) {
                             if (!anime.coverUrl.isNullOrBlank()) {
@@ -1034,6 +1140,7 @@ internal fun WatchingAnimeStrip(
                             if (settings.showTitle) {
                                 Text(
                                     anime.title,
+                                    modifier = Modifier.animeSharedTitle(anime.id, AnimeSharedOrigin.WATCHING),
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                     style = MaterialTheme.typography.titleSmall,
@@ -1093,6 +1200,8 @@ internal fun HomePosterStrip(
 ) {
     val densityScale = settings.densityFor("tracker").scale
     val itemScale = settings.densityFor("tracker").itemScale
+    val sharedTransitionState = LocalAnimeSharedTransitionState.current
+    val coverShape = RoundedCornerShape(trackerSettings.coverCornerDp.dp)
     Column(verticalArrangement = Arrangement.spacedBy((10 * densityScale).dp)) {
         SectionHeader(title, subtitle)
         LazyRow(horizontalArrangement = Arrangement.spacedBy((10 * densityScale).dp)) {
@@ -1101,12 +1210,16 @@ internal fun HomePosterStrip(
                 ElevatedCard(
                     modifier = Modifier
                         .size(width = (108 * itemScale).dp, height = (170 * itemScale).dp)
+                        .then(motionAnimateItem(enableFade = false))
                         .semantics { this.selected = selected }
                         .animatedPressClick(
                             onLongClick = { onLongClick(anime) },
-                            onClick = { onClick(anime) },
+                            onClick = {
+                                sharedTransitionState?.markOpening(anime.id, AnimeSharedOrigin.BOOKS)
+                                onClick(anime)
+                            },
                         ),
-                    shape = RoundedCornerShape(trackerSettings.coverCornerDp.dp),
+                    shape = coverShape,
                     elevation = CardDefaults.elevatedCardElevation(defaultElevation = 0.dp),
                     colors = CardDefaults.elevatedCardColors(
                         containerColor = if (selected) {
@@ -1121,20 +1234,21 @@ internal fun HomePosterStrip(
                             TrackerCoverImage(
                                 model = anime.coverUrl,
                                 contentDescription = anime.title,
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier.fillMaxSize().animeSharedCover(anime.id, AnimeSharedOrigin.BOOKS, coverShape),
                                 trackerSettings = trackerSettings,
                             )
                         } else {
-                            Text(
-                                anime.title.take(2),
-                                modifier = Modifier.align(Alignment.Center),
-                                fontWeight = FontWeight.Bold,
-                            )
+                            Box(Modifier.fillMaxSize().animeSharedCover(anime.id, AnimeSharedOrigin.BOOKS, coverShape)) {
+                                Text(
+                                    anime.title.take(2),
+                                    modifier = Modifier.align(Alignment.Center),
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
                         }
                         SelectionOverlay(selected)
                         if (settings.showTitle) {
-                            Text(
-                                anime.title,
+                            Box(
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
                                     .fillMaxWidth()
@@ -1146,12 +1260,17 @@ internal fun HomePosterStrip(
                                         ),
                                     )
                                     .padding((8 * densityScale).dp),
-                                color = Color.White.copy(alpha = trackerSettings.infoTextOpacity),
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                            ) {
+                                Text(
+                                    anime.title,
+                                    modifier = Modifier.animeSharedTitle(anime.id, AnimeSharedOrigin.BOOKS),
+                                    color = Color.White.copy(alpha = trackerSettings.infoTextOpacity),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                         }
                     }
                 }

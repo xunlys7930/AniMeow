@@ -58,6 +58,11 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import com.animeow.app.ui.components.AniMeowCoverImage
+import com.animeow.app.ui.components.LocalAnimeSharedTransitionState
+import com.animeow.app.ui.components.animeSharedCover
+import com.animeow.app.ui.components.animeSharedTitle
 import com.animeow.app.ui.icons.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -165,6 +170,9 @@ fun AnimeDetailScreen(
     onTagOpen: (Long) -> Unit,
     onCharacterOpen: (Long) -> Unit,
     onOpenLegadoSync: (() -> Unit)? = null,
+    onOpenNovelia: ((String) -> Unit)? = null,
+    onOpenWatchDate: ((java.time.LocalDate) -> Unit)? = null,
+    onAskAgent: (String, Long) -> Unit = { _, _ -> },
     viewModel: AnimeDetailViewModel = viewModel(),
 ) {
     val detailState by viewModel.detailState.collectAsStateWithLifecycle()
@@ -192,6 +200,7 @@ fun AnimeDetailScreen(
     var showDeleteDialog by remember { mutableStateOf(false) }
     var isDeleting by remember { mutableStateOf(false) }
     var showProgressDialog by remember { mutableStateOf(false) }
+    var showEpisodeBackfill by rememberSaveable(anime.id) { mutableStateOf(false) }
     var showModuleSheet by remember { mutableStateOf(false) }
     var showStatusSheet by remember { mutableStateOf(false) }
     var showMoreSheet by remember { mutableStateOf(false) }
@@ -288,6 +297,11 @@ fun AnimeDetailScreen(
                             }
                         }
                         com.animeow.app.ui.overlay.ProgressOverlayIconButton(currentAnime.id)
+                        if (settings.showAgentEntryInDetail) {
+                            IconButton(onClick = { onAskAgent(normalizeSubjectType(currentAnime.subjectType), currentAnime.id) }) {
+                                Icon(AppIcons.Sparkles, contentDescription = "问 AI 助手")
+                            }
+                        }
                         IconButton(onClick = { showMoreSheet = true }) {
                             Icon(AppIcons.MoreVertical, contentDescription = "更多操作")
                         }
@@ -337,9 +351,11 @@ fun AnimeDetailScreen(
                         onCharacterOpen = onCharacterOpen,
                         episodeDetails = episodeDetails,
                         onOpenEpisodes = { onEditEpisodes(currentAnime.id) },
+                        onBackfill = if (currentAnime.subjectType.isBookSubjectType()) null else ({ showEpisodeBackfill = true }),
                         onSaveMemo = viewModel::updateMemo,
                         linkedCrossMedia = linkedCrossMedia,
                         onOpenLegadoSync = onOpenLegadoSync,
+                        onOpenNovelia = onOpenNovelia,
                     )
                 }
                 SnackbarHost(
@@ -348,7 +364,9 @@ fun AnimeDetailScreen(
                         .align(Alignment.BottomCenter)
                         .padding(bottom = padding.calculateBottomPadding())
                         .padding(16.dp),
-                )
+                ) { data ->
+                    EpisodeBackfillSnackbar(data)
+                }
             }
         }
     }
@@ -409,6 +427,10 @@ fun AnimeDetailScreen(
             numbering = numbering,
             onDismiss = { showProgressDialog = false },
             onLaunchOverlay = launchOverlayFromDialog,
+            onBackfill = if (currentAnime.subjectType.isBookSubjectType()) null else ({
+                showProgressDialog = false
+                showEpisodeBackfill = true
+            }),
             onConfirm = { progress ->
                 showProgressDialog = false
                 coroutineScope.launch {
@@ -416,6 +438,16 @@ fun AnimeDetailScreen(
                     snackbarHostState.showSnackbar("观看进度已更新")
                 }
             },
+        )
+    }
+    if (showEpisodeBackfill) {
+        EpisodeBackfillDialog(
+            anime = currentAnime,
+            settings = settings,
+            snackbarHostState = snackbarHostState,
+            scope = coroutineScope,
+            onDismiss = { showEpisodeBackfill = false },
+            onOpenDate = onOpenWatchDate,
         )
     }
     if (showModuleSheet) {
@@ -630,40 +662,49 @@ internal fun AnimeDetailQuickBar(
     reminderSet: Boolean,
     onReminder: () -> Unit,
 ) {
-    Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
-      Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 8.dp, vertical = 8.dp).heightIn(min = 64.dp),
-          verticalAlignment = Alignment.CenterVertically) {
-        if (LocalDetailProgressMode.current == DetailProgressMode.COMBINED) {
-            CombinedProgressButton(anime, onCheckIn, onEditProgress, Modifier.weight(2f), compact = true)
-        } else {
-        DetailQuickAction(
-            modifier = Modifier.weight(1f),
-            icon = AppIcons.Add,
-            label = "+1 集",
-            emphasized = true,
-            onClick = onCheckIn,
-        )
-        DetailQuickAction(
-            modifier = Modifier.weight(1f),
-            icon = AppIcons.Edit,
-            label = "修改进度",
-            onClick = onEditProgress,
-        )
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
+            HorizontalDivider(thickness = 0.75.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp).heightIn(min = 56.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (LocalDetailProgressMode.current == DetailProgressMode.COMBINED) {
+                    CombinedProgressButton(anime, onCheckIn, onEditProgress, Modifier.weight(2f), compact = true)
+                } else {
+                    Button(
+                        onClick = onCheckIn,
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier.weight(1.35f).heightIn(min = 44.dp),
+                    ) {
+                        Icon(AppIcons.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("+1 集", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                    }
+                    DetailQuickAction(
+                        modifier = Modifier.weight(1f),
+                        icon = AppIcons.Edit,
+                        label = "修改进度",
+                        onClick = onEditProgress,
+                    )
+                }
+                DetailQuickAction(
+                    modifier = Modifier.weight(1f),
+                    icon = AppIcons.CheckCircle,
+                    label = "状态",
+                    onClick = onChangeStatus,
+                )
+                DetailQuickAction(
+                    modifier = Modifier.weight(1f),
+                    icon = AppIcons.Notification,
+                    label = if (reminderSet) "已设提醒" else "追番提醒",
+                    emphasized = reminderSet,
+                    onClick = onReminder,
+                )
+            }
         }
-        DetailQuickAction(
-            modifier = Modifier.weight(1f),
-            icon = AppIcons.CheckCircle,
-            label = "状态",
-            onClick = onChangeStatus,
-        )
-        DetailQuickAction(
-            modifier = Modifier.weight(1f),
-            icon = if (reminderSet) AppIcons.Notification else AppIcons.Notification,
-            label = if (reminderSet) "已设提醒" else "追番提醒",
-            emphasized = reminderSet,
-            onClick = onReminder,
-        )
-      }
     }
 }
 
@@ -751,9 +792,11 @@ internal fun DetailModulesLayout(
     onCharacterOpen: (Long) -> Unit,
     episodeDetails: List<EpisodeDetailEntity> = emptyList(),
     onOpenEpisodes: (() -> Unit)? = null,
+    onBackfill: (() -> Unit)? = null,
     onSaveMemo: (String?) -> Unit = {},
     linkedCrossMedia: List<com.animeow.app.data.local.SeriesLinkedCrossMediaEntry> = emptyList(),
     onOpenLegadoSync: (() -> Unit)? = null,
+    onOpenNovelia: ((String) -> Unit)? = null,
 ) {
     val density = LocalContentDensity.current
     val densityScale = density.scale
@@ -800,9 +843,11 @@ internal fun DetailModulesLayout(
                     onCharacterOpen,
                     episodeDetails,
                     onOpenEpisodes,
+                    onBackfill,
                     onSaveMemo,
                     linkedCrossMedia,
                     onOpenLegadoSync,
+                    onOpenNovelia,
                 )
               }
             }
@@ -849,9 +894,11 @@ internal fun DetailModulesLayout(
                   onCharacterOpen,
                 episodeDetails,
                 onOpenEpisodes,
+                onBackfill,
                 onSaveMemo,
                 linkedCrossMedia,
                 onOpenLegadoSync,
+                onOpenNovelia,
             )
           }
         }
@@ -880,9 +927,11 @@ private fun DetailModuleContent(
     onCharacterOpen: (Long) -> Unit,
     episodeDetails: List<EpisodeDetailEntity>,
     onOpenEpisodes: (() -> Unit)?,
+    onBackfill: (() -> Unit)?,
     onSaveMemo: (String?) -> Unit,
     linkedCrossMedia: List<com.animeow.app.data.local.SeriesLinkedCrossMediaEntry>,
     onOpenLegadoSync: (() -> Unit)? = null,
+    onOpenNovelia: ((String) -> Unit)? = null,
 ) {
     val motionLevel = LocalMotionLevel.current
     when (module) {
@@ -899,16 +948,22 @@ private fun DetailModuleContent(
         ) { Column {
             HeaderCard(anime, layout, onCoverClick)
             com.animeow.app.ui.playback.PlaybackEntryButton(anime)
-            com.animeow.app.ui.playback.WatchDiscussionEntryButton(anime)
-            com.animeow.app.ui.reader.BookReadingEntryButton(anime = anime, onOpenLegadoSync = onOpenLegadoSync)
+            com.animeow.app.ui.reader.BookReadingEntryButton(
+                anime = anime,
+                onOpenLegadoSync = onOpenLegadoSync,
+                onOpenNovelia = onOpenNovelia,
+            )
         } }
         DetailModule.PROGRESS -> {
-            val episodeEntry: (@Composable () -> Unit)? = onOpenEpisodes?.let { open ->
-                { EpisodeOverviewCard(episodeDetails, open, com.animeow.app.data.local.episodeUnitLabel(anime.subjectType)) }
+            val progressFooter: @Composable () -> Unit = {
+                onBackfill?.let { OutlinedButton(onClick = it) { Text("按日期补录") } }
+                onOpenEpisodes?.let { open ->
+                    EpisodeOverviewCard(episodeDetails, open, com.animeow.app.data.local.episodeUnitLabel(anime.subjectType))
+                }
             }
             if (layout in setOf(DetailLayout.DASHBOARD, DetailLayout.MINIMAL, DetailLayout.THEATER)) {
-                DistinctDetailProgress(anime, layout, onEditProgress, onCheckIn, episodeEntry)
-            } else ProgressCard(anime, onEditProgress, onCheckIn, episodeEntry)
+                DistinctDetailProgress(anime, layout, onEditProgress, onCheckIn, progressFooter)
+            } else ProgressCard(anime, onEditProgress, onCheckIn, progressFooter)
         }
         DetailModule.WATCH_DATES -> if (layout == DetailLayout.DASHBOARD) DashboardWatchDates(anime, onEditAnime)
             else DetailSurface(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large) {
@@ -1311,13 +1366,14 @@ private fun CharactersCard(
 }
 
 @Composable
-private fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: () -> Unit) {
+internal fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: () -> Unit) {
     if (com.animeow.app.ui.legacy.LocalFrontendMode.current == com.animeow.app.ui.theme.FrontendMode.LEGACY) {
         com.animeow.app.ui.legacy.LegacyAnimeHeader(anime, onCoverClick)
         return
     }
     val density = LocalContentDensity.current
     val densityScale = density.scale
+    val sharedOrigin = LocalAnimeSharedTransitionState.current?.originFor(anime.id)
     when (layout) {
         DetailLayout.MINIMAL -> { MinimalDetailHeader(anime, onCoverClick); return }
         DetailLayout.DASHBOARD -> { DashboardDetailHeader(anime, onCoverClick); return }
@@ -1332,29 +1388,34 @@ private fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: (
         ) {
             Column {
                 Box(
-                    Modifier.fillMaxWidth().then(if (anime.coverOrientation in listOf("portrait", "landscape")) Modifier.aspectRatio(com.animeow.app.data.local.coverAspectRatio(anime.coverOrientation, 2f / 3f)) else Modifier.height((270 * density.itemScale).dp)).background(MaterialTheme.colorScheme.primary),
+                    Modifier.fillMaxWidth().then(if (anime.coverOrientation in listOf("portrait", "landscape")) Modifier.aspectRatio(com.animeow.app.data.local.coverAspectRatio(anime.coverOrientation, 2f / 3f)) else Modifier.height((270 * density.itemScale).dp)).background(MaterialTheme.colorScheme.primaryContainer),
                     contentAlignment = Alignment.BottomStart,
                 ) {
-                    if (!anime.coverUrl.isNullOrBlank()) {
-                        AsyncImage(
-                            anime.coverUrl,
-                            anime.title,
-                            Modifier.fillMaxSize().clickable(
+                    AniMeowCoverImage(
+                        model = anime.coverUrl,
+                        contentDescription = anime.title,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .animeSharedCover(anime.id, sharedOrigin, MaterialTheme.shapes.extraLarge)
+                            .clickable(
+                                enabled = !anime.coverUrl.isNullOrBlank(),
                                 role = Role.Button,
                                 onClickLabel = "查看封面大图",
                                 onClick = onCoverClick,
                             ),
-                            contentScale = ContentScale.Crop,
-                        )
-                        Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Brush.verticalGradient(
-                            listOf(Color.Black.copy(alpha = 0.08f), Color.Black.copy(alpha = 0.8f)))))
-                    }
+                        placeholderTitle = anime.title,
+                        subjectType = anime.subjectType,
+                        contentScale = ContentScale.Crop,
+                    )
+                    Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Brush.verticalGradient(
+                        listOf(Color.Black.copy(alpha = 0.06f), Color.Black.copy(alpha = 0.35f), Color.Black.copy(alpha = 0.84f)))))
                     Column(
                         Modifier.padding((22 * densityScale).dp),
                         verticalArrangement = Arrangement.spacedBy((6 * densityScale).dp),
                     ) {
                         Text(
                             anime.title,
+                            modifier = Modifier.animeSharedTitle(anime.id, sharedOrigin),
                             style = MaterialTheme.typography.headlineMedium,
                             fontWeight = FontWeight.Bold,
                             color = Color.White,
@@ -1379,6 +1440,25 @@ private fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: (
         shape = if (minimal) MaterialTheme.shapes.medium else MaterialTheme.shapes.extraLarge,
         tonalElevation = if (minimal) 0.dp else 1.dp,
     ) {
+        val headerBaseColor = if (usePrimaryContainer) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
+        Box(Modifier.fillMaxWidth()) {
+            if (!minimal && !anime.coverUrl.isNullOrBlank()) {
+                AniMeowCoverImage(
+                    model = anime.coverUrl,
+                    contentDescription = null,
+                    modifier = Modifier.matchParentSize(),
+                    showPlaceholderLabel = false,
+                    contentScale = ContentScale.Crop,
+                    alpha = 0.14f,
+                )
+                Box(
+                    Modifier.matchParentSize().background(
+                        androidx.compose.ui.graphics.Brush.verticalGradient(
+                            listOf(Color.Transparent, headerBaseColor.copy(alpha = 0.86f)),
+                        ),
+                    ),
+                )
+            }
         if (isLandscape) {
             Column(
                 modifier = Modifier
@@ -1390,8 +1470,9 @@ private fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: (
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(16f / 9f)
+                        .animeSharedCover(anime.id, sharedOrigin, coverShape)
                         .clip(coverShape)
-                        .background(MaterialTheme.colorScheme.primary)
+                        .background(MaterialTheme.colorScheme.secondaryContainer)
                         .clickable(
                             enabled = !anime.coverUrl.isNullOrBlank(),
                             role = Role.Button,
@@ -1399,26 +1480,19 @@ private fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: (
                             onClick = onCoverClick,
                         ),
                 ) {
-                    if (!anime.coverUrl.isNullOrBlank()) {
-                        AsyncImage(
-                            model = anime.coverUrl,
-                            contentDescription = anime.title,
-                            modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Crop,
-                        )
-                    } else {
-                        Text(
-                            text = anime.title.take(2),
-                            modifier = Modifier.align(Alignment.BottomStart).padding(12.dp),
-                            color = MaterialTheme.colorScheme.onPrimary,
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
+                    AniMeowCoverImage(
+                        model = anime.coverUrl,
+                        contentDescription = anime.title,
+                        modifier = Modifier.fillMaxSize(),
+                        placeholderTitle = anime.title,
+                        subjectType = anime.subjectType,
+                        contentScale = ContentScale.Crop,
+                    )
                 }
                 Column(verticalArrangement = Arrangement.spacedBy((8 * densityScale).dp)) {
                     Text(
                         text = anime.title,
+                        modifier = Modifier.animeSharedTitle(anime.id, sharedOrigin),
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.Bold,
                         color = if (usePrimaryContainer) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
@@ -1458,8 +1532,9 @@ private fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: (
                             width = ((if (minimal) 76 else 104) * density.itemScale).dp,
                             height = (((if (minimal) 76 else 104) * density.itemScale) / com.animeow.app.data.local.coverAspectRatio(anime.coverOrientation, if (minimal) 76f / 108f else 104f / 148f)).dp,
                         )
+                        .animeSharedCover(anime.id, sharedOrigin, coverShape)
                         .clip(coverShape)
-                        .background(MaterialTheme.colorScheme.primary)
+                        .background(MaterialTheme.colorScheme.secondaryContainer)
                         .clickable(
                             enabled = !anime.coverUrl.isNullOrBlank(),
                             role = Role.Button,
@@ -1467,22 +1542,14 @@ private fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: (
                             onClick = onCoverClick,
                         ),
                 ) {
-                    if (!anime.coverUrl.isNullOrBlank()) {
-                        AsyncImage(
-                            model = anime.coverUrl,
-                            contentDescription = anime.title,
-                            modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Crop,
-                        )
-                    } else {
-                        Text(
-                            text = anime.title.take(2),
-                            modifier = Modifier.align(Alignment.BottomStart).padding(12.dp),
-                            color = MaterialTheme.colorScheme.onPrimary,
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
+                    AniMeowCoverImage(
+                        model = anime.coverUrl,
+                        contentDescription = anime.title,
+                        modifier = Modifier.fillMaxSize(),
+                        placeholderTitle = anime.title,
+                        subjectType = anime.subjectType,
+                        contentScale = ContentScale.Crop,
+                    )
                 }
                 Column(
                     modifier = Modifier.weight(1f),
@@ -1490,6 +1557,7 @@ private fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: (
                 ) {
                     Text(
                         text = anime.title,
+                        modifier = Modifier.animeSharedTitle(anime.id, sharedOrigin),
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.Bold,
                         color = if (usePrimaryContainer) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
@@ -1515,6 +1583,7 @@ private fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: (
                     }
                 }
             }
+        }
         }
     }
 }
@@ -1592,6 +1661,7 @@ internal fun ProgressEditDialog(
     onConfirm: (Int) -> Unit,
     numbering: com.animeow.app.data.bangumi.EpisodeNumbering? = null,
     onLaunchOverlay: (() -> Unit)? = null,
+    onBackfill: (() -> Unit)? = null,
 ) {
     // Freeze metadata for this edit session so a late network result cannot reinterpret typed digits.
     val editNumbering = remember(anime.id) { numbering?.takeIf { it.usesContinuousNumbering && it.totalEpisodes == anime.totalEpisodes } }
@@ -1651,6 +1721,9 @@ internal fun ProgressEditDialog(
                 )
                 if (useContinuousNumber && resolvedCount != null) {
                     Text("将保存为本季已看 $resolvedCount / ${anime.totalEpisodes} 集", style = MaterialTheme.typography.bodySmall)
+                }
+                if (onBackfill != null) {
+                    TextButton(onClick = onBackfill) { Text("按日期补录") }
                 }
                 if (onLaunchOverlay != null) {
                     TextButton(

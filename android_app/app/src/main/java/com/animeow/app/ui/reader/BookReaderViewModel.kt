@@ -2,20 +2,27 @@ package com.animeow.app.ui.reader
 
 import android.app.Application
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.animeow.app.data.fonts.AppFontStore
 import com.animeow.app.data.reader.BookBookmarkEntity
 import com.animeow.app.data.reader.BookReaderRepository
 import com.animeow.app.data.reader.LoadedReaderBook
+import com.animeow.app.data.reader.ReaderIndent
 import com.animeow.app.data.reader.ReaderPageMode
 import com.animeow.app.data.reader.ReaderPreferences
 import com.animeow.app.data.reader.ReaderSettings
 import com.animeow.app.data.reader.ReaderTheme
+import com.animeow.app.data.reader.ReaderTypeface
 import com.animeow.app.data.reader.ebook.EbookBlock
 import com.animeow.app.data.reader.ebook.EbookChapterRef
 import com.animeow.app.data.reader.ebook.EbookFormat
 import com.animeow.app.util.userSafeMessage
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +32,10 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 
 data class ReaderJumpPoint(
     val chapterIndex: Int,
@@ -42,6 +53,8 @@ data class BookReaderUiState(
     val chapters: List<EbookChapterRef> = emptyList(),
     val currentChapterIndex: Int = 0,
     val currentBlocks: List<EbookBlock> = emptyList(),
+    val neighboringChapters: Map<Int, List<EbookBlock>> = emptyMap(),
+    val unavailableChapters: Set<Int> = emptySet(),
     val currentBlockIndex: Int = 0,
     val scrollRequestToken: Int = 0,
     val requestedScrollBlockIndex: Int = 0,
@@ -50,6 +63,7 @@ data class BookReaderUiState(
     val legadoChapterTitle: String? = null,
     val undoJumpPoint: ReaderJumpPoint? = null,
     val toastMessage: String? = null,
+    val importingFont: Boolean = false,
 ) {
     val currentChapterTitle: String
         get() = chapters.getOrNull(currentChapterIndex)?.title ?: "正文"
@@ -58,7 +72,9 @@ data class BookReaderUiState(
 class BookReaderViewModel(
     application: Application,
     val animeId: Long,
+    private val volumeId: Long? = null,
 ) : AndroidViewModel(application) {
+    val canReplaceFile: Boolean get() = volumeId == null
     private val repository = BookReaderRepository(application)
     private val preferences = ReaderPreferences(application)
 
@@ -72,10 +88,14 @@ class BookReaderViewModel(
 
     private var loadedBook: LoadedReaderBook? = null
     private var saveJob: Job? = null
+    private var bookJob: Job? = null
+    private var chapterJob: Job? = null
+    private val preloadJobs = mutableMapOf<Int, Job>()
+    private val chapterReads = Mutex()
 
     init {
         viewModelScope.launch {
-            repository.observeBookmarks(animeId).collect { list ->
+            repository.observeBookmarks(animeId, volumeId).collect { list ->
                 _state.update { it.copy(bookmarks = list) }
             }
         }
@@ -83,20 +103,36 @@ class BookReaderViewModel(
     }
 
     fun loadBook(charsetOverride: String? = null) {
-        viewModelScope.launch {
-            _state.update { it.copy(loading = true, errorMessage = null, requiresFileRebind = false) }
+        bookJob?.cancel()
+        chapterJob?.cancel()
+        saveJob?.cancel()
+        cancelPreloads()
+        loadedBook = null
+        bookJob = viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    loading = true,
+                    chapterLoading = false,
+                    errorMessage = null,
+                    requiresFileRebind = false,
+                    neighboringChapters = emptyMap(),
+                    unavailableChapters = emptySet(),
+                    undoJumpPoint = null,
+                )
+            }
             runCatching {
-                val loaded = repository.loadReaderBook(animeId, charsetOverride)
-                loadedBook = loaded
+                val loaded = if (volumeId == null) repository.loadReaderBook(animeId, charsetOverride)
+                else repository.loadNoveliaBook(animeId, volumeId)
                 val targetChapter = loaded.state.chapterIndex.coerceIn(0, (loaded.catalog.chapters.size - 1).coerceAtLeast(0))
-                val blocks = repository.loadChapterBlocks(loaded, targetChapter)
+                val blocks = readChapterBlocks(loaded, targetChapter)
                 val targetBlock = loaded.state.blockIndex.coerceIn(0, (blocks.size - 1).coerceAtLeast(0))
+                loadedBook = loaded
                 _state.update { prev ->
                     prev.copy(
                         loading = false,
                         errorMessage = null,
                         requiresFileRebind = false,
-                        bookTitle = loaded.anime.title,
+                        bookTitle = if (volumeId == null) loaded.anime.title else loaded.state.localFileName ?: loaded.anime.title,
                         format = loaded.catalog.format,
                         detectedCharset = loaded.catalog.detectedCharset,
                         chapters = loaded.catalog.chapters,
@@ -109,14 +145,16 @@ class BookReaderViewModel(
                         legadoChapterTitle = loaded.state.legadoChapterTitle,
                     )
                 }
+                preloadNeighbors()
             }.onFailure { error ->
+                if (error is CancellationException) throw error
                 val msg = error.userSafeMessage("打开电子书失败，请检查文件是否仍在原位置")
                 val needsRebind = msg.contains("重新选择") || msg.contains("尚未为") || msg.contains("无法读取所选电子书")
                 _state.update {
                     it.copy(
                         loading = false,
                         errorMessage = msg,
-                        requiresFileRebind = needsRebind,
+                        requiresFileRebind = volumeId == null && needsRebind,
                     )
                 }
             }
@@ -150,36 +188,44 @@ class BookReaderViewModel(
         val loaded = loadedBook ?: return
         val chapters = loaded.catalog.chapters
         if (chapterIndex !in chapters.indices) return
+        chapterJob?.cancel()
+        val current = _state.value
         val previousPoint = if (recordUndo) {
-            ReaderJumpPoint(_state.value.currentChapterIndex, _state.value.currentBlockIndex)
+            ReaderJumpPoint(current.currentChapterIndex, current.currentBlockIndex)
         } else {
-            _state.value.undoJumpPoint
+            current.undoJumpPoint
         }
-        viewModelScope.launch {
+        val cached = current.blocksForChapter(chapterIndex)
+        if (cached == null) cancelPreloads()
+        chapterJob = viewModelScope.launch {
             _state.update { it.copy(chapterLoading = true) }
-            runCatching {
-                repository.loadChapterBlocks(loaded, chapterIndex)
-            }.onSuccess { blocks ->
-                val safeBlock = targetBlockIndex.coerceIn(0, (blocks.size - 1).coerceAtLeast(0))
-                _state.update { prev ->
-                    prev.copy(
-                        chapterLoading = false,
-                        currentChapterIndex = chapterIndex,
-                        currentBlocks = blocks,
-                        currentBlockIndex = safeBlock,
-                        requestedScrollBlockIndex = safeBlock,
-                        scrollRequestToken = prev.scrollRequestToken + 1,
-                        undoJumpPoint = previousPoint,
-                    )
-                }
-                persistPositionImmediate(chapterIndex, safeBlock, blocks.size)
-            }.onFailure { error ->
+            val blocks = try {
+                cached ?: readChapterBlocks(loaded, chapterIndex)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
                 _state.update {
                     it.copy(
                         chapterLoading = false,
                         toastMessage = error.userSafeMessage("读取章节失败"),
                     )
                 }
+                preloadNeighbors()
+                return@launch
+            }
+            val safeBlock = targetBlockIndex.coerceIn(0, (blocks.size - 1).coerceAtLeast(0))
+            _state.update { prev ->
+                prev.atChapter(chapterIndex, safeBlock, blocks).copy(
+                    chapterLoading = false,
+                    requestedScrollBlockIndex = safeBlock,
+                    scrollRequestToken = prev.scrollRequestToken + 1,
+                    undoJumpPoint = previousPoint,
+                )
+            }
+            preloadNeighbors()
+            saveJob?.cancel()
+            saveJob = viewModelScope.launch {
+                persistPositionImmediate(chapterIndex, safeBlock, blocks.size)
             }
         }
     }
@@ -218,21 +264,66 @@ class BookReaderViewModel(
         }
     }
 
-    fun onViewportBlockChanged(blockIndex: Int) {
+    fun onViewportPositionChanged(point: ReaderJumpPoint, scrollRequestToken: Int) {
         val current = _state.value
-        if (current.loading || current.chapterLoading || current.currentBlocks.isEmpty()) return
-        val safeBlock = blockIndex.coerceIn(0, current.currentBlocks.lastIndex)
-        if (safeBlock == current.currentBlockIndex) return
-        _state.update { it.copy(currentBlockIndex = safeBlock) }
-        schedulePositionSave(current.currentChapterIndex, safeBlock, current.currentBlocks.size)
+        if (current.loading || current.chapterLoading || current.scrollRequestToken != scrollRequestToken) return
+        val blocks = current.blocksForChapter(point.chapterIndex)?.takeIf { it.isNotEmpty() } ?: return
+        val safeBlock = point.blockIndex.coerceIn(0, blocks.lastIndex)
+        val crossedChapter = point.chapterIndex != current.currentChapterIndex
+        if (!crossedChapter && safeBlock == current.currentBlockIndex) return
+        _state.update { it.atChapter(point.chapterIndex, safeBlock, blocks) }
+        if (crossedChapter) preloadNeighbors()
+        schedulePositionSave(point.chapterIndex, safeBlock, blocks.size)
+    }
+
+    fun retryAdjacentChapter(index: Int) {
+        _state.update { it.copy(unavailableChapters = it.unavailableChapters - index) }
+        preloadNeighbors()
+    }
+
+    private suspend fun readChapterBlocks(loaded: LoadedReaderBook, index: Int): List<EbookBlock> =
+        // EPUB chapters can extract the same cached illustration.
+        chapterReads.withLock { repository.loadChapterBlocks(loaded, index) }
+
+    private fun cancelPreloads() {
+        val running = preloadJobs.values.toList()
+        preloadJobs.clear()
+        running.forEach(Job::cancel)
+    }
+
+    private fun preloadNeighbors() {
+        val loaded = loadedBook ?: return
+        val current = _state.value
+        val neighbors = readerNeighborIndexes(current.currentChapterIndex, current.chapters.size)
+        preloadJobs.keys.filterNot { it in neighbors }.forEach { preloadJobs.remove(it)?.cancel() }
+        for (index in neighbors) {
+            if (index in current.neighboringChapters || index in current.unavailableChapters || index in preloadJobs) continue
+            preloadJobs[index] = viewModelScope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    val blocks = readChapterBlocks(loaded, index)
+                    _state.update { it.copy(neighboringChapters = it.neighboringChapters + (index to blocks)) }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Log.w("BookReader", "Unable to preload chapter", error)
+                    _state.update { it.copy(unavailableChapters = it.unavailableChapters + index) }
+                } finally {
+                    if (preloadJobs[index] === coroutineContext[Job]) preloadJobs.remove(index)
+                }
+            }
+            preloadJobs.getValue(index).start()
+        }
     }
 
     fun flushProgressNow() {
         val current = _state.value
         if (current.loading || current.chapters.isEmpty()) return
         saveJob?.cancel()
-        viewModelScope.launch {
-            persistPositionImmediate(current.currentChapterIndex, current.currentBlockIndex, current.currentBlocks.size)
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            // The Activity can finish before Room completes the final position write.
+            withContext(NonCancellable) {
+                persistPositionImmediate(current.currentChapterIndex, current.currentBlockIndex, current.currentBlocks.size)
+            }
         }
     }
 
@@ -248,7 +339,7 @@ class BookReaderViewModel(
         }
         viewModelScope.launch {
             if (existing != null) {
-                repository.removeBookmark(existing.id)
+                repository.removeBookmark(existing.id, volumeId)
                 _state.update { it.copy(toastMessage = "已移除当前位置书签") }
             } else {
                 val block = current.currentBlocks.getOrNull(current.currentBlockIndex)
@@ -259,6 +350,7 @@ class BookReaderViewModel(
                 }
                 repository.addBookmark(
                     animeId = animeId,
+                    volumeId = volumeId,
                     chapterIndex = current.currentChapterIndex,
                     chapterTitle = current.currentChapterTitle,
                     blockIndex = current.currentBlockIndex,
@@ -271,7 +363,7 @@ class BookReaderViewModel(
     }
 
     fun removeBookmark(id: Long) {
-        viewModelScope.launch { repository.removeBookmark(id) }
+        viewModelScope.launch { repository.removeBookmark(id, volumeId) }
     }
 
     fun consumeToast() {
@@ -283,12 +375,53 @@ class BookReaderViewModel(
     }
 
     fun setTheme(theme: ReaderTheme) = preferences.update { it.copy(theme = theme) }
-    fun setPageMode(mode: ReaderPageMode) = preferences.update { it.copy(pageMode = mode) }
-    fun setFontSize(sizeSp: Int) = preferences.update { it.copy(fontSizeSp = sizeSp) }
+    fun toggleDayNight() = preferences.toggleDayNight()
+    fun setPageMode(mode: ReaderPageMode) {
+        if (settings.value.pageMode == mode) return
+        requestCurrentPosition()
+        preferences.update { it.copy(pageMode = mode) }
+    }
+    fun setTypeface(typeface: ReaderTypeface) = preferences.update { it.copy(typeface = typeface) }
+
+    fun selectImportedFont(id: String) =
+        preferences.update { it.copy(typeface = ReaderTypeface.CUSTOM, customFontId = id) }
+
+    fun importFont(uri: Uri) {
+        if (state.value.importingFont) return
+        _state.update { it.copy(importingFont = true) }
+        viewModelScope.launch {
+            try {
+                selectImportedFont(AppFontStore(getApplication()).import(uri).id)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _state.update { it.copy(toastMessage = error.userSafeMessage("无法导入字体")) }
+            } finally {
+                _state.update { it.copy(importingFont = false) }
+            }
+        }
+    }
+    fun setFontSize(sizeSp: Int) {
+        requestCurrentPosition()
+        preferences.update { it.copy(fontSizeSp = sizeSp) }
+    }
     fun setLineHeight(multiplier: Float) = preferences.update { it.copy(lineHeightMultiplier = multiplier) }
     fun setParagraphSpacing(dp: Int) = preferences.update { it.copy(paragraphSpacingDp = dp) }
     fun setHorizontalMargin(dp: Int) = preferences.update { it.copy(horizontalMarginDp = dp) }
-    fun setFirstLineIndent(enabled: Boolean) = preferences.update { it.copy(firstLineIndent = enabled) }
+    fun setIndent(indent: ReaderIndent) = preferences.update { it.copy(indent = indent) }
+
+    internal suspend fun collectIllustrations(onChapter: (String, List<EbookBlock.Illustration>) -> Unit) {
+        val loaded = checkNotNull(loadedBook)
+        if (loaded.catalog.format != EbookFormat.EPUB) return
+        for (chapter in loaded.catalog.chapters) {
+            val blocks = readChapterBlocks(loaded, chapter.index)
+            onChapter(chapter.title, blocks.filterIsInstance<EbookBlock.Illustration>())
+        }
+    }
+
+    private fun requestCurrentPosition() {
+        _state.update { it.copy(requestedScrollBlockIndex = it.currentBlockIndex, scrollRequestToken = it.scrollRequestToken + 1) }
+    }
     fun setVolumeKeyPaging(enabled: Boolean) = preferences.update { it.copy(volumeKeyPaging = enabled) }
     fun setKeepScreenOn(enabled: Boolean) = preferences.update { it.copy(keepScreenOn = enabled) }
     fun setAutoSyncProgress(enabled: Boolean) = preferences.update { it.copy(autoSyncChapterProgress = enabled) }
@@ -318,7 +451,12 @@ class BookReaderViewModel(
                 totalBlocksInChapter = totalBlocks,
                 autoSyncMainProgress = cfg.autoSyncChapterProgress,
                 autoCompleteLastChapter = cfg.autoCompleteOnLastChapter,
+                volumeId = volumeId,
             )
+        }.onFailure { error ->
+            if (error is CancellationException) throw error
+            Log.w("BookReader", "Unable to save reading position", error)
+            _state.update { it.copy(toastMessage = "阅读位置保存失败，请重试") }
         }
     }
 }

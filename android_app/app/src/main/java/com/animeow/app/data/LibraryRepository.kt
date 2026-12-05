@@ -16,6 +16,7 @@ import com.animeow.app.data.local.episodeDetailOrNull
 import com.animeow.app.data.local.isBookSubjectType
 import com.animeow.app.data.local.normalizeSubjectType
 import com.animeow.app.data.local.withNormalizedSubjectType
+import com.animeow.app.data.local.watchRecordDate
 import com.animeow.app.data.local.simplifyTagName
 import com.animeow.app.data.local.normalizeTagKey
 import com.animeow.app.data.bangumi.BangumiSyncQueue
@@ -28,8 +29,10 @@ import com.animeow.app.util.withDataTransferLock
 import com.animeow.app.data.remote.RemoteCatalogSource
 import kotlinx.coroutines.flow.Flow
 import java.time.Instant
+import java.time.LocalDate
 import java.time.LocalTime
 import com.animeow.app.data.diagnostics.OperationLogService
+import com.animeow.app.data.diagnostics.trackResult
 
 data class BatchTagDraft(val name: String, val color: Long)
 
@@ -1020,99 +1023,167 @@ class LibraryRepository(
         expectedProgress: Int? = null,
     ): ProgressChange? {
         var pendingBangumiSync = false
-        val change = database.withTransaction {
-            val anime = dao.getAnime(animeId) ?: return@withTransaction null
-            if (anime.deletedAt != null || (expectedProgress != null && anime.watchedEpisodes != expectedProgress)) return@withTransaction null
-            if (anime.totalEpisodes > 0 && anime.watchedEpisodes >= anime.totalEpisodes) {
-                return@withTransaction null
-            }
+        val change = operationLog.trackResult("观看进度", "增加观看进度", "保存记录", { if (it == null) "无变更" else "已保存" }) {
+            database.withTransaction {
+                val anime = dao.getAnime(animeId) ?: return@withTransaction null
+                if (anime.deletedAt != null || (expectedProgress != null && anime.watchedEpisodes != expectedProgress)) return@withTransaction null
+                if (anime.totalEpisodes > 0 && anime.watchedEpisodes >= anime.totalEpisodes) {
+                    return@withTransaction null
+                }
 
-            val current = anime.watchedEpisodes + 1
-            val reachedEnd = anime.totalEpisodes > 0 && current >= anime.totalEpisodes
-            val nextStatus = when {
-                autoCompleteStatus && reachedEnd -> completionStatus
-                anime.status.trim() in setOf("想看", "未看") -> "在看"
-                else -> anime.status
-            }
-            val nextStartDate = anime.watchStartDate?.takeIf(String::isNotBlank)
-                ?: java.time.LocalDate.now().toString().takeIf { anime.watchedEpisodes == 0 }
-            val nextFinishDate = if (autoCompleteStatus && reachedEnd) {
-                java.time.LocalDate.now().toString()
-            } else {
-                anime.watchFinishDate
-            }
-            val now = System.currentTimeMillis()
-            val nextStatusChangedAt = if (nextStatus != anime.status) now else anime.statusChangedAt
-            dao.updateAnime(
-                anime.copy(
-                    watchedEpisodes = current,
-                    status = nextStatus,
-                    statusChangedAt = nextStatusChangedAt,
-                    updatedAt = now,
-                    watchFinishDate = nextFinishDate,
-                    watchStartDate = nextStartDate,
-                ),
-            )
-            pendingBangumiSync = enqueueBangumiEpisodes(anime, add = setOf(current), remove = emptySet()) ||
-                pendingBangumiSync
-            if (nextStatus != anime.status) {
-                pendingBangumiSync = enqueueBangumiStatus(anime, nextStatus) || pendingBangumiSync
-            }
-            val watchRecordId = dao.insertWatchRecord(
-                WatchRecordEntity(
+                val current = anime.watchedEpisodes + 1
+                val reachedEnd = anime.totalEpisodes > 0 && current >= anime.totalEpisodes
+                val updated = advanceEpisodeProgress(anime, current, LocalDate.now(), autoCompleteStatus, completionStatus)
+                dao.updateAnime(updated)
+                pendingBangumiSync = enqueueEpisodeProgressChange(anime, updated)
+                val watchRecordId = dao.insertWatchRecord(
+                    WatchRecordEntity(
+                        animeId = animeId,
+                        episode = current,
+                        status = if (reachedEnd) "completed" else "watched",
+                        recordDate = java.time.OffsetDateTime.now().toString(),
+                    ),
+                )
+                ProgressChange(
                     animeId = animeId,
-                    episode = current,
-                    status = if (reachedEnd) "completed" else "watched",
-                    recordDate = java.time.OffsetDateTime.now().toString(),
-                ),
-            )
-            ProgressChange(
-                animeId = animeId,
-                previous = anime.watchedEpisodes,
-                current = current,
-                previousStatus = anime.status,
-                currentStatus = nextStatus,
-                previousFinishDate = anime.watchFinishDate,
-                currentFinishDate = nextFinishDate,
-                watchRecordId = watchRecordId,
-                previousStartDate = anime.watchStartDate,
-                currentStartDate = nextStartDate,
-                previousStatusChangedAt = anime.statusChangedAt,
-                currentStatusChangedAt = nextStatusChangedAt,
-            )
+                    previous = anime.watchedEpisodes,
+                    current = current,
+                    previousStatus = anime.status,
+                    currentStatus = updated.status,
+                    previousFinishDate = anime.watchFinishDate,
+                    currentFinishDate = updated.watchFinishDate,
+                    watchRecordId = watchRecordId,
+                    previousStartDate = anime.watchStartDate,
+                    currentStartDate = updated.watchStartDate,
+                    previousStatusChangedAt = anime.statusChangedAt,
+                    currentStatusChangedAt = updated.statusChangedAt,
+                )
+            }
         }
         if (pendingBangumiSync) bangumiSync?.schedulePending()
         return change
     }
 
+    internal suspend fun backfillWatchRecords(
+        animeId: Long,
+        date: LocalDate,
+        first: Int,
+        last: Int,
+        autoCompleteStatus: Boolean,
+        completionStatus: String,
+    ): EpisodeBackfill? {
+        var pendingBangumiSync = false
+        val change = operationLog.trackResult("观看进度", "补录观看记录", "保存记录", { if (it == null) "无变更" else "已保存" }) {
+            require(!date.isAfter(LocalDate.now()))
+            database.withTransaction {
+                val anime = checkNotNull(dao.getAnime(animeId)?.takeIf { it.deletedAt == null && !it.subjectType.isBookSubjectType() })
+                require(validEpisodeBackfill(first, last, anime.totalEpisodes))
+                val existing = dao.getWatchRecordsForAnime(animeId)
+                val records = missingEpisodeRecords(anime, date, first..last, existing)
+                if (records.isEmpty()) return@withTransaction null
+                val updated = if (first.toLong() <= anime.watchedEpisodes.toLong() + 1 && last > anime.watchedEpisodes) {
+                    advanceEpisodeProgress(anime, last, date, autoCompleteStatus, completionStatus)
+                } else anime
+                if (updated != anime) {
+                    dao.updateAnime(updated)
+                    pendingBangumiSync = enqueueEpisodeProgressChange(anime, updated)
+                }
+                val identifiedRecords = records.map { it.copy(recordSyncId = java.util.UUID.randomUUID().toString()) }
+                val ids = dao.insertNewWatchRecords(identifiedRecords)
+                EpisodeBackfill(anime, updated, identifiedRecords.zip(ids) { record, id -> record.copy(id = id) })
+            }
+        }
+        if (pendingBangumiSync) bangumiSync?.schedulePending()
+        return change
+    }
+
+    internal suspend fun undoEpisodeBackfill(change: EpisodeBackfill): Boolean {
+        var pendingBangumiSync = false
+        val undone = operationLog.trackResult("观看进度", "撤销补录", "保存记录", { if (it) "已撤销" else "记录已变化" }) {
+            database.withTransaction {
+                val current = dao.getAnime(change.before.id) ?: return@withTransaction false
+                if (current.deletedAt != null) return@withTransaction false
+                val existing = dao.getWatchRecordsForAnime(current.id).associateBy { it.id }
+                if (change.records.any { existing[it.id] != it }) return@withTransaction false
+                if (change.after != change.before) {
+                    if (current != change.after) return@withTransaction false
+                    val restored = change.before.copy(updatedAt = System.currentTimeMillis())
+                    dao.updateAnime(restored)
+                    pendingBangumiSync = enqueueEpisodeProgressChange(current, restored)
+                }
+                dao.deleteWatchRecords(change.records.map { it.id })
+                true
+            }
+        }
+        if (pendingBangumiSync) bangumiSync?.schedulePending()
+        return undone
+    }
+
+    private suspend fun enqueueEpisodeProgressChange(before: AnimeEntity, after: AnimeEntity): Boolean {
+        val episodes = if (after.watchedEpisodes > before.watchedEpisodes) {
+            enqueueBangumiEpisodes(before, add = ((before.watchedEpisodes + 1)..after.watchedEpisodes).toSet(), remove = emptySet())
+        } else {
+            enqueueBangumiEpisodes(before, add = emptySet(), remove = ((after.watchedEpisodes + 1)..before.watchedEpisodes).toSet())
+        }
+        val status = if (after.watchedEpisodes < before.watchedEpisodes && after.status.trim() in setOf("想看", "未看")) "想看" else after.status
+        val statusQueued = before.status != after.status && enqueueBangumiStatus(before, status)
+        return episodes || statusQueued
+    }
+
     suspend fun restoreProgress(change: ProgressChange, syncBangumi: Boolean = false): Boolean {
         var pendingBangumiSync = false
-        val restored = database.withTransaction {
-            val anime = dao.getAnime(change.animeId) ?: return@withTransaction false
-            if (anime.watchedEpisodes != change.current || anime.status != change.currentStatus ||
-                anime.statusChangedAt != change.currentStatusChangedAt) return@withTransaction false
-            dao.updateAnime(
-                anime.copy(
-                    watchedEpisodes = change.previous,
-                    status = change.previousStatus ?: anime.status,
-                    statusChangedAt = change.previousStatusChangedAt,
-                    watchFinishDate = change.previousFinishDate,
-                    watchStartDate = if (anime.watchStartDate == change.currentStartDate) change.previousStartDate else anime.watchStartDate,
-                ),
-            )
-            change.watchRecordId?.let { dao.deleteWatchRecord(it) }
-            val startedWatching = change.previousStatus?.trim() in setOf("想看", "未看") && change.currentStatus == "在看"
-            if (syncBangumi || startedWatching) {
-                pendingBangumiSync = enqueueBangumiEpisodes(anime, add = emptySet(), remove = setOf(change.current))
-                if (change.previousStatus != null && change.previousStatus != change.currentStatus) {
-                    val previousStatus = if (change.previousStatus.trim() in setOf("想看", "未看")) "想看" else change.previousStatus
-                    pendingBangumiSync = enqueueBangumiStatus(anime, previousStatus) || pendingBangumiSync
+        val restored = operationLog.trackResult("观看进度", "撤销观看进度", "保存记录", { if (it) "已撤销" else "记录已变化" }) {
+            database.withTransaction {
+                val anime = dao.getAnime(change.animeId) ?: return@withTransaction false
+                if (anime.watchedEpisodes != change.current || anime.status != change.currentStatus ||
+                    anime.statusChangedAt != change.currentStatusChangedAt) return@withTransaction false
+                dao.updateAnime(
+                    anime.copy(
+                        watchedEpisodes = change.previous,
+                        status = change.previousStatus ?: anime.status,
+                        statusChangedAt = change.previousStatusChangedAt,
+                        watchFinishDate = change.previousFinishDate,
+                        watchStartDate = if (anime.watchStartDate == change.currentStartDate) change.previousStartDate else anime.watchStartDate,
+                    ),
+                )
+                change.watchRecordId?.let { dao.deleteWatchRecord(it) }
+                val startedWatching = change.previousStatus?.trim() in setOf("想看", "未看") && change.currentStatus == "在看"
+                if (syncBangumi || startedWatching) {
+                    pendingBangumiSync = enqueueBangumiEpisodes(anime, add = emptySet(), remove = setOf(change.current))
+                    if (change.previousStatus != null && change.previousStatus != change.currentStatus) {
+                        val previousStatus = if (change.previousStatus.trim() in setOf("想看", "未看")) "想看" else change.previousStatus
+                        pendingBangumiSync = enqueueBangumiStatus(anime, previousStatus) || pendingBangumiSync
+                    }
                 }
+                true
             }
-            true
         }
         if (pendingBangumiSync) bangumiSync?.schedulePending()
         return restored
+    }
+
+    internal suspend fun changeWatchRecordDate(expected: WatchRecordEntity, date: LocalDate) {
+        operationLog.trackResult("观看进度", "修改观看日期", "保存记录", { if (it) "已保存" else "无变更" }) {
+            require(!date.isAfter(LocalDate.now())) { "观看日期不能晚于今天" }
+            database.withTransaction {
+                val anime = dao.getAnime(expected.animeId)
+                check(anime != null && anime.deletedAt == null && !anime.subjectType.isBookSubjectType()) { "作品已被移除" }
+                val records = dao.getWatchRecordsForAnime(expected.animeId)
+                val record = records.firstOrNull { it.id == expected.id }
+                check(record != null && record == expected) { "观看记录已变更，请重新选择" }
+                if (record.recordDate?.trim()?.take(10) == date.toString()) return@withTransaction false
+                check(records.none { it.id != record.id && it.episode == record.episode && watchRecordDate(it.recordDate) == date }) {
+                    "所选日期已有这一集的观看记录"
+                }
+                val editedAt = maxOf(System.currentTimeMillis(), (record.recordDateEditedAt ?: 0).coerceAtMost(Long.MAX_VALUE - 1) + 1)
+                check(dao.updateWatchRecord(record.copy(
+                    recordDate = date.toString(),
+                    originalRecordDate = record.originalRecordDate ?: record.recordDate,
+                    recordDateEditedAt = editedAt,
+                )) == 1) { "观看记录已变更，请重新选择" }
+                true
+            }
+        }
     }
 
     suspend fun deleteWatchRecord(recordId: Long) {
@@ -1121,16 +1192,21 @@ class LibraryRepository(
     }
 
     suspend fun updateSelectedEpisodeProgress(animeIds: Set<Long>, progress: Int): Int {
-        require(progress >= 0) { "请输入有效的已看集数" }
-        return database.withTransaction {
-            val rows = animeIds.toList().chunked(500).flatMap { dao.getAnimes(it) }
-            updateEpisodeCounts(rows, progress)
+        return operationLog.trackResult("观看进度", "批量修改观看进度", "保存记录", { if (it > 0) "已保存" else "无变更" }) {
+            require(progress >= 0) { "请输入有效的已看集数" }
+            database.withTransaction {
+                val rows = animeIds.toList().chunked(500).flatMap { dao.getAnimes(it) }
+                updateEpisodeCounts(rows, progress)
+            }
         }
     }
 
-    suspend fun resetUnwatchedEpisodeProgress(): Int = database.withTransaction {
-        updateEpisodeCounts(dao.getUnwatchedAnimesWithProgress(), 0)
-    }
+    suspend fun resetUnwatchedEpisodeProgress(): Int =
+        operationLog.trackResult("观看进度", "归零未看进度", "保存记录", { if (it > 0) "已保存" else "无变更" }) {
+            database.withTransaction {
+                updateEpisodeCounts(dao.getUnwatchedAnimesWithProgress(), 0)
+            }
+        }
 
     suspend fun previewBatchEpisodeProgress(animeIds: Set<Long>?, progress: Int): BatchEpisodeProgress = database.withTransaction {
         val rows = if (animeIds == null) dao.getUnwatchedAnimesWithProgress()
@@ -1138,26 +1214,32 @@ class LibraryRepository(
         previewEpisodeProgress(rows, if (animeIds == null) 0 else progress)
     }
 
-    suspend fun applyBatchEpisodeProgress(preview: BatchEpisodeProgress): Long = database.withTransaction {
-        // Validate the whole preview before writing so a stale confirmation cannot partly apply.
-        for (edit in preview.edits) {
-            check(dao.getAnime(edit.before.id) == edit.before) { "作品已发生变化，请重新打开预览后保存" }
+    suspend fun applyBatchEpisodeProgress(preview: BatchEpisodeProgress): Long =
+        operationLog.trackResult("观看进度", "批量保存观看进度", "保存记录", { "已保存" }) {
+            database.withTransaction {
+                // Validate the whole preview before writing so a stale confirmation cannot partly apply.
+                for (edit in preview.edits) {
+                    check(dao.getAnime(edit.before.id) == edit.before) { "作品已发生变化，请重新打开预览后保存" }
+                }
+                val appliedAt = System.currentTimeMillis()
+                preview.edits.forEach { dao.updateAnimeProgress(it.before.id, it.progress, appliedAt) }
+                appliedAt
+            }
         }
-        val appliedAt = System.currentTimeMillis()
-        preview.edits.forEach { dao.updateAnimeProgress(it.before.id, it.progress, appliedAt) }
-        appliedAt
-    }
 
-    suspend fun undoBatchEpisodeProgress(change: BatchEpisodeProgress, appliedAt: Long): Int = database.withTransaction {
-        var restored = 0
-        for (edit in change.edits) {
-            val applied = edit.before.copy(watchedEpisodes = edit.progress, updatedAt = appliedAt)
-            if (dao.getAnime(edit.before.id) != applied) continue
-            dao.updateAnimeProgress(edit.before.id, edit.before.watchedEpisodes)
-            restored++
+    suspend fun undoBatchEpisodeProgress(change: BatchEpisodeProgress, appliedAt: Long): Int =
+        operationLog.trackResult("观看进度", "撤销批量观看进度", "保存记录", { if (it > 0) "已撤销" else "记录已变化" }) {
+            database.withTransaction {
+                var restored = 0
+                for (edit in change.edits) {
+                    val applied = edit.before.copy(watchedEpisodes = edit.progress, updatedAt = appliedAt)
+                    if (dao.getAnime(edit.before.id) != applied) continue
+                    dao.updateAnimeProgress(edit.before.id, edit.before.watchedEpisodes)
+                    restored++
+                }
+                restored
+            }
         }
-        restored
-    }
 
     // Explicit corrections are local and retain past watch records and other fields.
     private suspend fun updateEpisodeCounts(rows: List<AnimeEntity>, progress: Int): Int {
@@ -1168,22 +1250,25 @@ class LibraryRepository(
 
     suspend fun setProgress(animeId: Long, progress: Int) {
         var pendingBangumiSync = false
-        database.withTransaction {
-            val anime = dao.getAnime(animeId) ?: return@withTransaction
-            val bounded = progress.coerceAtLeast(0).let { value ->
-                if (anime.totalEpisodes > 0) value.coerceAtMost(anime.totalEpisodes) else value
-            }
-            val updated = normalizeCompletionProgress(
-                anime.copy(watchedEpisodes = bounded, updatedAt = System.currentTimeMillis()),
-            )
-            dao.updateAnime(updated)
-            // 直接设置进度：把前后差集上报为「看过 / 取消」
-            val before = anime.watchedEpisodes
-            val after = updated.watchedEpisodes
-            pendingBangumiSync = when {
-                after > before -> enqueueBangumiEpisodes(anime, add = ((before + 1)..after).toSet(), remove = emptySet())
-                after < before -> enqueueBangumiEpisodes(anime, add = emptySet(), remove = ((after + 1)..before).toSet())
-                else -> false
+        operationLog.trackResult("观看进度", "修改观看进度", "保存记录", { if (it) "已保存" else "找不到记录" }) {
+            database.withTransaction {
+                val anime = dao.getAnime(animeId) ?: return@withTransaction false
+                val bounded = progress.coerceAtLeast(0).let { value ->
+                    if (anime.totalEpisodes > 0) value.coerceAtMost(anime.totalEpisodes) else value
+                }
+                val updated = normalizeCompletionProgress(
+                    anime.copy(watchedEpisodes = bounded, updatedAt = System.currentTimeMillis()),
+                )
+                dao.updateAnime(updated)
+                // 直接设置进度：把前后差集上报为「看过 / 取消」
+                val before = anime.watchedEpisodes
+                val after = updated.watchedEpisodes
+                pendingBangumiSync = when {
+                    after > before -> enqueueBangumiEpisodes(anime, add = ((before + 1)..after).toSet(), remove = emptySet())
+                    after < before -> enqueueBangumiEpisodes(anime, add = emptySet(), remove = ((after + 1)..before).toSet())
+                    else -> false
+                }
+                true
             }
         }
         if (pendingBangumiSync) bangumiSync?.schedulePending()

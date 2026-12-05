@@ -6,13 +6,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
@@ -35,6 +40,7 @@ internal fun ExpandableTags(
     workId: Long? = null,
 ) {
     var expanded by rememberSaveable(workId) { mutableStateOf(false) }
+    var query by rememberSaveable(workId) { mutableStateOf("") }
     if (tags.isEmpty()) {
         Text("还没有标签", color = MaterialTheme.colorScheme.onSurfaceVariant)
         return
@@ -60,7 +66,26 @@ internal fun ExpandableTags(
             transitionSpec = { motionFadeThroughSpec(motionLevel, 180, 130) },
             label = "expandable_tags",
         ) { isExpanded ->
-            if (isExpanded) FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (isExpanded && tags.size > 24) {
+                val shownTags = remember(tags, query) {
+                    tags.filter { it.name.contains(query.trim(), ignoreCase = true) }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), label = { Text("搜索标签") }, singleLine = true)
+                    if (shownTags.isEmpty()) {
+                        Text("没有匹配的标签")
+                    } else {
+                        LazyVerticalGrid(
+                            columns = GridCells.Adaptive(132.dp),
+                            modifier = Modifier.fillMaxWidth().height(264.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            items(shownTags, key = { it.id }) { tag -> chip(tag) }
+                        }
+                    }
+                }
+            } else if (isExpanded) FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 tags.forEach { tag -> key(tag.id) { chip(tag) } }
             } else LazyRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(tags, key = { it.id }) { tag -> chip(tag) }

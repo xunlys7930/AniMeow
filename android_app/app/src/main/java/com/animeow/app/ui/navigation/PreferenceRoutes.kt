@@ -8,6 +8,7 @@ import com.animeow.app.ui.importer.SpreadsheetTransferScreen
 import com.animeow.app.ui.preferences.CustomizationScreen
 import com.animeow.app.ui.preferences.BrandingScreen
 import com.animeow.app.ui.reader.LegadoSyncScreen
+import com.animeow.app.ui.reader.NoveliaScreen
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavHostController
 import com.animeow.app.ui.navigation.appComposable as composable
@@ -27,6 +28,15 @@ internal fun NavGraphBuilder.preferenceRoutes(navController: NavHostController) 
     }
     composable(LEGADO_SYNC_ROUTE) {
         LegadoSyncScreen(onBack = navController::navigateUp)
+    }
+    composable(
+        route = NOVELIA_ROUTE_PATTERN,
+        arguments = listOf(
+            navArgument("query") { type = NavType.StringType; defaultValue = "" },
+            navArgument("bookId") { type = NavType.LongType; defaultValue = 0L },
+        ),
+    ) {
+        NoveliaScreen(onBack = navController::navigateUp)
     }
     composable(
         route = CUSTOMIZATION_ROUTE_PATTERN,

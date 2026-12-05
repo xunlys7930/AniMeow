@@ -6,7 +6,11 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -17,6 +21,9 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,10 +71,18 @@ internal fun rememberCacheAction(model: PlaybackViewModel): (List<PlaybackEpisod
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PlaybackDownloadLibrary(model: PlaybackViewModel, onBack: () -> Unit) {
-    PlaybackDisclaimer("downloads")
     val state by model.state.collectAsStateWithLifecycle()
     ObservePlaybackDownloads(model, state.loaded)
-    Scaffold(topBar = {
+    PlaybackVisualTheme(state.settings.visualStyle) {
+        PlaybackDisclaimer("downloads")
+        PlaybackDownloadScaffold(state, model, onBack)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PlaybackDownloadScaffold(state: PlaybackUiState, model: PlaybackViewModel, onBack: () -> Unit) {
+    Scaffold(containerColor = playbackTokens().colors.background, topBar = {
         TopAppBar(
             title = { Text("下载管理") },
             navigationIcon = {
@@ -85,6 +100,7 @@ internal fun PlaybackDownloadLibrary(model: PlaybackViewModel, onBack: () -> Uni
 @Composable
 internal fun PlaybackDownloadPanel(state: PlaybackUiState, model: PlaybackViewModel, modifier: Modifier, library: Boolean = false, onBack: (() -> Unit)? = null) {
     val context = LocalContext.current
+    val tokens = playbackTokens()
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val completed = tab == 1
     var cleanup by rememberSaveable { mutableStateOf(false) }
@@ -103,18 +119,7 @@ internal fun PlaybackDownloadPanel(state: PlaybackUiState, model: PlaybackViewMo
                 Text(if (group != null) "作品任务" else if (library) "空间与任务" else "下载管理", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                 TextButton(onClick = { settings = true }) { Text("设置与空间") }
             }
-            Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
-                Row(Modifier.padding(14.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("视频占用", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(playbackSize(state.downloads.sumOf { it.bytes }), style = MaterialTheme.typography.titleMedium)
-                    }
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("设备可用", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(if (state.availableBytes > 0) playbackSize(state.availableBytes) else "未知", style = MaterialTheme.typography.titleMedium)
-                    }
-                }
-            }
+            PlaybackStorageCard(state)
             if (group != null) TextButton(onClick = { group = null }) { Text("返回全部作品") }
             PrimaryTabRow(tab) {
                 Tab(tab == 0, { tab = 0; cleanup = false }, text = { Text("下载中") })
@@ -146,7 +151,7 @@ internal fun PlaybackDownloadPanel(state: PlaybackUiState, model: PlaybackViewMo
                     TextButton(onClick = { deleting = chosen }, enabled = chosen.isNotEmpty()) { Text("清理 ${chosen.size} 集 · ${playbackSize(chosen.sumOf { it.bytes })}") }
                 }
             }
-            if (visible.isEmpty()) Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+            if (visible.isEmpty()) Surface(Modifier.fillMaxWidth(), shape = tokens.card, color = tokens.colors.surface, border = BorderStroke(1.dp, tokens.edge)) {
                 Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     AppIcon(if (tab == 2) AppIcons.CheckCircle else AppIcons.Download, null, Modifier.size(32.dp), tint = MaterialTheme.colorScheme.primary)
                     Text(when { tab == 2 -> "没有失败的下载任务"; completed -> "还没有已完成下载"; state.downloads.isEmpty() -> "还没有下载内容"; else -> "没有进行中的下载任务" }, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
@@ -163,7 +168,7 @@ internal fun PlaybackDownloadPanel(state: PlaybackUiState, model: PlaybackViewMo
         }
         if (library && group == null && !cleanup) {
             items(visible.groupBy { it.info.workKey }.toList(), key = { it.first }) { (key, rows) ->
-                Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                Surface(Modifier.fillMaxWidth(), shape = tokens.card, color = tokens.colors.surface, border = BorderStroke(1.dp, tokens.edge)) {
                     Column(Modifier.clickable { group = key }.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(rows.first().info.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         Text("${rows.size} 集 · ${playbackSize(rows.sumOf { it.bytes })}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -182,30 +187,31 @@ internal fun PlaybackDownloadPanel(state: PlaybackUiState, model: PlaybackViewMo
                 TextButton(onClick = { deleting = visible.filter { it.state != Download.STATE_REMOVING } }) { Text(if (completed) "删除这 ${visible.size} 集下载" else "取消这 ${visible.size} 个任务") }
             }
             items(visible, key = { it.id }) { row ->
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (cleanup) Row(Modifier.fillMaxWidth().semantics { contentDescription = "清理下载：${row.info.title}，${row.info.episode.label}，${playbackSize(row.bytes)}" }
-                        .toggleable(row.id in selected, role = androidx.compose.ui.semantics.Role.Checkbox, onValueChange = {
-                        selected = if (row.id in selected) selected - row.id else selected + row.id
-                    }), verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(row.id in selected, null)
-                        Text(row.info.title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                    }
-                    Text("${row.info.episode.label} · ${row.info.lineName}", style = MaterialTheme.typography.titleMedium)
-                    Text(if (row.state == Download.STATE_COMPLETED) "已下载" else row.status, color = if (row.state == Download.STATE_FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text("${playbackSize(row.bytes)}${if (row.total > 0) " / ${playbackSize(row.total)}" else " · 总大小未知"}${if (row.bytesPerSecond > 0 && row.state == Download.STATE_DOWNLOADING) " · ${playbackSize(row.bytesPerSecond)}/s" else ""}", style = MaterialTheme.typography.bodySmall)
-                    if (row.percent >= 0 && row.state == Download.STATE_DOWNLOADING && row.total > 0) LinearProgressIndicator(progress = { (row.percent / 100).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
-                    if (!cleanup) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        when (row.state) {
-                            Download.STATE_COMPLETED -> TextButton(onClick = {
-                                if (library) context.startActivity(PlaybackActivity.intent(context, row.info.animeId).putExtra("downloadId", row.id)) else model.openDownload(row)
-                            }) { Text("离线播放") }
-                            Download.STATE_STOPPED -> TextButton(onClick = { model.resumeDownload(row) }) { Text("继续") }
-                            Download.STATE_FAILED -> TextButton(onClick = { model.retryDownload(row) }, enabled = !state.downloadBusy) { Text("重新解析并重试") }
-                            Download.STATE_QUEUED, Download.STATE_DOWNLOADING -> TextButton(onClick = { model.pauseDownload(row) }) { Text("暂停") }
+                Surface(Modifier.fillMaxWidth(), shape = tokens.card, color = tokens.colors.surface, border = BorderStroke(1.dp, tokens.edge)) {
+                    Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        if (cleanup) Row(Modifier.fillMaxWidth().semantics { contentDescription = "清理下载：${row.info.title}，${row.info.episode.label}，${playbackSize(row.bytes)}" }
+                            .toggleable(row.id in selected, role = androidx.compose.ui.semantics.Role.Checkbox, onValueChange = {
+                            selected = if (row.id in selected) selected - row.id else selected + row.id
+                        }), verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(row.id in selected, null)
+                            Text(row.info.title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
                         }
-                        TextButton(onClick = { deleting = listOf(row) }, enabled = !state.downloadBusy && row.state != Download.STATE_REMOVING) { Text(if (row.state == Download.STATE_COMPLETED) "删除下载" else "取消任务") }
+                        Text("${row.info.episode.label} · ${row.info.lineName}", style = MaterialTheme.typography.titleMedium)
+                        Text(if (row.state == Download.STATE_COMPLETED) "已下载" else row.status, color = if (row.state == Download.STATE_FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("${playbackSize(row.bytes)}${if (row.total > 0) " / ${playbackSize(row.total)}" else " · 总大小未知"}${if (row.bytesPerSecond > 0 && row.state == Download.STATE_DOWNLOADING) " · ${playbackSize(row.bytesPerSecond)}/s" else ""}", style = MaterialTheme.typography.bodySmall)
+                        if (row.percent >= 0 && row.state == Download.STATE_DOWNLOADING && row.total > 0) LinearProgressIndicator(progress = { (row.percent / 100).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+                        if (!cleanup) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            when (row.state) {
+                                Download.STATE_COMPLETED -> TextButton(onClick = {
+                                    if (library) context.startActivity(PlaybackActivity.intent(context, row.info.animeId).putExtra("downloadId", row.id)) else model.openDownload(row)
+                                }) { Text("离线播放") }
+                                Download.STATE_STOPPED -> TextButton(onClick = { model.resumeDownload(row) }) { Text("继续") }
+                                Download.STATE_FAILED -> TextButton(onClick = { model.retryDownload(row) }, enabled = !state.downloadBusy) { Text("重新解析并重试") }
+                                Download.STATE_QUEUED, Download.STATE_DOWNLOADING -> TextButton(onClick = { model.pauseDownload(row) }) { Text("暂停") }
+                            }
+                            TextButton(onClick = { deleting = listOf(row) }, enabled = !state.downloadBusy && row.state != Download.STATE_REMOVING) { Text(if (row.state == Download.STATE_COMPLETED) "删除下载" else "取消任务") }
+                        }
                     }
-                    HorizontalDivider()
                 }
             }
         }
@@ -224,9 +230,7 @@ internal fun PlaybackDownloadPanel(state: PlaybackUiState, model: PlaybackViewMo
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("仅不计费网络下载", Modifier.weight(1f)); Switch(state.wifiOnly, { if (!it) { settings = false; mobileNetwork = true } else model.wifiOnly(true) })
             }
-            Text("下载视频 ${playbackSize(state.downloads.sumOf { it.bytes })}")
-            Text("播放缓冲 ${playbackSize(state.bufferedBytes)}")
-            Text("设备可用 ${if (state.availableBytes > 0) playbackSize(state.availableBytes) else "未知"}")
+            PlaybackStorageCard(state)
             TextButton(onClick = model::clearBuffer) { Text("清理播放缓冲") }
             Text("清缓冲保留已下载视频；下载视频不进入资料库备份。", style = MaterialTheme.typography.bodySmall)
         }
@@ -244,6 +248,41 @@ internal fun PlaybackDownloadPanel(state: PlaybackUiState, model: PlaybackViewMo
             } }
         }
     }, confirmButton = { TextButton(onClick = { showResults = false }) { Text("关闭") } })
+}
+
+@Composable
+internal fun PlaybackStorageCard(state: PlaybackUiState) {
+    val tokens = playbackTokens()
+    val values = state.storageDownloadedBytes?.let { listOf(it, state.bufferedBytes, state.availableBytes) }
+    val shades = listOf(tokens.colors.primary, tokens.colors.onSurfaceVariant, tokens.colors.surfaceContainerHigh)
+    val labels = listOf("下载视频", "播放缓冲", "设备可用")
+    val fractions = playbackStorageFractions(values)
+    Surface(Modifier.fillMaxWidth(), shape = tokens.card, color = tokens.colors.surface, border = BorderStroke(1.dp, tokens.edge)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (fractions != null) Canvas(Modifier.fillMaxWidth().height(8.dp).clip(CircleShape)) {
+                var offset = 0f
+                fractions.forEachIndexed { index, fraction ->
+                    val width = size.width * fraction
+                    if (width > 0f) drawRect(shades[index], topLeft = Offset(offset, 0f), size = Size(width, size.height))
+                    offset += width
+                }
+            }
+            labels.forEachIndexed { index, label ->
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.size(8.dp).background(shades[index], CircleShape))
+                    Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
+                    Text(values?.get(index)?.takeIf { it >= 0 }?.let(::playbackSize) ?: "未知",
+                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = PlaybackTabularNumbers))
+                }
+            }
+        }
+    }
+}
+
+internal fun playbackStorageFractions(bytes: List<Long>?): List<Float>? {
+    if (bytes == null || bytes.any { it < 0L }) return null
+    val total = bytes.sumOf { it.toDouble() }
+    return if (total > 0.0) bytes.map { (it / total).toFloat() } else null
 }
 
 internal fun visibleDownloads(rows: List<PlaybackDownloadRow>, tab: Int, group: String?, cleanup: Boolean): List<PlaybackDownloadRow> {

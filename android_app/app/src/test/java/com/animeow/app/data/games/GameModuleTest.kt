@@ -1,5 +1,6 @@
 package com.animeow.app.data.games
 
+import com.animeow.app.data.local.dropWatchDateEditColumnsForLegacyFixture
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import com.animeow.app.data.backup.NativeBackupMerger
@@ -86,6 +87,7 @@ class GameModuleTest {
             val id = db.gameDao().insert(GameEntity(title = "保留记录", bangumiId = 16640, playMinutes = 123))
             db.openHelper.writableDatabase.apply {
                 execSQL("DROP INDEX index_games_vndbId")
+                dropWatchDateEditColumnsForLegacyFixture()
                 execSQL("ALTER TABLE animes DROP COLUMN updatedAt")
                 execSQL("ALTER TABLE games DROP COLUMN vndbId")
                 execSQL("ALTER TABLE games DROP COLUMN tags")
@@ -130,6 +132,7 @@ class GameModuleTest {
                 execSQL("DROP TABLE game_pending_sync")
                 execSQL("DROP TABLE audio_works")
                 execSQL("ALTER TABLE animes DROP COLUMN statusChangedAt")
+                dropWatchDateEditColumnsForLegacyFixture()
                 execSQL("ALTER TABLE animes DROP COLUMN updatedAt")
                 execSQL("DROP TABLE tags")
                 execSQL("CREATE TABLE tags (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, name TEXT NOT NULL, color INTEGER, blocked INTEGER NOT NULL)")

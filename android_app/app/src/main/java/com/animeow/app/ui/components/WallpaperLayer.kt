@@ -4,12 +4,16 @@ import android.os.Build
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.size.Precision
 import com.animeow.app.data.background.BackgroundScaleMode
 import java.io.File
 
@@ -23,19 +27,31 @@ fun WallpaperLayer(
 ) {
     if (imageFile == null || !imageFile.exists() || opacity <= 0f) return
 
+    val context = LocalContext.current
+    val request = remember(context, imageFile) {
+        ImageRequest.Builder(context)
+            .data(imageFile)
+            .precision(Precision.INEXACT)
+            .allowRgb565(true)
+            .build()
+    }
+
     val contentScale = when (scaleMode) {
         BackgroundScaleMode.COVER -> ContentScale.Crop
         BackgroundScaleMode.CONTAIN -> ContentScale.Fit
         BackgroundScaleMode.STRETCH -> ContentScale.FillBounds
     }
 
-    val blurModifier = if (blurDp > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        Modifier.blur(blurDp.coerceIn(0, 30).dp)
-    } else Modifier
+    val clampedBlur = blurDp.coerceIn(0, 30)
+    val blurModifier = remember(clampedBlur) {
+        if (clampedBlur > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Modifier.blur(clampedBlur.dp)
+        } else Modifier
+    }
 
     Box(modifier = modifier.fillMaxSize()) {
         AsyncImage(
-            model = imageFile,
+            model = request,
             contentDescription = null,
             contentScale = contentScale,
             modifier = Modifier

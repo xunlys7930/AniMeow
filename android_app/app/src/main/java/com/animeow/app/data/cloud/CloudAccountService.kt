@@ -352,9 +352,15 @@ internal class CloudAccountService(
         }
     }
 
+    suspend fun previewDiff(prepared: PreparedCloudRestore): List<com.animeow.app.data.backup.BackupDiffEntry> {
+        val native = prepared.nativePrepared ?: return emptyList()
+        return nativeBackupService.previewDiff(native)
+    }
+
     suspend fun merge(
         prepared: PreparedCloudRestore,
         selection: NativeRestoreSelection,
+        itemDecisions: Map<String, com.animeow.app.data.backup.MergeItemDecision> = emptyMap(),
     ): CloudRestoreResult {
         require(prepared.format == CloudBackupFormat.NATIVE) {
             "旧版云备份只能完整迁移，不能与 2.0 数据逐项合并"
@@ -368,6 +374,7 @@ internal class CloudAccountService(
                 prepared = native,
                 selection = selection,
                 strategy = NativeRestoreStrategy.MERGE_KEEP_LOCAL,
+                itemDecisions = itemDecisions,
             ),
             restorePoint = restorePoint,
         )

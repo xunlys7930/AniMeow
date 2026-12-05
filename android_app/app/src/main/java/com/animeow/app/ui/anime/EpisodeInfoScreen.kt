@@ -27,6 +27,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -65,6 +66,7 @@ import com.animeow.app.data.local.episodeListIsTruncated
 import com.animeow.app.data.local.episodeRowNumbers
 import com.animeow.app.data.local.episodeUnitLabel
 import com.animeow.app.data.local.formatAnimeRating
+import com.animeow.app.data.local.isBookSubjectType
 import com.animeow.app.data.local.parseAnimeRatingInput
 import com.animeow.app.data.local.parseEpisodeDurationMinutes
 import com.animeow.app.data.local.sanitizeAnimeRatingInput
@@ -72,7 +74,9 @@ import com.animeow.app.ui.components.motionFadeThroughSpec
 import com.animeow.app.ui.components.motionSlideContentSpec
 import com.animeow.app.ui.icons.AppIcon
 import com.animeow.app.ui.icons.AppIcons
+import com.animeow.app.ui.theme.AppearanceSettings
 import com.animeow.app.ui.theme.LocalMotionLevel
+import java.time.LocalDate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -86,6 +90,8 @@ import kotlinx.coroutines.launch
 @Composable
 fun EpisodeInfoScreen(
     onBack: () -> Unit,
+    settings: AppearanceSettings,
+    onOpenWatchDate: ((LocalDate) -> Unit)? = null,
     viewModel: EpisodeInfoViewModel = viewModel(),
     initialEpisode: Int? = null,
 ) {
@@ -97,8 +103,22 @@ fun EpisodeInfoScreen(
     var editing by rememberSaveable { mutableStateOf<Int?>(null) }
     var viewing by rememberSaveable(initialEpisode) { mutableStateOf(initialEpisode) }
     var saving by remember { mutableStateOf(false) }
+    var showBackfill by rememberSaveable { mutableStateOf(false) }
 
     val current = anime
+    val onBackfill: (() -> Unit)? = current?.takeUnless { it.subjectType.isBookSubjectType() }
+        ?.let { { showBackfill = true } }
+    if (current != null && showBackfill) {
+        EpisodeBackfillDialog(
+            anime = current,
+            settings = settings,
+            snackbarHostState = snackbarHostState,
+            scope = scope,
+            onDismiss = { showBackfill = false },
+            initialEpisode = viewing,
+            onOpenDate = onOpenWatchDate,
+        )
+    }
     val editingNumber = editing
     val viewingNumber = viewing
     val screenMode = when {
@@ -190,6 +210,7 @@ fun EpisodeInfoScreen(
                             onBack = { if (initialEpisode == targetEpisode) onBack() else viewing = null },
                             onEdit = { editing = targetEpisode },
                             snackbarHostState = snackbarHostState,
+                            onBackfill = onBackfill,
                         )
                     }
                     else -> Scaffold(
@@ -202,7 +223,7 @@ fun EpisodeInfoScreen(
                                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                             )
                         },
-                        snackbarHost = { SnackbarHost(snackbarHostState) },
+                        snackbarHost = { SnackbarHost(snackbarHostState) { EpisodeBackfillSnackbar(it) } },
                     ) { padding ->
                         EpisodeInfoList(
                             anime = current,
@@ -212,6 +233,7 @@ fun EpisodeInfoScreen(
                             numbering = numberingForWork,
                             onEdit = { editing = it },
                             onView = { viewing = it },
+                            onBackfill = onBackfill,
                             modifier = Modifier.fillMaxSize().padding(padding),
                         )
                     }
@@ -230,6 +252,7 @@ private fun EpisodeInfoList(
     numbering: EpisodeNumbering?,
     onEdit: (Int) -> Unit,
     onView: (Int) -> Unit,
+    onBackfill: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     LazyColumn(
@@ -253,6 +276,7 @@ private fun EpisodeInfoList(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                onBackfill?.let { OutlinedButton(onClick = it) { Text("按日期补录") } }
                 Text(
                     "点选一集查看完整资料，点击铅笔编辑。",
                     style = MaterialTheme.typography.bodySmall,
@@ -351,13 +375,14 @@ internal fun EpisodeReadingScreen(
     onBack: () -> Unit,
     onEdit: () -> Unit,
     snackbarHostState: SnackbarHostState? = null,
+    onBackfill: (() -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
     Scaffold(topBar = {
         TopAppBar(title = { Text("第 $episode $unit") },
             navigationIcon = { IconButton(onClick = onBack) { AppIcon(AppIcons.Back, "返回分集列表") } },
             actions = { TextButton(onClick = onEdit) { Text("编辑") } })
-    }, snackbarHost = { snackbarHostState?.let { SnackbarHost(it) } }) { padding ->
+    }, snackbarHost = { snackbarHostState?.let { SnackbarHost(it) { data -> EpisodeBackfillSnackbar(data) } } }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())
             .padding(20.dp).navigationBarsPadding().testTag("episode-reading"),
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -368,6 +393,7 @@ internal fun EpisodeReadingScreen(
                 continuousNumber?.let { "连续集号 第 $it 集" },
                 detail?.durationMinutes?.let { "$it 分钟" },
                 detail?.rating?.let { "评分 ${formatAnimeRating(it)}" }).joinToString(" · "))
+            onBackfill?.let { OutlinedButton(onClick = it) { Text("按日期补录") } }
             if (detail == null) {
                 Text("这一${unit}还没有补充资料。点击右上角「编辑」记录标题、时长、简介、评价和评分。",
                     color = MaterialTheme.colorScheme.onSurfaceVariant)

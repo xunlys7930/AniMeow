@@ -2,6 +2,7 @@ package com.animeow.app.ui.reader
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -12,9 +13,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -35,7 +33,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -45,7 +43,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -54,43 +51,53 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
+import com.animeow.app.data.reader.ReaderIndent
 import com.animeow.app.data.reader.ReaderPageMode
 import com.animeow.app.data.reader.ReaderSettings
 import com.animeow.app.data.reader.ReaderTheme
@@ -100,6 +107,8 @@ import com.animeow.app.data.reader.ebook.TxtBookParser
 import com.animeow.app.data.reader.legado.LegadoLauncher
 import com.animeow.app.ui.components.StableModalBottomSheet
 import com.animeow.app.ui.components.ZoomableImageViewer
+import com.animeow.app.ui.components.AniMeowContinuityEasing
+import com.animeow.app.ui.components.motionAnimationSpec
 import com.animeow.app.ui.icons.AppIcon as Icon
 import com.animeow.app.ui.icons.AppIcons
 import com.animeow.app.ui.preferences.AppearanceViewModel
@@ -114,6 +123,7 @@ class BookReaderActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val animeId = intent.getLongExtra(EXTRA_ANIME_ID, 0L)
+        val volumeId = intent.getLongExtra(EXTRA_VOLUME_ID, 0L).takeIf { it > 0 }
         if (animeId <= 0L) {
             finish()
             return
@@ -124,7 +134,7 @@ class BookReaderActivity : ComponentActivity() {
             val appearanceSettings by appearance.settings.collectAsStateWithLifecycle()
             AniMeowTheme(appearanceSettings) {
                 val readerModel: BookReaderViewModel = viewModel {
-                    BookReaderViewModel(application, animeId)
+                    BookReaderViewModel(application, animeId, volumeId)
                 }
                 val readerSettings by readerModel.settings.collectAsStateWithLifecycle()
                 DisposableEffect(readerModel) {
@@ -139,13 +149,17 @@ class BookReaderActivity : ComponentActivity() {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     }
                 }
-                BookReaderScreen(
-                    model = readerModel,
-                    onBack = {
-                        readerModel.flushProgressNow()
-                        finish()
-                    },
-                )
+                MaterialTheme(colorScheme = readerSettings.theme.readerColors()) {
+                    CompositionLocalProvider(LocalReaderFontFamily provides rememberReaderFont(readerSettings)) {
+                        BookReaderScreen(
+                            model = readerModel,
+                            onBack = {
+                                readerModel.flushProgressNow()
+                                finish()
+                            },
+                        )
+                    }
+                }
             }
         }
     }
@@ -168,11 +182,31 @@ class BookReaderActivity : ComponentActivity() {
 
     companion object {
         private const val EXTRA_ANIME_ID = "animeId"
+        private const val EXTRA_VOLUME_ID = "noveliaVolumeId"
 
-        fun intent(context: Context, animeId: Long): Intent =
-            Intent(context, BookReaderActivity::class.java).putExtra(EXTRA_ANIME_ID, animeId)
+        fun intent(context: Context, animeId: Long, volumeId: Long? = null): Intent =
+            Intent(context, BookReaderActivity::class.java).putExtra(EXTRA_ANIME_ID, animeId).apply {
+                if (volumeId != null) putExtra(EXTRA_VOLUME_ID, volumeId)
+            }
     }
 }
+
+private fun ReaderTheme.readerColors() = (if (lightStatusBars) lightColorScheme() else darkColorScheme()).copy(
+    background = backgroundColor,
+    onBackground = textColor,
+    surface = surfaceColor,
+    onSurface = textColor,
+    surfaceVariant = backgroundColor,
+    onSurfaceVariant = secondaryTextColor,
+    surfaceContainerLow = surfaceColor,
+    surfaceContainer = surfaceColor,
+    surfaceContainerHigh = surfaceColor,
+    outlineVariant = secondaryTextColor.copy(alpha = 0.42f),
+    primary = accentColor,
+    onPrimary = backgroundColor,
+    secondaryContainer = backgroundColor,
+    onSecondaryContainer = textColor,
+)
 
 internal data class ReaderPageSlice(
     val startBlockIndex: Int,
@@ -231,6 +265,7 @@ internal fun BookReaderScreen(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
 
     var chromeVisible by rememberSaveable { mutableStateOf(false) }
+    var fullscreen by rememberSaveable { mutableStateOf(false) }
     var activeSheet by rememberSaveable { mutableStateOf<String?>(null) }
     var viewingIllustrationPath by remember { mutableStateOf<Pair<String, String>?>(null) }
 
@@ -238,18 +273,44 @@ internal fun BookReaderScreen(
         if (uri != null) model.rebindLocalFile(uri)
     }
 
+    val chromeReveal = rememberReaderChromeReveal(
+        visible = chromeVisible,
+        interceptBack = activeSheet == null && viewingIllustrationPath == null && (chromeVisible || fullscreen),
+    ) {
+        if (chromeVisible) chromeVisible = false else fullscreen = false
+    }
+    val chromeMovingOrShown by remember(chromeReveal) { derivedStateOf { chromeReveal.value > 0f } }
+    val chromeFullyShown by remember(chromeReveal) { derivedStateOf { chromeReveal.value >= 1f } }
+
     LaunchedEffect(state.toastMessage) {
         val msg = state.toastMessage ?: return@LaunchedEffect
         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
         model.consumeToast()
     }
 
-    DisposableEffect(activity, theme.lightStatusBars) {
-        val controller = activity?.let { WindowCompat.getInsetsController(it.window, it.window.decorView) }
-        val previous = controller?.isAppearanceLightStatusBars
-        controller?.isAppearanceLightStatusBars = theme.lightStatusBars
+    val controller = remember(activity) {
+        activity?.let { WindowCompat.getInsetsController(it.window, it.window.decorView) }
+    }
+    DisposableEffect(controller) {
+        val previousStatus = controller?.isAppearanceLightStatusBars
+        val previousNavigation = controller?.isAppearanceLightNavigationBars
+        val previousBehavior = controller?.systemBarsBehavior
         onDispose {
-            if (previous != null) controller.isAppearanceLightStatusBars = previous
+            if (controller != null && previousStatus != null && previousNavigation != null && previousBehavior != null) {
+                controller.isAppearanceLightStatusBars = previousStatus
+                controller.isAppearanceLightNavigationBars = previousNavigation
+                controller.systemBarsBehavior = previousBehavior
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
+    LaunchedEffect(controller, fullscreen, theme.lightStatusBars) {
+        if (controller != null) {
+            controller.isAppearanceLightStatusBars = theme.lightStatusBars
+            controller.isAppearanceLightNavigationBars = theme.lightStatusBars
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (fullscreen) controller.hide(WindowInsetsCompat.Type.systemBars())
+            else controller.show(WindowInsetsCompat.Type.systemBars())
         }
     }
 
@@ -306,102 +367,70 @@ internal fun BookReaderScreen(
                     }
                 }
             }
-            settings.pageMode == ReaderPageMode.VERTICAL_SCROLL -> {
-                VerticalScrollReaderBody(
-                    state = state,
-                    settings = settings,
-                    model = model,
-                    onToggleChrome = { chromeVisible = !chromeVisible },
-                    onOpenIllustration = { path, label -> viewingIllustrationPath = path to label },
-                )
-            }
             else -> {
-                HorizontalPagedReaderBody(
-                    state = state,
-                    settings = settings,
-                    model = model,
-                    onToggleChrome = { chromeVisible = !chromeVisible },
-                    onOpenIllustration = { path, label -> viewingIllustrationPath = path to label },
-                )
+                Box(Modifier.align(Alignment.TopCenter).widthIn(max = 720.dp).fillMaxSize()) {
+                    if (settings.pageMode == ReaderPageMode.HORIZONTAL_PAGE) {
+                        HorizontalPagedReaderBody(
+                            state, settings, model, chromeVisible,
+                            onToggleChrome = { chromeVisible = !chromeVisible },
+                            onOpenIllustration = { path, label -> viewingIllustrationPath = path to label },
+                        )
+                    } else {
+                        VerticalScrollReaderBody(
+                            state, settings, chromeVisible,
+                            pageEvents = model.volumePageEvents,
+                            onPositionChanged = model::onViewportPositionChanged,
+                            onRetryChapter = model::retryAdjacentChapter,
+                            onToggleChrome = { chromeVisible = !chromeVisible },
+                            onOpenIllustration = { path, label -> viewingIllustrationPath = path to label },
+                        )
+                    }
+                }
             }
         }
 
-        // 顶部与底部常驻微弱状态栏（阅读沉浸态下保留章节标题与进度千分比）
-        if (!state.loading && state.errorMessage == null && !chromeVisible) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = settings.horizontalMarginDp.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = state.currentChapterTitle,
-                    color = theme.secondaryTextColor.copy(alpha = 0.78f),
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                val totalChapters = state.chapters.size.coerceAtLeast(1)
-                Text(
-                    text = "${state.currentChapterIndex + 1} / $totalChapters 章",
-                    color = theme.secondaryTextColor.copy(alpha = 0.78f),
-                    style = MaterialTheme.typography.labelSmall,
-                )
-            }
+        if (!state.loading && state.errorMessage == null && !chromeFullyShown) {
+            ReaderStatusBar(
+                state,
+                onMenu = { chromeVisible = true },
+                modifier = Modifier.align(Alignment.BottomCenter).graphicsLayer { alpha = 1f - chromeReveal.value },
+            )
         }
 
         // 唤出式顶栏与底栏菜单
-        AnimatedVisibility(
-            visible = chromeVisible && !state.loading && state.errorMessage == null,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier.align(Alignment.TopCenter),
-        ) {
-            ReaderTopChromeBar(
-                state = state,
-                theme = theme,
-                onBack = onBack,
-                onToggleBookmark = model::toggleBookmarkAtCurrentPosition,
-                onOpenCharsetSheet = { activeSheet = "charset" },
-                onOpenInLegado = {
-                    LegadoLauncher.openLegado(context, state.legadoBookUrl.orEmpty()).feedback?.let { message ->
-                        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-                    }
-                },
-            )
-        }
-
-        AnimatedVisibility(
-            visible = chromeVisible && !state.loading && state.errorMessage == null,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier.align(Alignment.BottomCenter),
-        ) {
-            ReaderBottomChromeBar(
-                state = state,
-                theme = theme,
-                onPrevChapter = {
-                    if (state.currentChapterIndex > 0) {
-                        model.openChapter(state.currentChapterIndex - 1, targetBlockIndex = 0, recordUndo = true)
-                    }
-                },
-                onNextChapter = {
-                    if (state.currentChapterIndex < state.chapters.lastIndex) {
-                        model.openChapter(state.currentChapterIndex + 1, targetBlockIndex = 0, recordUndo = true)
-                    }
-                },
-                onSeekBlock = model::jumpToBlockInCurrentChapter,
-                onUndoJump = model::undoJump,
-                onOpenToc = { activeSheet = "toc" },
-                onOpenSettings = { activeSheet = "settings" },
-                onPickAnotherFile = {
-                    chromeVisible = false
-                    filePicker.launch(arrayOf("application/epub+zip", "text/plain", "*/*"))
-                },
-            )
+        if ((chromeVisible || chromeMovingOrShown) && !state.loading && state.errorMessage == null) {
+            Box(Modifier.align(Alignment.TopCenter).readerChromeSlide(chromeReveal, top = true)) {
+                ReaderTopChromeBar(
+                    state = state,
+                    fullscreen = fullscreen,
+                    onBack = onBack,
+                    onToggleBookmark = model::toggleBookmarkAtCurrentPosition,
+                    onToggleFullscreen = {
+                        fullscreen = !fullscreen
+                        chromeVisible = false
+                    },
+                    onOpenCharsetSheet = { activeSheet = "charset" },
+                    onOpenInLegado = {
+                        LegadoLauncher.openLegado(context, state.legadoBookUrl.orEmpty()).feedback?.let { message ->
+                            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                        }
+                    },
+                )
+            }
+            Box(Modifier.align(Alignment.BottomCenter).readerChromeSlide(chromeReveal, top = false)) {
+                ReaderBottomChromeBar(
+                    state = state,
+                    theme = theme,
+                    onBack = onBack,
+                    onSeekChapter = { model.openChapter(it, targetBlockIndex = 0, recordUndo = true) },
+                    onSeekBlock = model::jumpToBlockInCurrentChapter,
+                    onUndoJump = model::undoJump,
+                    onOpenToc = { activeSheet = "toc" },
+                    onOpenIllustrations = { activeSheet = "illustrations" },
+                    onToggleDayNight = model::toggleDayNight,
+                    onOpenSettings = { activeSheet = "settings" },
+                )
+            }
         }
     }
 
@@ -427,6 +456,20 @@ internal fun BookReaderScreen(
         ReaderAppearanceSheet(
             settings = settings,
             model = model,
+            importingFont = state.importingFont,
+            onDismiss = { activeSheet = null },
+            onPickAnotherFile = {
+                activeSheet = null
+                chromeVisible = false
+                filePicker.launch(arrayOf("application/epub+zip", "text/plain", "*/*"))
+            },
+        )
+    }
+
+    if (activeSheet == "illustrations") {
+        ReaderIllustrationsSheet(
+            model = model,
+            onOpenImage = { path, label -> viewingIllustrationPath = path to label },
             onDismiss = { activeSheet = null },
         )
     }
@@ -452,146 +495,11 @@ internal fun BookReaderScreen(
 }
 
 @Composable
-private fun VerticalScrollReaderBody(
-    state: BookReaderUiState,
-    settings: ReaderSettings,
-    model: BookReaderViewModel,
-    onToggleChrome: () -> Unit,
-    onOpenIllustration: (String, String) -> Unit,
-) {
-    val theme = settings.theme
-    val listState = rememberLazyListState()
-    val scope = rememberCoroutineScope()
-
-    LaunchedEffect(state.scrollRequestToken, state.currentChapterIndex) {
-        // item 0 是章节标题头部，正文段落从 index + 1 开始
-        val targetItem = (state.requestedScrollBlockIndex + 1).coerceAtLeast(0)
-        runCatching { listState.scrollToItem(targetItem) }
-    }
-
-    val firstVisibleBlock by remember {
-        derivedStateOf { (listState.firstVisibleItemIndex - 1).coerceAtLeast(0) }
-    }
-    LaunchedEffect(firstVisibleBlock) {
-        model.onViewportBlockChanged(firstVisibleBlock)
-    }
-
-    LaunchedEffect(model) {
-        model.volumePageEvents.collect { delta ->
-            val viewport = listState.layoutInfo.viewportSize.height.coerceAtLeast(400)
-            val step = (viewport * 0.85f).toInt() * delta
-            scope.launch {
-                listState.animateScrollByCompat(step.toFloat(), listState)
-            }
-        }
-    }
-
-    LazyColumn(
-        state = listState,
-        modifier = Modifier
-            .fillMaxSize()
-            .pointerInput(Unit) {
-                detectTapGestures(onTap = { onToggleChrome() })
-            },
-        contentPadding = PaddingValues(
-            start = settings.horizontalMarginDp.dp,
-            end = settings.horizontalMarginDp.dp,
-            top = 56.dp,
-            bottom = 72.dp,
-        ),
-        verticalArrangement = Arrangement.spacedBy(settings.paragraphSpacingDp.dp),
-    ) {
-        item(key = "chapter_header_${state.currentChapterIndex}") {
-            Column(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
-                Text(
-                    text = state.currentChapterTitle,
-                    color = theme.textColor,
-                    fontSize = (settings.fontSizeSp + 4).sp,
-                    lineHeight = ((settings.fontSizeSp + 4) * 1.35f).sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                if (state.currentChapterIndex > 0) {
-                    TextButton(
-                        onClick = { model.openChapter(state.currentChapterIndex - 1, 0, recordUndo = true) },
-                        contentPadding = PaddingValues(0.dp),
-                    ) {
-                        Text("← 上一章", color = theme.accentColor)
-                    }
-                }
-            }
-        }
-
-        itemsIndexed(
-            items = state.currentBlocks,
-            key = { index, _ -> "${state.currentChapterIndex}_$index" },
-        ) { _, block ->
-            ReaderBlockItem(
-                block = block,
-                settings = settings,
-                chapterTitle = state.currentChapterTitle,
-                onOpenIllustration = onOpenIllustration,
-            )
-        }
-
-        item(key = "chapter_footer_${state.currentChapterIndex}") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 20.dp, bottom = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                if (state.currentChapterIndex > 0) {
-                    OutlinedButton(
-                        onClick = { model.openChapter(state.currentChapterIndex - 1, 0, recordUndo = true) },
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("上一章")
-                    }
-                }
-                if (state.currentChapterIndex < state.chapters.lastIndex) {
-                    Button(
-                        onClick = { model.openChapter(state.currentChapterIndex + 1, 0, recordUndo = true) },
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("下一章")
-                    }
-                } else {
-                    Surface(
-                        color = theme.surfaceColor,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text(
-                            "已读至本书最后一章",
-                            color = theme.secondaryTextColor,
-                            modifier = Modifier.padding(vertical = 12.dp),
-                            textAlign = TextAlign.Center,
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-private suspend fun androidx.compose.foundation.lazy.LazyListState.animateScrollByCompat(
-    pixels: Float,
-    state: androidx.compose.foundation.lazy.LazyListState,
-) {
-    val nextIdx = if (pixels > 0) {
-        (state.firstVisibleItemIndex + 4).coerceAtMost((state.layoutInfo.totalItemsCount - 1).coerceAtLeast(0))
-    } else {
-        (state.firstVisibleItemIndex - 4).coerceAtLeast(0)
-    }
-    state.animateScrollToItem(nextIdx)
-}
-
-@Composable
 private fun HorizontalPagedReaderBody(
     state: BookReaderUiState,
     settings: ReaderSettings,
     model: BookReaderViewModel,
+    chromeVisible: Boolean,
     onToggleChrome: () -> Unit,
     onOpenIllustration: (String, String) -> Unit,
 ) {
@@ -603,24 +511,29 @@ private fun HorizontalPagedReaderBody(
     }
     val pagerState = rememberPagerState(initialPage = initialPage) { pages.size }
     val scope = rememberCoroutineScope()
+    val latestChrome by rememberUpdatedState(chromeVisible)
+    val latestToggleChrome by rememberUpdatedState(onToggleChrome)
+    val chapterLoading by rememberUpdatedState(state.chapterLoading)
+    val turnAnimation by rememberUpdatedState(motionAnimationSpec<Float>(240, AniMeowContinuityEasing))
 
-    LaunchedEffect(state.scrollRequestToken, pages.size) {
-        val target = pages.indexOfLast { it.startBlockIndex <= state.requestedScrollBlockIndex }.coerceAtLeast(0)
-        if (target in 0 until pages.size) {
-            runCatching { pagerState.scrollToPage(target) }
-        }
-    }
-
-    LaunchedEffect(pagerState.currentPage, pages) {
-        pages.getOrNull(pagerState.currentPage)?.let { slice ->
-            model.onViewportBlockChanged(slice.startBlockIndex)
+    LaunchedEffect(state.scrollRequestToken, pages) {
+        if (initialPage !in pages.indices) return@LaunchedEffect
+        pagerState.scrollToPage(initialPage)
+        snapshotFlow { pagerState.currentPage }.collect { page ->
+            pages.getOrNull(page)?.let { slice ->
+                model.onViewportPositionChanged(
+                    ReaderJumpPoint(state.currentChapterIndex, slice.startBlockIndex),
+                    state.scrollRequestToken,
+                )
+            }
         }
     }
 
     fun stepPage(delta: Int) {
+        if (chapterLoading) return
         val next = pagerState.currentPage + delta
         when {
-            next in 0 until pages.size -> scope.launch { pagerState.animateScrollToPage(next) }
+            next in 0 until pages.size -> scope.launch { pagerState.animateScrollToPage(next, animationSpec = turnAnimation) }
             next < 0 && state.currentChapterIndex > 0 ->
                 model.openChapter(state.currentChapterIndex - 1, targetBlockIndex = Int.MAX_VALUE, recordUndo = false)
             next >= pages.size && state.currentChapterIndex < state.chapters.lastIndex ->
@@ -640,9 +553,10 @@ private fun HorizontalPagedReaderBody(
                 detectTapGestures { offset ->
                     val width = size.width.coerceAtLeast(1)
                     when {
+                        latestChrome -> latestToggleChrome()
                         offset.x < width * 0.28f -> stepPage(-1)
                         offset.x > width * 0.72f -> stepPage(1)
-                        else -> onToggleChrome()
+                        else -> latestToggleChrome()
                     }
                 }
             },
@@ -657,7 +571,7 @@ private fun HorizontalPagedReaderBody(
                     start = settings.horizontalMarginDp.dp,
                     end = settings.horizontalMarginDp.dp,
                     top = 20.dp,
-                    bottom = 32.dp,
+                    bottom = 80.dp,
                 )
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(settings.paragraphSpacingDp.dp),
@@ -668,6 +582,7 @@ private fun HorizontalPagedReaderBody(
                     color = settings.theme.textColor,
                     fontSize = (settings.fontSizeSp + 3).sp,
                     fontWeight = FontWeight.Bold,
+                    fontFamily = LocalReaderFontFamily.current,
                     modifier = Modifier.padding(bottom = 4.dp),
                 )
             }
@@ -691,7 +606,7 @@ private fun HorizontalPagedReaderBody(
 }
 
 @Composable
-private fun ReaderBlockItem(
+internal fun ReaderBlockItem(
     block: EbookBlock,
     settings: ReaderSettings,
     chapterTitle: String,
@@ -701,18 +616,26 @@ private fun ReaderBlockItem(
     when (block) {
         is EbookBlock.Paragraph -> {
             if (block.isHeading && block.text == chapterTitle.trim()) return
-            val displayText = if (settings.firstLineIndent && !block.isHeading) {
-                "\u3000\u3000" + block.text
-            } else {
-                block.text
+            val firstCharacter = block.text.trimStart().firstOrNull()
+            val indent = !block.isHeading && block.text.firstOrNull()?.isWhitespace() != true && when (settings.indent) {
+                ReaderIndent.ALL -> true
+                ReaderIndent.NOVEL -> firstCharacter != null && firstCharacter !in "「『“‘\""
+                ReaderIndent.NONE -> false
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM &&
+                !block.isHeading && containsCjkText(block.text)
+            ) {
+                CharacterJustifiedReaderParagraph(block.text, settings, indent)
+                return
             }
             Text(
-                text = displayText,
+                text = block.text,
                 color = theme.textColor,
                 fontSize = if (block.isHeading) (settings.fontSizeSp + 2).sp else settings.fontSizeSp.sp,
                 lineHeight = (settings.fontSizeSp * settings.lineHeightMultiplier).sp,
                 fontWeight = if (block.isHeading) FontWeight.SemiBold else FontWeight.Normal,
-                style = MaterialTheme.typography.bodyLarge,
+                fontFamily = LocalReaderFontFamily.current,
+                style = MaterialTheme.typography.bodyLarge.copy(textIndent = if (indent) TextIndent(firstLine = 2.em) else TextIndent.None),
             )
         }
         is EbookBlock.Illustration -> {
@@ -730,7 +653,7 @@ private fun ReaderBlockItem(
                 AsyncImage(
                     model = File(block.cacheFilePath),
                     contentDescription = block.altText ?: "章节插图",
-                    contentScale = ContentScale.FillWidth,
+                    contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 120.dp, max = 520.dp)
@@ -747,159 +670,6 @@ private fun ReaderBlockItem(
     }
 }
 
-@Composable
-private fun ReaderTopChromeBar(
-    state: BookReaderUiState,
-    theme: ReaderTheme,
-    onBack: () -> Unit,
-    onToggleBookmark: () -> Unit,
-    onOpenCharsetSheet: () -> Unit,
-    onOpenInLegado: () -> Unit,
-) {
-    val hasBookmarkHere = state.bookmarks.any {
-        it.chapterIndex == state.currentChapterIndex && it.blockIndex == state.currentBlockIndex
-    }
-    Surface(
-        color = theme.surfaceColor.copy(alpha = 0.97f),
-        shadowElevation = 4.dp,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = onBack) {
-                Icon(AppIcons.Back, contentDescription = "返回", tint = theme.textColor)
-            }
-            Column(modifier = Modifier.weight(1f).padding(horizontal = 4.dp)) {
-                Text(
-                    text = state.bookTitle,
-                    color = theme.textColor,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = state.currentChapterTitle,
-                    color = theme.secondaryTextColor,
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (state.format == EbookFormat.TXT) {
-                TextButton(onClick = onOpenCharsetSheet) {
-                    Text(state.detectedCharset ?: "编码", color = theme.accentColor, style = MaterialTheme.typography.labelMedium)
-                }
-            }
-            if (!state.legadoBookUrl.isNullOrBlank()) {
-                IconButton(onClick = onOpenInLegado) {
-                    Icon(AppIcons.OpenExternal, contentDescription = "在《开源阅读》中打开", tint = theme.textColor)
-                }
-            }
-            IconButton(onClick = onToggleBookmark) {
-                Icon(
-                    if (hasBookmarkHere) AppIcons.BookmarkFilled else AppIcons.Bookmark,
-                    contentDescription = if (hasBookmarkHere) "移除书签" else "添加书签",
-                    tint = if (hasBookmarkHere) theme.accentColor else theme.textColor,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ReaderBottomChromeBar(
-    state: BookReaderUiState,
-    theme: ReaderTheme,
-    onPrevChapter: () -> Unit,
-    onNextChapter: () -> Unit,
-    onSeekBlock: (Int) -> Unit,
-    onUndoJump: () -> Unit,
-    onOpenToc: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onPickAnotherFile: () -> Unit,
-) {
-    val maxBlock = (state.currentBlocks.size - 1).coerceAtLeast(0)
-    var sliderValue by remember(state.currentChapterIndex, state.currentBlockIndex) {
-        mutableFloatStateOf(state.currentBlockIndex.toFloat())
-    }
-
-    Surface(
-        color = theme.surfaceColor.copy(alpha = 0.97f),
-        shadowElevation = 8.dp,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (state.undoJumpPoint != null) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    AssistChip(
-                        onClick = onUndoJump,
-                        leadingIcon = { Icon(AppIcons.Undo, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                        label = { Text("撤回刚才的位置跳转") },
-                    )
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                TextButton(onClick = onPrevChapter, enabled = state.currentChapterIndex > 0) {
-                    Text("上一章", color = if (state.currentChapterIndex > 0) theme.textColor else theme.secondaryTextColor.copy(alpha = 0.4f))
-                }
-                if (maxBlock > 0) {
-                    Slider(
-                        value = sliderValue.coerceIn(0f, maxBlock.toFloat()),
-                        onValueChange = { sliderValue = it },
-                        onValueChangeFinished = { onSeekBlock(sliderValue.toInt()) },
-                        valueRange = 0f..maxBlock.toFloat(),
-                        modifier = Modifier.weight(1f),
-                    )
-                } else {
-                    Spacer(Modifier.weight(1f))
-                }
-                TextButton(onClick = onNextChapter, enabled = state.currentChapterIndex < state.chapters.lastIndex) {
-                    Text("下一章", color = if (state.currentChapterIndex < state.chapters.lastIndex) theme.textColor else theme.secondaryTextColor.copy(alpha = 0.4f))
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-            ) {
-                TextButton(onClick = onOpenToc) {
-                    Icon(AppIcons.List, contentDescription = null, tint = theme.textColor, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("目录与书签", color = theme.textColor)
-                }
-                TextButton(onClick = onOpenSettings) {
-                    Icon(AppIcons.Palette, contentDescription = null, tint = theme.textColor, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("排版与配色", color = theme.textColor)
-                }
-                TextButton(onClick = onPickAnotherFile) {
-                    Icon(AppIcons.FileOpen, contentDescription = null, tint = theme.textColor, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("换文件", color = theme.textColor)
-                }
-            }
-        }
-    }
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ReaderTocAndBookmarksSheet(
@@ -910,7 +680,14 @@ private fun ReaderTocAndBookmarksSheet(
     onDeleteBookmark: (Long) -> Unit,
 ) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    var query by rememberSaveable { mutableStateOf("") }
     val tocListState = rememberLazyListState(initialFirstVisibleItemIndex = (state.currentChapterIndex - 2).coerceAtLeast(0))
+    val filtered = remember(state.chapters, query) {
+        state.chapters.withIndex().filter { it.value.title.contains(query.trim(), ignoreCase = true) }
+    }
+    LaunchedEffect(query, tab) {
+        if (tab == 0) tocListState.scrollToItem(if (query.isBlank()) (state.currentChapterIndex - 2).coerceAtLeast(0) else 0)
+    }
 
     StableModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -924,11 +701,21 @@ private fun ReaderTocAndBookmarksSheet(
                 Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("书签（${state.bookmarks.size}）") })
             }
             if (tab == 0) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text("搜索章节") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                )
+                if (filtered.isEmpty()) {
+                    Text("没有匹配的章节。", modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp))
+                }
                 LazyColumn(
                     state = tocListState,
                     modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
                 ) {
-                    itemsIndexed(state.chapters, key = { idx, _ -> idx }) { idx, chapter ->
+                    itemsIndexed(filtered, key = { _, chapter -> chapter.index }) { _, (idx, chapter) ->
                         val active = idx == state.currentChapterIndex
                         Row(
                             modifier = Modifier
@@ -992,7 +779,9 @@ private fun ReaderTocAndBookmarksSheet(
 private fun ReaderAppearanceSheet(
     settings: ReaderSettings,
     model: BookReaderViewModel,
+    importingFont: Boolean,
     onDismiss: () -> Unit,
+    onPickAnotherFile: () -> Unit,
 ) {
     StableModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -1004,6 +793,8 @@ private fun ReaderAppearanceSheet(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text("阅读排版与配色", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+
+            ReaderFontOptions(settings, model, importing = importingFont)
 
             Text("阅读背景", style = MaterialTheme.typography.labelLarge)
             FlowRow(
@@ -1039,7 +830,7 @@ private fun ReaderAppearanceSheet(
             }
 
             Text("翻页方式", style = MaterialTheme.typography.labelLarge)
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ReaderPageMode.entries.forEach { mode ->
                     FilterChip(
                         selected = settings.pageMode == mode,
@@ -1074,11 +865,23 @@ private fun ReaderAppearanceSheet(
                 onPlus = { model.setHorizontalMargin(settings.horizontalMarginDp + 4) },
             )
 
-            SwitchSettingRow("段首自动缩进两格", settings.firstLineIndent, model::setFirstLineIndent)
+            Text("段落缩进", style = MaterialTheme.typography.labelLarge)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ReaderIndent.entries.forEach { indent ->
+                    FilterChip(
+                        selected = settings.indent == indent,
+                        onClick = { model.setIndent(indent) },
+                        label = { Text(indent.label) },
+                    )
+                }
+            }
             SwitchSettingRow("音量键翻页", settings.volumeKeyPaging, model::setVolumeKeyPaging)
             SwitchSettingRow("阅读时屏幕常亮", settings.keepScreenOn, model::setKeepScreenOn)
             SwitchSettingRow("读完章节自动推进收藏进度与日历", settings.autoSyncChapterProgress, model::setAutoSyncProgress)
             SwitchSettingRow("读至末章自动标记为「看完」", settings.autoCompleteOnLastChapter, model::setAutoCompleteLast)
+            if (model.canReplaceFile) {
+                TextButton(onClick = onPickAnotherFile) { Text("更换电子书文件") }
+            }
             Spacer(Modifier.height(8.dp))
         }
     }

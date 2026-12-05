@@ -12,13 +12,33 @@ import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
 
+enum class MergeItemDecision {
+    KEEP_LOCAL,
+    USE_REMOTE,
+    SKIP,
+}
+
+enum class BackupDiffType {
+    CHANGED,
+    ONLY_REMOTE,
+    ONLY_LOCAL,
+}
+
+data class BackupDiffEntry(
+    val itemKey: String,
+    val kindLabel: String,
+    val title: String,
+    val diffType: BackupDiffType,
+    val localSummary: String,
+    val remoteSummary: String,
+)
+
 /**
  * Produces a non-destructive union of two native database snapshots.
  *
- * Local values win when the same logical record was edited on both devices. Remote values fill
- * empty metadata, higher viewing progress is retained, and remote-only records/relations are
- * remapped to collision-free local IDs. This keeps a selective cloud merge from replacing an
- * entire category merely because one record changed.
+ * Local values win when the same logical record was edited on both devices unless overridden by
+ * per-item [MergeItemDecision]. Remote values fill empty metadata, higher viewing progress is
+ * retained, and remote-only records/relations are remapped to collision-free local IDs.
  */
 internal object NativeBackupMerger {
     fun merge(
@@ -26,21 +46,246 @@ internal object NativeBackupMerger {
         remote: JSONObject,
         includeCore: Boolean,
         includeAnalysis: Boolean,
+        itemDecisions: Map<String, MergeItemDecision> = emptyMap(),
         onAnimeIdsMapped: (Map<Long, Long>) -> Unit = {},
     ): JSONObject {
         val result = JSONObject(local.toString())
-        if (includeCore) onAnimeIdsMapped(mergeCore(result, remote))
+        if (includeCore) onAnimeIdsMapped(mergeCore(result, remote, itemDecisions))
         if (includeAnalysis) mergeAnalysis(result, remote)
         return result
     }
 
-    private fun mergeCore(result: JSONObject, remote: JSONObject): Map<Long, Long> {
+    fun previewDiff(local: JSONObject, remote: JSONObject): List<BackupDiffEntry> {
+        val changed = mutableListOf<BackupDiffEntry>()
+        val onlyRemote = mutableListOf<BackupDiffEntry>()
+        val onlyLocal = mutableListOf<BackupDiffEntry>()
+
+        // 1. Animes / Books
+        val localAnimes = local.rows("animes").filter { it.isNull("deletedAt") || it.text("deletedAt") == null }
+        val matchedLocalAnimes = BooleanArray(localAnimes.size)
+        val animeByExt = mutableMapOf<String, MutableList<Int>>()
+        val animeByTitle = mutableMapOf<Pair<String, String>, MutableList<Int>>()
+        localAnimes.forEachIndexed { idx, row ->
+            val bucket = animeKindBucket(row)
+            animeExtKey(row)?.let { ek -> animeByExt.getOrPut(ek) { mutableListOf() } += idx }
+            row.text("title")?.lowercase()?.let { t ->
+                animeByTitle.getOrPut(bucket to t) { mutableListOf() } += idx
+            }
+        }
+        remote.rows("animes").filter { it.isNull("deletedAt") || it.text("deletedAt") == null }.forEach { r ->
+            val title = r.text("title") ?: return@forEach
+            val bucket = animeKindBucket(r)
+            val kindLabel = if (bucket == "book") "书籍" else "动画"
+            val rStatus = r.text("status") ?: "未看"
+            val rEp = r.nonNegativeInt("watchedEpisodes")
+            val rRating = r.nullableInt("rating")?.takeIf { it in 1..100 }
+            val rGrade = r.text("ratingGrade")
+            val rSum = formatAnimeSummary(rStatus, rEp, rRating, rGrade)
+            val rExt = animeExtKey(r)
+            fun pickUnmatched(cands: List<Int>?): Int? =
+                cands?.firstOrNull { idx ->
+                    !matchedLocalAnimes[idx] &&
+                        (localAnimes[idx].text("status") ?: "未看") == rStatus &&
+                        localAnimes[idx].nonNegativeInt("watchedEpisodes") == rEp &&
+                        localAnimes[idx].nullableInt("rating")?.takeIf { it in 1..100 } == rRating &&
+                        localAnimes[idx].text("ratingGrade") == rGrade
+                } ?: cands?.firstOrNull { !matchedLocalAnimes[it] }
+
+            val matchedIdx = pickUnmatched(rExt?.let(animeByExt::get))
+                ?: pickUnmatched(animeByTitle[bucket to title.lowercase()])
+            val rKey = animeDiffItemKey(r) ?: return@forEach
+            if (matchedIdx != null) {
+                matchedLocalAnimes[matchedIdx] = true
+                val loc = localAnimes[matchedIdx]
+                val lStatus = loc.text("status") ?: "未看"
+                val lEp = loc.nonNegativeInt("watchedEpisodes")
+                val lRating = loc.nullableInt("rating")?.takeIf { it in 1..100 }
+                val lGrade = loc.text("ratingGrade")
+                if (lStatus != rStatus || lEp != rEp || lRating != rRating || lGrade != rGrade) {
+                    changed += BackupDiffEntry(
+                        itemKey = animeDiffItemKey(loc) ?: rKey,
+                        kindLabel = kindLabel,
+                        title = title,
+                        diffType = BackupDiffType.CHANGED,
+                        localSummary = formatAnimeSummary(lStatus, lEp, lRating, lGrade),
+                        remoteSummary = rSum,
+                    )
+                }
+            } else {
+                onlyRemote += BackupDiffEntry(
+                    itemKey = rKey,
+                    kindLabel = kindLabel,
+                    title = title,
+                    diffType = BackupDiffType.ONLY_REMOTE,
+                    localSummary = "（本机未收录）",
+                    remoteSummary = rSum,
+                )
+            }
+        }
+        localAnimes.forEachIndexed { idx, loc ->
+            if (!matchedLocalAnimes[idx]) {
+                val title = loc.text("title") ?: return@forEachIndexed
+                val kindLabel = if (animeKindBucket(loc) == "book") "书籍" else "动画"
+                val key = animeDiffItemKey(loc) ?: return@forEachIndexed
+                onlyLocal += BackupDiffEntry(
+                    itemKey = key,
+                    kindLabel = kindLabel,
+                    title = title,
+                    diffType = BackupDiffType.ONLY_LOCAL,
+                    localSummary = formatAnimeSummary(
+                        loc.text("status") ?: "未看",
+                        loc.nonNegativeInt("watchedEpisodes"),
+                        loc.nullableInt("rating")?.takeIf { it in 1..100 },
+                        loc.text("ratingGrade"),
+                    ),
+                    remoteSummary = "（云端未含此项）",
+                )
+            }
+        }
+
+        // 2. Games
+        val localGames = local.rows("games").filter { it.isNull("deletedAt") || it.text("deletedAt") == null }
+        val matchedLocalGames = BooleanArray(localGames.size)
+        val gameBySync = mutableMapOf<String, MutableList<Int>>()
+        val gameByTitle = mutableMapOf<String, MutableList<Int>>()
+        localGames.forEachIndexed { idx, g ->
+            g.text("syncId")?.lowercase()?.let { s -> gameBySync.getOrPut(s) { mutableListOf() } += idx }
+            g.text("title")?.lowercase()?.let { t -> gameByTitle.getOrPut(t) { mutableListOf() } += idx }
+        }
+        remote.rows("games").filter { it.isNull("deletedAt") || it.text("deletedAt") == null }.forEach { g ->
+            val title = g.text("title") ?: return@forEach
+            val rStatus = g.text("status") ?: "想玩"
+            val rMins = g.nonNegativeInt("playMinutes")
+            val rRating = g.nullableInt("rating")?.takeIf { it in 1..100 }
+            val rSum = formatGameSummary(rStatus, rMins, rRating)
+            val rSync = g.text("syncId")?.lowercase()
+            fun pickGame(cands: List<Int>?): Int? =
+                cands?.firstOrNull { idx ->
+                    !matchedLocalGames[idx] &&
+                        (localGames[idx].text("status") ?: "想玩") == rStatus &&
+                        localGames[idx].nonNegativeInt("playMinutes") == rMins &&
+                        localGames[idx].nullableInt("rating")?.takeIf { it in 1..100 } == rRating
+                } ?: cands?.firstOrNull { !matchedLocalGames[it] }
+            val matchedIdx = pickGame(rSync?.let(gameBySync::get)) ?: pickGame(gameByTitle[title.lowercase()])
+            val rKey = gameDiffItemKey(g) ?: return@forEach
+            if (matchedIdx != null) {
+                matchedLocalGames[matchedIdx] = true
+                val loc = localGames[matchedIdx]
+                val lStatus = loc.text("status") ?: "想玩"
+                val lMins = loc.nonNegativeInt("playMinutes")
+                val lRating = loc.nullableInt("rating")?.takeIf { it in 1..100 }
+                if (lStatus != rStatus || lMins != rMins || lRating != rRating) {
+                    changed += BackupDiffEntry(
+                        itemKey = gameDiffItemKey(loc) ?: rKey,
+                        kindLabel = "游戏",
+                        title = title,
+                        diffType = BackupDiffType.CHANGED,
+                        localSummary = formatGameSummary(lStatus, lMins, lRating),
+                        remoteSummary = rSum,
+                    )
+                }
+            } else {
+                onlyRemote += BackupDiffEntry(
+                    itemKey = rKey,
+                    kindLabel = "游戏",
+                    title = title,
+                    diffType = BackupDiffType.ONLY_REMOTE,
+                    localSummary = "（本机未收录）",
+                    remoteSummary = rSum,
+                )
+            }
+        }
+        localGames.forEachIndexed { idx, loc ->
+            if (!matchedLocalGames[idx]) {
+                val title = loc.text("title") ?: return@forEachIndexed
+                val key = gameDiffItemKey(loc) ?: return@forEachIndexed
+                onlyLocal += BackupDiffEntry(
+                    itemKey = key,
+                    kindLabel = "游戏",
+                    title = title,
+                    diffType = BackupDiffType.ONLY_LOCAL,
+                    localSummary = formatGameSummary(
+                        loc.text("status") ?: "想玩",
+                        loc.nonNegativeInt("playMinutes"),
+                        loc.nullableInt("rating")?.takeIf { it in 1..100 },
+                    ),
+                    remoteSummary = "（云端未含此项）",
+                )
+            }
+        }
+
+        return (changed + onlyRemote + onlyLocal).take(2000)
+    }
+
+    private fun animeKindBucket(row: JSONObject): String =
+        if (row.text("subjectType")?.lowercase() in setOf("book", "manga", "novel")) "book" else "anime"
+
+    private fun animeExtKey(row: JSONObject): String? {
+        val src = row.text("externalSource")?.lowercase() ?: return null
+        val id = row.text("externalId")?.lowercase() ?: return null
+        return "${animeKindBucket(row)}:$src:$id"
+    }
+
+    private fun animeDiffItemKey(row: JSONObject): String? =
+        animeExtKey(row)?.let { "anime_ext:$it" }
+            ?: row.text("title")?.lowercase()?.let { "anime_title:${animeKindBucket(row)}:$it" }
+
+    private fun gameDiffItemKey(row: JSONObject): String? =
+        row.text("syncId")?.lowercase()?.let { "game_sync:$it" }
+            ?: row.text("title")?.lowercase()?.let { "game_title:$it" }
+
+    private fun audioDiffItemKey(row: JSONObject): String? =
+        row.text("syncId")?.lowercase()?.let { "audio_sync:$it" }
+            ?: row.text("title")?.lowercase()?.let { "audio_title:$it" }
+
+    private fun formatAnimeSummary(status: String, ep: Int, rating: Int?, grade: String?): String =
+        buildString {
+            append("$status · 进度 $ep")
+            if (grade != null) append(" · 评级 $grade")
+            else if (rating != null && rating > 0) append(" · 评分 ${String.format(Locale.US, "%.1f", rating / 10.0)}")
+        }
+
+    private fun formatGameSummary(status: String, mins: Int, rating: Int?): String =
+        buildString {
+            val dur = if (mins >= 60) "${mins / 60}h ${mins % 60}m" else "${mins}m"
+            append("$status · $dur")
+            if (rating != null && rating > 0) append(" · 评分 ${String.format(Locale.US, "%.1f", rating / 10.0)}")
+        }
+
+    private fun lookupDecision(
+        decisions: Map<String, MergeItemDecision>,
+        local: JSONObject?,
+        incoming: JSONObject,
+        keyFn: (JSONObject) -> String?,
+    ): MergeItemDecision? {
+        if (decisions.isEmpty()) return null
+        if (local != null) {
+            keyFn(local)?.let { k -> decisions[k]?.let { return it } }
+        }
+        return keyFn(incoming)?.let(decisions::get)
+    }
+
+    private fun mergeCore(
+        result: JSONObject,
+        remote: JSONObject,
+        decisions: Map<String, MergeItemDecision> = emptyMap(),
+    ): Map<Long, Long> {
         mergeSimpleEntityTable(result, remote, table = "audio_works",
             keys = { row -> listOfNotNull(row.normalizedText("syncId")?.let { "sync:$it" }) },
+            allowInsert = { incoming ->
+                lookupDecision(decisions, null, incoming, ::audioDiffItemKey) != MergeItemDecision.SKIP
+            },
             mergeMatched = { local, incoming ->
-                val remoteTime = runCatching { java.time.Instant.parse(incoming.optString("updatedAt")) }.getOrNull()
-                val localTime = runCatching { java.time.Instant.parse(local.optString("updatedAt")) }.getOrNull()
-                if (remoteTime != null && (localTime == null || remoteTime > localTime)) {
+                val applyRemote = when (lookupDecision(decisions, local, incoming, ::audioDiffItemKey)) {
+                    MergeItemDecision.USE_REMOTE -> true
+                    MergeItemDecision.KEEP_LOCAL, MergeItemDecision.SKIP -> false
+                    null -> {
+                        val remoteTime = runCatching { java.time.Instant.parse(incoming.optString("updatedAt")) }.getOrNull()
+                        val localTime = runCatching { java.time.Instant.parse(local.optString("updatedAt")) }.getOrNull()
+                        remoteTime != null && (localTime == null || remoteTime > localTime)
+                    }
+                }
+                if (applyRemote) {
                     incoming.keys().forEach { key -> if (key != "id" && key != "syncId") local.put(key, incoming.opt(key)) }
                 }
             },
@@ -51,11 +296,20 @@ internal object NativeBackupMerger {
                 row.positiveLong("bangumiId")?.let { "bgm:$it" },
                 row.normalizedText("vndbId")?.takeIf { it.matches(Regex("v[1-9]\\d{0,8}")) }?.let { "vndb:$it" },
             ) },
+            allowInsert = { incoming ->
+                lookupDecision(decisions, null, incoming, ::gameDiffItemKey) != MergeItemDecision.SKIP
+            },
             mergeMatched = { local, incoming ->
-                // Last edit wins, including corrections to zero and deletion tombstones.
-                val incomingTime = runCatching { java.time.Instant.parse(incoming.optString("updatedAt")) }.getOrNull()
-                val localTime = runCatching { java.time.Instant.parse(local.optString("updatedAt")) }.getOrNull()
-                if (incomingTime != null && (localTime == null || incomingTime > localTime)) {
+                val applyRemote = when (lookupDecision(decisions, local, incoming, ::gameDiffItemKey)) {
+                    MergeItemDecision.USE_REMOTE -> true
+                    MergeItemDecision.KEEP_LOCAL, MergeItemDecision.SKIP -> false
+                    null -> {
+                        val incomingTime = runCatching { java.time.Instant.parse(incoming.optString("updatedAt")) }.getOrNull()
+                        val localTime = runCatching { java.time.Instant.parse(local.optString("updatedAt")) }.getOrNull()
+                        incomingTime != null && (localTime == null || incomingTime > localTime)
+                    }
+                }
+                if (applyRemote) {
                     incoming.keys().forEach { key -> if (key != "id" && key != "syncId") local.put(key, incoming.opt(key)) }
                 }
             },
@@ -182,7 +436,24 @@ internal object NativeBackupMerger {
                 row.remapNullable("seriesId", seriesMap)
             },
             canMatch = ::canMatchAnime,
-            mergeMatched = ::mergeAnime,
+            allowInsert = { incoming ->
+                lookupDecision(decisions, null, incoming, ::animeDiffItemKey) != MergeItemDecision.SKIP
+            },
+            mergeMatched = { local, incoming ->
+                when (lookupDecision(decisions, local, incoming, ::animeDiffItemKey)) {
+                    MergeItemDecision.USE_REMOTE -> applyAnimeUseRemote(local, incoming)
+                    MergeItemDecision.KEEP_LOCAL, MergeItemDecision.SKIP -> {
+                        local.put(
+                            "mergedSourcesJson",
+                            encodeAnimeSourceReferences(
+                                parseAnimeSourceReferences(local.text("mergedSourcesJson")) +
+                                    parseAnimeSourceReferences(incoming.text("mergedSourcesJson")),
+                            ) ?: JSONObject.NULL,
+                        )
+                    }
+                    null -> mergeAnime(local, incoming)
+                }
+            },
         )
 
         mergeIdEntityTable(
@@ -194,9 +465,22 @@ internal object NativeBackupMerger {
                     row.remapRequired("animeId", animeMap)
             },
             key = { row ->
-                "${row.long("animeId")}|${row.nonNegativeInt("episode")}|${row.text("recordDate").orEmpty()}"
+                val identity = row.text("recordSyncId")?.let { "sync:$it" }
+                    ?: "legacy:" + (row.text("originalRecordDate") ?: row.text("recordDate")).orEmpty()
+                "${row.long("animeId")}|${row.nonNegativeInt("episode")}|$identity"
             },
-            mergeMatched = { local, incoming -> local.fillMissingFrom(incoming, "status", "recordDate") },
+            mergeMatched = { local, incoming ->
+                val localEdit = local.positiveLong("recordDateEditedAt") ?: 0
+                val incomingEdit = incoming.positiveLong("recordDateEditedAt") ?: 0
+                val incomingDate = incoming.text("recordDate").orEmpty()
+                if (incomingEdit > localEdit || (incomingEdit > 0L && incomingEdit == localEdit &&
+                        incomingDate > local.text("recordDate").orEmpty())) {
+                    local.put("recordDate", incoming.opt("recordDate"))
+                    local.put("originalRecordDate", incoming.opt("originalRecordDate"))
+                    local.put("recordDateEditedAt", incomingEdit)
+                }
+                local.fillMissingFrom(incoming, "status", "recordDate")
+            },
         )
         mergeCompositeTable(
             result,
@@ -436,6 +720,7 @@ internal object NativeBackupMerger {
         keys: (JSONObject) -> List<String>,
         prepareIncoming: (JSONObject) -> Boolean = { true },
         canMatch: (JSONObject, JSONObject) -> Boolean = { _, _ -> true },
+        allowInsert: (JSONObject) -> Boolean = { true },
         mergeMatched: (JSONObject, JSONObject) -> Unit,
     ): Map<Long, Long> {
         val localRows = result.rows(table)
@@ -463,7 +748,7 @@ internal object NativeBackupMerger {
                 idMap[remoteId] = targetId
                 mergeMatched(existing, incoming)
                 index(existing)
-            } else {
+            } else if (allowInsert(incoming)) {
                 val targetId = allocateId(remoteId, usedIds)
                 incoming.put("id", targetId)
                 usedIds += targetId
@@ -531,6 +816,40 @@ internal object NativeBackupMerger {
         result.put(table, JSONArray(localRows))
     }
 
+    private fun applyAnimeUseRemote(local: JSONObject, incoming: JSONObject) {
+        local.normalizeAnimeValues()
+        incoming.normalizeAnimeValues()
+        listOf(
+            "status",
+            "watchedEpisodes",
+            "totalEpisodes",
+            "tvEpisodes",
+            "spEpisodes",
+            "rating",
+            "ratingGrade",
+            "funRatingTier",
+            "review",
+            "memo",
+            "watchStartDate",
+            "watchFinishDate",
+            "bookReadVolumes",
+            "bookReadChapters",
+            "statusChangedAt",
+            "updatedAt",
+        ).forEach { field ->
+            local.put(field, incoming.opt(field) ?: JSONObject.NULL)
+        }
+        incoming.text("coverUrl")?.let { local.put("coverUrl", it) }
+        local.put(
+            "mergedSourcesJson",
+            encodeAnimeSourceReferences(
+                parseAnimeSourceReferences(local.text("mergedSourcesJson")) +
+                    parseAnimeSourceReferences(incoming.text("mergedSourcesJson")),
+            ) ?: JSONObject.NULL,
+        )
+        local.put("deletedAt", JSONObject.NULL)
+    }
+
     private fun mergeAnime(local: JSONObject, incoming: JSONObject) {
         local.put("sourceRatingJson", com.animeow.app.data.remote.mergeSourceRatingSnapshots(
             local.text("sourceRatingJson"), incoming.text("sourceRatingJson")) ?: JSONObject.NULL)
@@ -567,11 +886,15 @@ internal object NativeBackupMerger {
         listOf("watchedEpisodes", "totalEpisodes", "tvEpisodes", "spEpisodes").forEach { field ->
             local.putMaximumNonNegativeInt(field, incoming)
         }
+        val localStatus = local.text("status")
+        val incStatus = incoming.text("status")
+        val localUnstarted = localStatus.isNullOrBlank() || localStatus in setOf("想看", "未看")
+        val incProgressed = incStatus in setOf("在看", "搁置", "看完", "抛弃", "弃番")
         if (
-            local.text("status").isNullOrBlank() ||
-            local.text("status") in setOf("想看", "未看") && incoming.nonNegativeInt("watchedEpisodes") > 0
+            localStatus.isNullOrBlank() ||
+            (localUnstarted && (incoming.nonNegativeInt("watchedEpisodes") > 0 || incProgressed))
         ) {
-            incoming.text("status")?.let {
+            incStatus?.let {
                 local.put("status", it)
                 local.put("statusChangedAt", incoming.opt("statusChangedAt") ?: JSONObject.NULL)
             }

@@ -1,7 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { formatCarrierLabel, statusOptionsFor, studioApi } from '../api'
+import {
+  animateFlipMorph,
+  captureVisibleRects,
+  computeStaggerDelayMs,
+  MOTION_DURATION,
+  MOTION_EASING,
+  type MotionRect
+} from '../utils/continuityMotion'
 import { useDraggablePanel, useFloatingLayer } from '../utils/floatingLayer'
-import { startNativeWindowDragFromEvent } from '../utils/popout'
+import { argbIntToHex, useWatchStatuses } from '../utils/taxonomy'
 import { matchLocalWorkWithSuspicion } from '../utils/titleMatch'
 import { LoadingSpinner, SkeletonRows } from './LoadingIndicator'
 import { StudioSelect } from './StudioSelect'
@@ -9,7 +17,8 @@ import type {
   CuratorItem,
   MediaCarrier,
   RemoteCatalogHit,
-  StudioThemeId
+  StudioThemeId,
+  WatchStatusItem
 } from '../types'
 
 export type CommandPaletteTab = 'local' | 'online' | 'bangumi' | 'vndb' | 'dlsite' | 'manual'
@@ -28,6 +37,7 @@ interface CommandPaletteModalProps {
   onItemCreated: () => Promise<void>
   onPopOut?: () => void
   standalone?: boolean
+  watchStatuses?: WatchStatusItem[]
 }
 
 const CARRIER_SCOPE_TABS: Array<{ value: CarrierScope; label: string }> = [
@@ -86,7 +96,8 @@ export function CommandPaletteModal({
   onOpenQuickCapture,
   onItemCreated,
   onPopOut,
-  standalone = false
+  standalone = false,
+  watchStatuses: watchStatusesProp
 }: CommandPaletteModalProps) {
   // 归入 panel 浮动池：不再全屏遮罩锁死，可与作品详情、AI 助手、速记自由互点置顶
   const { zIndex: panelZ, bringToFront } = useFloatingLayer(open, 'panel')
@@ -120,31 +131,62 @@ export function CommandPaletteModal({
   const [manualTotal, setManualTotal] = useState<string>('')
   const [manualStatus, setManualStatus] = useState<string>('想看')
 
+  const [localActiveIdx, setLocalActiveIdx] = useState<number>(0)
+
   const inputRef = useRef<HTMLInputElement | null>(null)
+  const localListRef = useRef<HTMLDivElement | null>(null)
+  const prevLocalRectsRef = useRef<Map<string, MotionRect>>(new Map())
+  const previousFocusRef = useRef<HTMLElement | null>(null)
+  const skipFocusRestoreRef = useRef<boolean>(false)
   const searchSeqRef = useRef<number>(0)
 
   useEffect(() => {
     if (open) {
+      if (!standalone && document.activeElement instanceof HTMLElement) {
+        previousFocusRef.current = document.activeElement
+      }
+      skipFocusRestoreRef.current = false
       const init = normalizeInitialTab(initialTab)
       setMode(init.mode)
       setCarrierScope(init.scope)
+      setLocalActiveIdx(0)
       setErrorMsg(null)
       setNotice(null)
       window.setTimeout(() => inputRef.current?.focus(), 20)
+    } else if (!standalone && previousFocusRef.current) {
+      const target = previousFocusRef.current
+      previousFocusRef.current = null
+      if (!skipFocusRestoreRef.current && target.isConnected) {
+        target.focus()
+      }
     }
-  }, [open, initialTab])
+  }, [open, initialTab, standalone])
+
+  useEffect(() => {
+    if (!open) return
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', handleEsc)
+    return () => window.removeEventListener('keydown', handleEsc)
+  }, [open, onClose])
+
+  const watchStatuses = useWatchStatuses(watchStatusesProp)
 
   useEffect(() => {
     if (carrierScope !== 'all') {
-      const opts = statusOptionsFor(carrierScope)
+      const opts = statusOptionsFor(carrierScope, undefined, watchStatuses)
       const preferred = resolveStatusForCarrier(carrierScope, unifiedIntent)
       setSingleCarrierStatus(opts.includes(preferred) ? preferred : opts[0])
     }
-  }, [carrierScope, unifiedIntent])
+  }, [carrierScope, unifiedIntent, watchStatuses])
 
   useEffect(() => {
-    setManualStatus(statusOptionsFor(manualKind)[0])
-  }, [manualKind])
+    setManualStatus(statusOptionsFor(manualKind, undefined, watchStatuses)[0])
+  }, [manualKind, watchStatuses])
 
   const localMatches = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -158,6 +200,48 @@ export function CommandPaletteModal({
       )
       .slice(0, 10)
   }, [items, query])
+
+  useEffect(() => {
+    setLocalActiveIdx(0)
+  }, [query, mode])
+
+  useEffect(() => {
+    if (localMatches.length === 0) {
+      if (localActiveIdx !== 0) setLocalActiveIdx(0)
+      return
+    }
+    if (localActiveIdx >= localMatches.length) {
+      setLocalActiveIdx(localMatches.length - 1)
+    }
+  }, [localMatches.length, localActiveIdx])
+
+  useLayoutEffect(() => {
+    if (!open || mode !== 'local') {
+      prevLocalRectsRef.current = new Map()
+      return
+    }
+    const container = localListRef.current
+    if (!container) {
+      prevLocalRectsRef.current = new Map()
+      return
+    }
+    const prevRects = prevLocalRectsRef.current
+    if (prevRects.size > 0) {
+      const rows = container.querySelectorAll<HTMLElement>('[data-flip-key]')
+      for (const row of rows) {
+        const key = row.getAttribute('data-flip-key')
+        if (!key) continue
+        const from = prevRects.get(key)
+        if (!from) continue
+        animateFlipMorph(row, from, {
+          duration: MOTION_DURATION.fast,
+          easing: MOTION_EASING.continuity,
+          skipWhenReduced: true
+        })
+      }
+    }
+    prevLocalRectsRef.current = captureVisibleRects(container, '[data-flip-key]', 'data-flip-key', 20)
+  }, [open, mode, localMatches])
 
   const findLocalMatchForHit = (hit: RemoteCatalogHit): CuratorItem | null => {
     const hitId = hit.externalId.trim()
@@ -301,8 +385,10 @@ export function CommandPaletteModal({
       void runOnlineSearch(kw, 'audio')
       return
     }
-    if (localMatches[0]) {
-      onSelectLocalItem(localMatches[0])
+    const targetItem = localMatches[localActiveIdx] ?? localMatches[0]
+    if (targetItem) {
+      skipFocusRestoreRef.current = true
+      onSelectLocalItem(targetItem)
       onClose()
     }
   }
@@ -389,7 +475,7 @@ export function CommandPaletteModal({
 
   return (
     <div
-      className="card-box floating-tool-window"
+      className={`card-box floating-tool-window command-palette-window ${standalone ? 'is-standalone' : 'is-floating'}`}
       onPointerDownCapture={standalone ? undefined : bringToFront}
       style={
         standalone
@@ -405,7 +491,7 @@ export function CommandPaletteModal({
               flexDirection: 'column',
               overflow: 'hidden'
             }
-          : {
+          : ({
               position: 'fixed',
               top: 64,
               left: '50%',
@@ -415,19 +501,16 @@ export function CommandPaletteModal({
               zIndex: panelZ,
               border: '1px solid var(--border-strong)',
               boxShadow: '0 18px 46px rgba(0, 0, 0, 0.28)',
-              transform: `translate(calc(-50% + ${panelOffset.x}px), ${panelOffset.y}px)`
-            }
+              '--palette-x': `${panelOffset.x}px`,
+              '--palette-y': `${panelOffset.y}px`
+            } as CSSProperties)
       }
     >
-      {/* 独立顶部拖拽标题栏：任意空白处可拖动，双击归位 */}
+      {/* 独立顶部拖拽标题栏：任意空白处可拖动，双击归位（仅主窗内浮窗模式展示） */}
+      {!standalone && (
       <div
-        {...(standalone ? {} : panelDragHandlers)}
-        onMouseDown={standalone ? startNativeWindowDragFromEvent : undefined}
-        title={
-          standalone
-            ? '按住标题栏可拖到桌面任意位置或副屏，双击最大化'
-            : '按住标题栏可自由拖动窗口，双击归位'
-        }
+        {...panelDragHandlers}
+        title="按住标题栏可自由拖动窗口，双击归位"
         style={{
           padding: '7px 12px',
           background: 'var(--bg-panel)',
@@ -449,7 +532,7 @@ export function CommandPaletteModal({
           <span className="badge badge-accent mono">Ctrl+K</span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          {!standalone && onPopOut && (
+          {onPopOut && (
             <button
               type="button"
               className="btn btn-ghost"
@@ -460,7 +543,7 @@ export function CommandPaletteModal({
               独立窗口
             </button>
           )}
-          {!standalone && panelMoved && (
+          {panelMoved && (
             <button
               type="button"
               className="btn btn-ghost"
@@ -471,10 +554,11 @@ export function CommandPaletteModal({
             </button>
           )}
           <button type="button" className="btn btn-ghost mono" style={{ height: 24 }} onClick={onClose}>
-            {standalone ? '关闭' : 'ESC 关闭'}
+            ESC 关闭
           </button>
         </div>
       </div>
+      )}
 
       {/* 模式切换与载体切换条 */}
       <div
@@ -486,7 +570,8 @@ export function CommandPaletteModal({
           justifyContent: 'space-between',
           alignItems: 'center',
           gap: 8,
-          flexWrap: 'wrap'
+          flexWrap: 'wrap',
+          flexShrink: 0
         }}
       >
         <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
@@ -542,7 +627,8 @@ export function CommandPaletteModal({
             display: 'flex',
             gap: 8,
             alignItems: 'center',
-            flexWrap: 'wrap'
+            flexWrap: 'wrap',
+            flexShrink: 0
           }}
         >
           <input
@@ -553,6 +639,12 @@ export function CommandPaletteModal({
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing || e.keyCode === 229) return
+              if (mode === 'local' && localMatches.length > 0 && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+                e.preventDefault()
+                const delta = e.key === 'ArrowDown' ? 1 : -1
+                setLocalActiveIdx((prev) => (prev + delta + localMatches.length) % localMatches.length)
+                return
+              }
               if (e.key !== 'Enter') return
               if (mode === 'online') void runOnlineSearch(query)
               else handleLocalEnter()
@@ -594,10 +686,17 @@ export function CommandPaletteModal({
                   zIndex={panelZ + 40}
                   minMenuWidth={128}
                   maxMenuWidth={170}
-                  options={statusOptionsFor(carrierScope).map((st) => ({
-                    value: st,
-                    label: `入库为：${st}`
-                  }))}
+                  options={statusOptionsFor(carrierScope, singleCarrierStatus, watchStatuses).map((st) => {
+                    const ws =
+                      carrierScope === 'anime' || carrierScope === 'book'
+                        ? watchStatuses.find((w) => w.name === st)
+                        : undefined
+                    return {
+                      value: st,
+                      label: `入库为：${st}`,
+                      dotColor: ws ? argbIntToHex(ws.color) ?? undefined : undefined
+                    }
+                  })}
                 />
               )}
               <button
@@ -615,27 +714,39 @@ export function CommandPaletteModal({
 
       {(errorMsg || notice) && (
         <div
+          className="command-palette-banner"
           style={{
             padding: '7px 12px',
             fontSize: '0.9231rem',
             borderBottom: '1px solid var(--border-subtle)',
             background: errorMsg ? 'rgba(181, 51, 41, 0.08)' : 'rgba(61, 105, 80, 0.08)',
             color: errorMsg ? 'var(--danger)' : 'var(--positive)',
-            fontWeight: 600
+            fontWeight: 600,
+            flexShrink: 0
           }}
         >
           {errorMsg || notice}
         </div>
       )}
 
-      <div style={{ maxHeight: 410, overflowY: 'auto', padding: 12 }}>
+      <div
+        style={
+          standalone
+            ? { flex: 1, minHeight: 0, overflowY: 'auto', padding: 12 }
+            : { maxHeight: 'min(480px, calc(100vh - 220px))', overflowY: 'auto', padding: 12 }
+        }
+      >
         {mode === 'local' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-              {localMatches.map((it) => (
+          <div key="local" className="command-palette-pane" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div ref={localListRef} style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              {localMatches.map((it, idx) => (
                 <div
                   key={`${it.kind}:${it.id}`}
+                  data-flip-key={`${it.kind}:${it.id}`}
+                  className={`command-palette-local-row ${idx === localActiveIdx ? 'is-active' : ''}`}
+                  onMouseEnter={() => setLocalActiveIdx(idx)}
                   onClick={() => {
+                    skipFocusRestoreRef.current = true
                     onSelectLocalItem(it)
                     onClose()
                   }}
@@ -675,6 +786,7 @@ export function CommandPaletteModal({
                   type="button"
                   className="btn"
                   onClick={() => {
+                    skipFocusRestoreRef.current = true
                     onOpenQuickCapture()
                     onClose()
                   }}
@@ -700,7 +812,7 @@ export function CommandPaletteModal({
         )}
 
         {mode === 'online' && (
-          <>
+          <div key="online" className="command-palette-pane">
             {searching && onlineHits.length === 0 ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '10px 4px' }}>
                 <LoadingSpinner
@@ -729,7 +841,7 @@ export function CommandPaletteModal({
                     {hitCarrierSummary}
                   </div>
                 )}
-                {onlineHits.map((hit) => {
+                {onlineHits.map((hit, idx) => {
                   const hitKey = `${hit.kind}:${hit.externalSource}:${hit.externalId}`
                   const localExisting = findLocalMatchForHit(hit)
                   const justStatus = ingestedMap[hitKey]
@@ -741,6 +853,7 @@ export function CommandPaletteModal({
                   return (
                     <div
                       key={`${hitKey}:${hit.title}`}
+                      className="command-palette-online-card"
                       style={{
                         padding: 10,
                         border: `1px solid ${isCollected ? 'var(--positive)' : 'var(--border-subtle)'}`,
@@ -752,8 +865,9 @@ export function CommandPaletteModal({
                         justifyContent: 'space-between',
                         alignItems: 'center',
                         gap: 12,
-                        transition: 'border-color 160ms ease, background 160ms ease'
-                      }}
+                        transition: 'border-color 160ms ease, background 160ms ease',
+                        '--item-delay': `${computeStaggerDelayMs(idx)}ms`
+                      } as CSSProperties}
                     >
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -821,11 +935,11 @@ export function CommandPaletteModal({
                 })}
               </div>
             )}
-          </>
+          </div>
         )}
 
         {mode === 'manual' && (
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <div key="manual" className="command-palette-pane" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <span style={{ fontSize: '0.885rem', color: 'var(--text-secondary)' }}>藏品载体</span>
               <StudioSelect
@@ -855,10 +969,17 @@ export function CommandPaletteModal({
                 zIndex={panelZ + 40}
                 minMenuWidth={140}
                 maxMenuWidth={220}
-                options={statusOptionsFor(manualKind).map((st) => ({
-                  value: st,
-                  label: st
-                }))}
+                options={statusOptionsFor(manualKind, manualStatus, watchStatuses).map((st) => {
+                  const ws =
+                    manualKind === 'anime' || manualKind === 'book'
+                      ? watchStatuses.find((w) => w.name === st)
+                      : undefined
+                  return {
+                    value: st,
+                    label: st,
+                    dotColor: ws ? argbIntToHex(ws.color) ?? undefined : undefined
+                  }
+                })}
               />
             </div>
 

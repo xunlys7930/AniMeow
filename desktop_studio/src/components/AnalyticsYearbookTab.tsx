@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import {
   classifyStatusLane,
   formatCarrierLabel,
@@ -6,10 +6,13 @@ import {
   spinePaletteColor,
   studioApi
 } from '../api'
+import { useSlidingIndicator } from '../hooks/useSlidingIndicator'
+import { computeStaggerDelayMs } from '../utils/continuityMotion'
 import { CoverImage } from './CoverImage'
 import { LoadingSpinner } from './LoadingIndicator'
 import { StudioSelect } from './StudioSelect'
 import { useStudioDialog } from './StudioDialog'
+import { WatchFootprintCalendar } from './WatchFootprintCalendar'
 import type {
   CuratorItem,
   MediaCarrier,
@@ -21,6 +24,7 @@ interface AnalyticsYearbookTabProps {
   items: CuratorItem[]
   mediaBaseUrl: string
   onSelectWork: (kind: MediaCarrier, id: number) => void
+  onDataChanged?: () => void | Promise<void>
 }
 
 type TierRank = TierListEntry['tier']
@@ -69,13 +73,21 @@ function heatCellLevel(seconds: number): number {
 /**
  * 06 · 数据透视年鉴：评分分布与分差散点图、时长热力日历与可拖拽 S-D 个人神作榜。
  */
-export function AnalyticsYearbookTab({
+export const AnalyticsYearbookTab = memo(function AnalyticsYearbookTab({
   items,
   mediaBaseUrl,
-  onSelectWork
+  onSelectWork,
+  onDataChanged
 }: AnalyticsYearbookTabProps) {
   const dialog = useStudioDialog()
   const [carrierFilter, setCarrierFilter] = useState<'all' | MediaCarrier>('all')
+  const carrierSegRef = useRef<HTMLDivElement | null>(null)
+  const carrierIndicator = useSlidingIndicator(
+    carrierSegRef,
+    '.segmented-btn.active',
+    [carrierFilter],
+    { axis: 'x', stretchOnMove: true }
+  )
   const [sessions, setSessions] = useState<PlaySessionRow[]>([])
   const [tierEntries, setTierEntries] = useState<TierListEntry[]>([])
   const [loadingAux, setLoadingAux] = useState<boolean>(true)
@@ -896,7 +908,22 @@ export function AnalyticsYearbookTab({
           <span className="heading-font" style={{ fontWeight: 700, fontSize: '1.0769rem' }}>
             数据透视年鉴 · Yearbook & Tier List
           </span>
-          <div className="segmented-group">
+          <div
+            ref={carrierSegRef}
+            className={`segmented-group ${carrierIndicator.box ? 'has-sliding-pill' : ''}`}
+          >
+            {carrierIndicator.box && (
+              <span
+                ref={carrierIndicator.indicatorRef}
+                className="sliding-pill segmented-sliding-pill"
+                aria-hidden="true"
+                style={{
+                  width: carrierIndicator.box.width,
+                  height: carrierIndicator.box.height,
+                  transform: `translate3d(${carrierIndicator.box.left}px, ${carrierIndicator.box.top}px, 0)`
+                }}
+              />
+            )}
             {(
               [
                 ['all', '全载体'],
@@ -938,13 +965,14 @@ export function AnalyticsYearbookTab({
 
           {/* 1. 顶部 KPI 概览条 */}
           <section
+            key={`kpi:${carrierFilter}`}
             style={{
               display: 'grid',
               gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
               gap: 10
             }}
           >
-            <div className="card-box" style={{ padding: 12 }}>
+            <div className="card-box yearbook-kpi-card" style={{ padding: 12, '--item-delay': '0ms' } as CSSProperties}>
               <div style={{ fontSize: '0.8846rem', color: 'var(--text-muted)' }}>当前范围藏品总数</div>
               <div className="mono" style={{ fontSize: '1.6923rem', fontWeight: 700, marginTop: 4 }}>
                 {metrics.total}
@@ -954,7 +982,7 @@ export function AnalyticsYearbookTab({
               </div>
             </div>
 
-            <div className="card-box" style={{ padding: 12 }}>
+            <div className="card-box yearbook-kpi-card" style={{ padding: 12, '--item-delay': '22ms' } as CSSProperties}>
               <div style={{ fontSize: '0.8846rem', color: 'var(--text-muted)' }}>个人平均评分</div>
               <div className="mono" style={{ fontSize: '1.6923rem', fontWeight: 700, marginTop: 4, color: 'var(--accent)' }}>
                 {metrics.avgPersonal != null ? metrics.avgPersonal.toFixed(2) : '—'}
@@ -964,7 +992,7 @@ export function AnalyticsYearbookTab({
               </div>
             </div>
 
-            <div className="card-box" style={{ padding: 12 }}>
+            <div className="card-box yearbook-kpi-card" style={{ padding: 12, '--item-delay': '44ms' } as CSSProperties}>
               <div style={{ fontSize: '0.8846rem', color: 'var(--text-muted)' }}>相对外部均分平均分差 (Δ)</div>
               <div
                 className="mono"
@@ -995,7 +1023,7 @@ export function AnalyticsYearbookTab({
               </div>
             </div>
 
-            <div className="card-box" style={{ padding: 12 }}>
+            <div className="card-box yearbook-kpi-card" style={{ padding: 12, '--item-delay': '66ms' } as CSSProperties}>
               <div style={{ fontSize: '0.8846rem', color: 'var(--text-muted)' }}>累计消耗进度</div>
               <div className="mono" style={{ fontSize: '1.3846rem', fontWeight: 700, marginTop: 6 }}>
                 {metrics.totalWatchedEpisodes} 集 · {Math.round(metrics.totalGameMinutes / 60)}h 游戏
@@ -1038,7 +1066,7 @@ export function AnalyticsYearbookTab({
                     padding: '16px 4px 4px'
                   }}
                 >
-                  {scoreBuckets.counts.map((b) => {
+                  {scoreBuckets.counts.map((b, idx) => {
                     const pct = Math.round((b.count / scoreBuckets.maxCount) * 100)
                     return (
                       <div
@@ -1057,13 +1085,16 @@ export function AnalyticsYearbookTab({
                           {b.count > 0 ? b.count : ''}
                         </span>
                         <div
+                          key={`${carrierFilter}:${b.bucket}`}
+                          className="yearbook-bar-fill"
                           style={{
                             width: '100%',
                             height: `${Math.max(b.count > 0 ? 8 : 2, pct)}%`,
                             background: b.count > 0 ? 'var(--accent)' : 'var(--border-subtle)',
                             opacity: b.count > 0 ? 0.88 : 0.35,
-                            borderRadius: 'var(--radius-sm)'
-                          }}
+                            borderRadius: 'var(--radius-sm)',
+                            '--item-delay': `${computeStaggerDelayMs(idx, 16, 10)}ms`
+                          } as CSSProperties}
                         />
                         <span className="mono" style={{ fontSize: '0.8077rem', color: 'var(--text-muted)' }}>
                           {b.bucket}
@@ -1287,6 +1318,16 @@ export function AnalyticsYearbookTab({
               )}
             </div>
           </section>
+
+          {/* 2.5 个人追番足迹日历（单集观看日期查看、改期与按日期补录） */}
+          {(carrierFilter === 'all' || carrierFilter === 'anime') && (
+            <WatchFootprintCalendar
+              items={items}
+              mediaBaseUrl={mediaBaseUrl}
+              onSelectWork={onSelectWork}
+              onDataChanged={onDataChanged}
+            />
+          )}
 
           {/* 3. 月度陪伴与游玩时长热力日历 + 藏品发售年份谱系 */}
           <section
@@ -2084,4 +2125,4 @@ export function AnalyticsYearbookTab({
       )}
     </div>
   )
-}
+})

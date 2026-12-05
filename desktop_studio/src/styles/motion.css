@@ -1,0 +1,759 @@
+/* ============================================================================
+ * 追番喵桌面工坊 · 独立动效 Token、全局减弱动态效果与连续性治理层
+ * 与 styles.css 解耦，供全工作台及后续连续过渡改造复用。
+ * ============================================================================ */
+
+:root {
+  --ease-continuity: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-snappy: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-morph: cubic-bezier(0.24, 0.84, 0.24, 1);
+  --dur-fast: 140ms;
+  --dur-base: 180ms;
+  --dur-morph: 220ms;
+  --dur-reduced: 150ms;
+  --stagger-step: 22ms;
+}
+
+/* 治理高频布局重排与模糊重绘开销（覆盖 styles.css 旧定义，不继续膨胀单文件） */
+.agent-drawer {
+  background: var(--bg-elevated);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  transition: box-shadow var(--dur-base) ease;
+}
+
+.shelf-card,
+.kanban-card {
+  contain: layout style paint;
+}
+
+.shelf-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 300px;
+  transition:
+    transform var(--dur-base) var(--ease-snappy),
+    border-color var(--dur-fast) ease;
+}
+
+.cinema-stage-menu {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.agent-scroll-bottom-btn,
+.agent-floating-pill {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: var(--bg-elevated);
+}
+
+.shelf-glass-pill,
+.shelf-quick-btn {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: rgba(16, 18, 22, 0.78);
+}
+
+.studio-sidebar {
+  will-change: auto;
+  transition:
+    width var(--dur-fast) var(--ease-continuity),
+    opacity var(--dur-fast) ease,
+    border-right-color var(--dur-fast) ease;
+}
+
+.studio-sidebar-inner {
+  transition: transform var(--dur-fast) var(--ease-continuity);
+}
+
+.topbar-collapsed-brand {
+  transition:
+    max-width var(--dur-fast) var(--ease-continuity),
+    opacity var(--dur-fast) ease,
+    transform var(--dur-fast) var(--ease-continuity),
+    background var(--dur-fast) ease;
+}
+
+/* View Transitions API 统一默认节奏（带降级） */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: var(--dur-base);
+  animation-timing-function: var(--ease-continuity);
+}
+
+[data-reduce-motion='true']::view-transition-old(root),
+[data-reduce-motion='true']::view-transition-new(root) {
+  animation-duration: var(--dur-reduced);
+  animation-timing-function: ease;
+}
+
+/* 系统级「减弱动态效果」与软件内设置对齐全局覆盖 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .studio-spinner {
+    animation: studioSpin 1.6s linear infinite !important;
+  }
+
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation-duration: var(--dur-reduced) !important;
+    animation-timing-function: ease !important;
+  }
+
+  .studio-select-highlight-pill,
+  .sliding-pill {
+    display: none !important;
+  }
+
+  .tree-pill-group.has-sliding-pill .tree-item.active,
+  .segmented-group.has-sliding-pill .segmented-btn.active,
+  .segmented-group.has-sliding-pill .segmented-btn.active:hover {
+    background: var(--accent) !important;
+  }
+
+  .tab-strip.has-sliding-indicator .workspace-tab.active {
+    border-top-color: var(--accent) !important;
+  }
+}
+
+[data-reduce-motion='true'] .studio-select-highlight-pill,
+[data-reduce-motion='true'] .sliding-pill {
+  display: none !important;
+}
+
+[data-reduce-motion='true'] .tree-pill-group.has-sliding-pill .tree-item.active,
+[data-reduce-motion='true'] .segmented-group.has-sliding-pill .segmented-btn.active,
+[data-reduce-motion='true'] .segmented-group.has-sliding-pill .segmented-btn.active:hover {
+  background: var(--accent) !important;
+}
+
+[data-reduce-motion='true'] .tab-strip.has-sliding-indicator .workspace-tab.active {
+  border-top-color: var(--accent) !important;
+}
+
+/* ============================================================================
+ * FE-03：StudioSelect 锚点展开、选项交错淡入与滑动高亮层
+ * ============================================================================ */
+@keyframes studioSelectRevealBelow {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes studioSelectRevealAbove {
+  from {
+    opacity: 0;
+    transform: translateY(calc(-100% + 6px)) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(-100%) scale(1);
+  }
+}
+
+@keyframes studioSelectItemIn {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.studio-select-trigger .studio-select-chevron {
+  transition: transform var(--dur-fast) var(--ease-continuity);
+}
+
+.studio-select-popover.is-below {
+  transform-origin: var(--select-origin-x, 24px) 0%;
+  animation: studioSelectRevealBelow var(--dur-fast) var(--ease-continuity) both;
+}
+
+.studio-select-popover.is-above {
+  transform-origin: var(--select-origin-x, 24px) 100%;
+  animation: studioSelectRevealAbove var(--dur-fast) var(--ease-continuity) both;
+}
+
+.studio-select-list {
+  position: relative;
+}
+
+.studio-select-highlight-pill {
+  position: absolute;
+  left: 5px;
+  right: 5px;
+  top: 0;
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover);
+  pointer-events: none;
+  z-index: 0;
+  transition:
+    transform var(--dur-fast) var(--ease-continuity),
+    opacity var(--dur-fast) ease;
+}
+
+.studio-select-option {
+  position: relative;
+  z-index: 1;
+}
+
+.studio-select-list.has-highlight-pill .studio-select-option.is-highlighted:not(.is-selected),
+.studio-select-list.has-highlight-pill .studio-select-option:hover:not(.is-selected):not(:disabled) {
+  background: transparent;
+}
+
+/* 取消选项逐行交错并发动画防卡顿，保持滑动高亮层 GPU 合成 */
+.studio-select-popover:not(.is-filtering) .studio-select-option {
+  animation: none;
+}
+
+.studio-select-highlight-pill {
+  will-change: transform;
+  backface-visibility: hidden;
+}
+
+.studio-select-popover.is-filtering .studio-select-option {
+  animation: none;
+}
+
+/* ============================================================================
+ * FE-03：主题化分段控件 .view-seg 与 CommandPaletteModal 连续过渡
+ * ============================================================================ */
+.view-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+
+.view-seg-btn {
+  height: 24px;
+  padding: 0 9px;
+  border: none;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 0.8462rem;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) ease,
+    color var(--dur-fast) ease;
+}
+
+.view-seg-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.view-seg-btn.active {
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}
+
+@keyframes commandPaletteIn {
+  from {
+    opacity: 0;
+    transform: translate(calc(-50% + var(--palette-x, 0px)), calc(var(--palette-y, 0px) - 8px)) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate(calc(-50% + var(--palette-x, 0px)), var(--palette-y, 0px)) scale(1);
+  }
+}
+
+@keyframes commandPalettePaneIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes commandPaletteItemIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes commandPaletteBannerIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.command-palette-window.is-floating {
+  transform: translate(calc(-50% + var(--palette-x, 0px)), var(--palette-y, 0px));
+  animation: commandPaletteIn var(--dur-fast) var(--ease-continuity) both;
+}
+
+.command-palette-pane {
+  animation: commandPalettePaneIn var(--dur-fast) var(--ease-continuity) both;
+}
+
+.command-palette-banner {
+  animation: commandPaletteBannerIn var(--dur-fast) var(--ease-continuity) both;
+}
+
+.command-palette-local-row {
+  transition:
+    border-color var(--dur-fast) ease,
+    background-color var(--dur-fast) ease;
+}
+
+.command-palette-local-row:hover,
+.command-palette-local-row.is-active {
+  background: var(--bg-hover);
+  border-color: color-mix(in srgb, var(--accent) 52%, var(--border-subtle));
+}
+
+.command-palette-online-card {
+  animation: commandPaletteItemIn var(--dur-fast) var(--ease-continuity) both;
+  animation-delay: var(--item-delay, 0ms);
+}
+
+/* ============================================================================
+ * FE-04：侧栏、顶栏 Tab 与策展三模态共用滑动选中胶囊及 5 主题激活态统一
+ * ============================================================================ */
+.segmented-group,
+.view-seg,
+.tab-strip,
+.tree-pill-group {
+  position: relative;
+}
+
+.sliding-pill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: top left;
+  pointer-events: none;
+  will-change: transform;
+  backface-visibility: hidden;
+  z-index: 0;
+}
+
+/* 左侧藏品分类 / 快捷筛选滑动胶囊 */
+.tree-pill-group {
+  position: relative;
+}
+
+.tree-sliding-pill {
+  background: var(--accent);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.tree-pill-group .tree-item {
+  position: relative;
+  z-index: 1;
+  transition:
+    color var(--dur-fast) ease,
+    opacity var(--dur-fast) ease,
+    background-color var(--dur-fast) ease;
+}
+
+.tree-pill-group.has-sliding-pill .tree-item.active {
+  background: transparent;
+  color: var(--accent-fg);
+  opacity: 1;
+}
+
+.tree-item.active .tree-count {
+  color: var(--accent-fg);
+  opacity: 0.86;
+}
+
+/* 策展三模态与看板分栏分段胶囊 */
+.segmented-group.has-sliding-pill {
+  position: relative;
+}
+
+.segmented-sliding-pill {
+  background: var(--accent);
+  z-index: 0;
+}
+
+.segmented-group.has-sliding-pill .segmented-btn {
+  position: relative;
+  z-index: 1;
+  transition:
+    color var(--dur-fast) ease,
+    background-color var(--dur-fast) ease;
+}
+
+.segmented-group.has-sliding-pill .segmented-btn.active,
+.segmented-group.has-sliding-pill .segmented-btn.active:hover {
+  background: transparent;
+  color: var(--accent-fg);
+}
+
+/* 顶栏工作区 Tab 顶部滑动指示条与内容区过渡 */
+.tab-strip.has-sliding-indicator {
+  position: relative;
+}
+
+.tab-strip-indicator {
+  background: var(--accent);
+  border-radius: 0 0 2px 2px;
+  z-index: 3;
+}
+
+.tab-strip.has-sliding-indicator .workspace-tab.active {
+  border-top-color: transparent;
+}
+
+.workspace-pane.is-active {
+  animation: studioTabFadeIn var(--dur-fast) var(--ease-continuity);
+}
+
+@keyframes curatorSubviewIn {
+  from {
+    opacity: 0;
+    transform: translateX(var(--view-enter-x, 0px));
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.curator-subview-stage {
+  animation: curatorSubviewIn var(--dur-fast) var(--ease-continuity);
+}
+
+/* ============================================================================
+ * FE-02：悬浮属性检视器克制生长节奏与头图层次精修
+ * ============================================================================ */
+.studio-inspector {
+  animation: none;
+  transform-origin: center center;
+  transform: translate(var(--inspector-x, 0px), var(--inspector-y, 0px));
+  will-change: transform, opacity;
+}
+
+@keyframes inspectorSlideIn {
+  from {
+    opacity: 0;
+    transform: translate(calc(var(--inspector-x, 0px) + 18px), var(--inspector-y, 0px)) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate(var(--inspector-x, 0px), var(--inspector-y, 0px)) scale(1);
+  }
+}
+
+.studio-inspector.is-fallback-enter {
+  animation: inspectorSlideIn 240ms var(--ease-snappy) both;
+}
+
+@keyframes inspectorCoverPop {
+  from {
+    opacity: 0.45;
+    transform: scale(0.93);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.inspector-hero {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--accent) 5%, var(--bg-panel)) 0%,
+    var(--bg-elevated) 100%
+  );
+}
+
+.inspector-hero-cover {
+  border-radius: max(4px, calc(var(--radius-card) - 4px));
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+}
+
+.inspector-hero-cover.is-item-switch {
+  animation: inspectorCoverPop 200ms var(--ease-snappy) both;
+}
+
+@keyframes inspectorBodyReveal {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+[data-theme] .studio-dialog-backdrop .studio-dialog-card {
+  border-radius: var(--radius-card);
+}
+
+.inspector-body-stage {
+  animation: inspectorBodyReveal var(--dur-base) var(--ease-snappy) both;
+}
+
+.inspector-hero-meta.is-morph-reveal,
+.inspector-body-stage.is-morph-reveal {
+  animation: inspectorBodyReveal 220ms var(--ease-morph) 130ms both;
+}
+
+.inspector-cover-morph-ghost {
+  position: fixed;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  pointer-events: none;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+  will-change: transform, opacity;
+  backface-visibility: hidden;
+}
+
+.inspector-cover-morph-img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+.inspector-cover-morph-fallback {
+  width: 100%;
+  height: 100%;
+  padding: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  font-weight: 700;
+  font-size: 0.9231rem;
+  line-height: 1.35;
+  color: rgba(255, 255, 255, 0.92);
+  word-break: break-word;
+}
+
+[data-reduce-motion='true'] .studio-inspector.is-fallback-enter,
+[data-reduce-motion='true'] .inspector-hero-cover.is-item-switch,
+[data-reduce-motion='true'] .inspector-hero-meta.is-morph-reveal,
+[data-reduce-motion='true'] .inspector-body-stage,
+[data-reduce-motion='true'] .inspector-body-stage.is-morph-reveal {
+  animation: none !important;
+}
+
+[data-reduce-motion='true'] .inspector-cover-morph-ghost {
+  display: none !important;
+}
+
+/* ============================================================================
+ * FE-08：数字等宽对齐、.view-seg 滑块、年鉴柱图生长与放送日历轻过渡
+ * ============================================================================ */
+.mono,
+.tree-count,
+.badge.mono {
+  font-variant-numeric: tabular-nums;
+}
+
+.view-seg.has-sliding-pill {
+  position: relative;
+}
+
+.view-seg-sliding-pill {
+  background: var(--accent);
+  border-radius: calc(var(--radius-sm) - 2px);
+  z-index: 0;
+}
+
+.view-seg.has-sliding-pill .view-seg-btn {
+  position: relative;
+  z-index: 1;
+}
+
+.view-seg.has-sliding-pill .view-seg-btn.active,
+.view-seg.has-sliding-pill .view-seg-btn.active:hover {
+  background: transparent;
+  color: var(--accent-fg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .view-seg.has-sliding-pill .view-seg-btn.active,
+  .view-seg.has-sliding-pill .view-seg-btn.active:hover {
+    background: var(--accent) !important;
+  }
+}
+
+[data-reduce-motion='true'] .view-seg.has-sliding-pill .view-seg-btn.active,
+[data-reduce-motion='true'] .view-seg.has-sliding-pill .view-seg-btn.active:hover {
+  background: var(--accent) !important;
+}
+
+@keyframes yearbookKpiIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes yearbookBarGrow {
+  from {
+    transform: scaleY(0.08);
+    opacity: 0.45;
+  }
+  to {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.yearbook-kpi-card {
+  transition:
+    border-color var(--dur-fast) ease,
+    transform var(--dur-fast) var(--ease-continuity),
+    box-shadow var(--dur-fast) ease;
+  animation: yearbookKpiIn var(--dur-fast) var(--ease-continuity) both;
+  animation-delay: var(--item-delay, 0ms);
+}
+
+.yearbook-kpi-card:hover {
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border-subtle));
+  transform: translateY(-1px);
+}
+
+.yearbook-bar-fill {
+  transform-origin: bottom center;
+  animation: yearbookBarGrow var(--dur-morph) var(--ease-continuity) both;
+  animation-delay: var(--item-delay, 0ms);
+  transition: filter var(--dur-fast) ease;
+}
+
+.yearbook-bar-fill:hover {
+  filter: brightness(1.08);
+}
+
+@keyframes broadcastStageIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.broadcast-stage {
+  animation: broadcastStageIn var(--dur-fast) var(--ease-continuity);
+}
+
+.discovery-loading-state {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.discovery-refresh-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.discovery-refresh-strip-label {
+  font-size: 0.8846rem;
+  color: var(--text-muted);
+}
+
+.discovery-grid-wrap {
+  transition: opacity var(--dur-fast) ease;
+}
+
+.discovery-grid-wrap.is-refreshing {
+  opacity: 0.68;
+}
+
+/* ============================================================================
+ * FE-09：高频弹层遮罩层次统一、同心圆角与无障碍焦点环
+ * ============================================================================ */
+.modal-backdrop,
+.studio-dialog-backdrop {
+  background: rgba(12, 13, 17, 0.52);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.modal-backdrop {
+  animation: studioBackdropIn var(--dur-fast) ease;
+}
+
+.modal-backdrop > div {
+  animation: studioModalIn var(--dur-base) var(--ease-continuity);
+}
+
+.settings-modal {
+  border-radius: var(--radius-card);
+}
+
+.settings-modal .card-box,
+.library-maintenance-modal .card-box {
+  border-radius: max(4px, calc(var(--radius-card) - 4px));
+}
+
+.studio-dialog-icon {
+  border-radius: max(4px, calc(var(--radius-card) - 4px));
+}
+
+.studio-sidebar button:focus-visible,
+.studio-topbar button:focus-visible,
+.modal-backdrop button:focus-visible,
+.modal-backdrop input:focus-visible,
+.studio-dialog-backdrop button:focus-visible,
+.agent-drawer button:focus-visible,
+.studio-inspector button:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 72%, transparent);
+  outline-offset: 1px;
+}
+
+.workspace-tab:focus-visible,
+.segmented-btn:focus-visible,
+.view-seg-btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 72%, transparent);
+  outline-offset: -2px;
+}

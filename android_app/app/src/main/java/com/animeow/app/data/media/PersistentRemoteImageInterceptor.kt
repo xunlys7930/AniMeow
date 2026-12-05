@@ -3,6 +3,7 @@ package com.animeow.app.data.media
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.LruCache
 import coil.intercept.Interceptor
 import coil.request.ImageResult
 import com.animeow.app.data.preferences.DiscoveryNetworkSettings
@@ -11,9 +12,12 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -31,6 +35,20 @@ import kotlin.coroutines.resume
 internal class PersistentRemoteImageInterceptor(context: Context) : Interceptor {
     private val preferences = DiscoveryPreferences(context.applicationContext)
     private val store = PersistentRemoteImageStore(context.applicationContext)
+    private val settingsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var cachedSettings: DiscoveryNetworkSettings? = null
+
+    init {
+        settingsScope.launch {
+            runCatching {
+                preferences.settings.collect { latest ->
+                    cachedSettings = latest
+                }
+            }
+        }
+    }
 
     override suspend fun intercept(chain: Interceptor.Chain): ImageResult {
         val source = chain.request.data.remoteUrlOrNull() ?: return chain.proceed(chain.request)
@@ -40,7 +58,9 @@ internal class PersistentRemoteImageInterceptor(context: Context) : Interceptor 
             chain.request.headers["Authorization"] != null ||
             runCatching { java.net.URI(source).path.startsWith("/api/community/") }.getOrDefault(false)
         ) return chain.proceed(chain.request)
-        val settings = runCatching { preferences.snapshot() }.getOrDefault(DiscoveryNetworkSettings())
+        val settings = cachedSettings ?: runCatching { preferences.snapshot() }
+            .getOrDefault(DiscoveryNetworkSettings())
+            .also { cachedSettings = it }
         if (chain.request.diskCacheKey?.startsWith("game-cover:") == true && settings.publicDataRoute == com.animeow.app.data.preferences.PublicDataRoute.DIRECT) return chain.proceed(chain.request)
         val localFile = store.resolve(source, settings) ?: return if (settings.publicDataRoute == com.animeow.app.data.preferences.PublicDataRoute.SERVER) {
             val url = publicServerImageUrl(source, com.animeow.app.BuildConfig.CLOUD_API_BASE)
@@ -51,22 +71,38 @@ internal class PersistentRemoteImageInterceptor(context: Context) : Interceptor 
     }
 }
 
-private class PersistentRemoteImageStore(context: Context) {
-    private val directory = File(context.filesDir, REMOTE_COVER_DIRECTORY).apply { mkdirs() }
+internal class PersistentRemoteImageStore(
+    context: Context,
+    private val directory: File = File(context.filesDir, REMOTE_COVER_DIRECTORY).apply { mkdirs() },
+    private val nowProvider: () -> Long = System::currentTimeMillis,
+) {
     private val locks = Array(64) { Mutex() }
     private val alternatives = RemoteCoverAlternatives(context)
+    private val verifiedFiles = LruCache<String, Long>(VERIFIED_CACHE_ENTRIES)
 
     suspend fun resolve(source: String, settings: DiscoveryNetworkSettings): File? = withContext(Dispatchers.IO) {
         val canonical = canonicalRemoteImageUrl(source, settings.bangumiImageProxyBase) ?: return@withContext null
         val key = canonical.sha256()
         val destination = File(directory, "$key.jpg")
+        val lastTouch = verifiedFiles.get(key)
+        if (lastTouch != null && destination.isFile && destination.length() > 0L) {
+            val now = nowProvider()
+            if (now - lastTouch >= TOUCH_INTERVAL_MS) {
+                destination.setLastModified(now)
+                verifiedFiles.put(key, now)
+            }
+            return@withContext destination
+        }
         val failureMarker = File(directory, "$key.failed")
         locks[(key.hashCode() and Int.MAX_VALUE) % locks.size].withLock {
             if (destination.isUsableImage()) {
-                destination.setLastModified(System.currentTimeMillis())
+                val now = nowProvider()
+                destination.setLastModified(now)
                 failureMarker.delete()
+                verifiedFiles.put(key, now)
                 return@withLock destination
             }
+            verifiedFiles.remove(key)
             if (destination.exists()) destination.delete()
             val candidates = buildList {
                 add(canonical)
@@ -92,8 +128,10 @@ private class PersistentRemoteImageStore(context: Context) {
                 if (winner != null) {
                     currentCoroutineContext().ensureActive()
                     if (!winner.renameTo(destination)) winner.copyTo(destination, overwrite = true)
-                    destination.setLastModified(System.currentTimeMillis())
+                    val now = nowProvider()
+                    destination.setLastModified(now)
                     failureMarker.delete()
+                    verifiedFiles.put(key, now)
                     pruneIfNeeded(destination)
                     return@withLock destination
                 }
@@ -103,7 +141,7 @@ private class PersistentRemoteImageStore(context: Context) {
             failureMarker.apply {
                 parentFile?.mkdirs()
                 runCatching { writeText(candidateFingerprint) }
-                setLastModified(System.currentTimeMillis())
+                setLastModified(nowProvider())
             }
             null
         }
@@ -145,13 +183,13 @@ private class PersistentRemoteImageStore(context: Context) {
     private fun File.isUsableImage(decode: Boolean = false): Boolean {
         if (!isFile || length() <= 0L || length() > MAX_IMAGE_BYTES) return false
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(absolutePath, bounds)
+        runCatching { inputStream().use { BitmapFactory.decodeStream(it, null, bounds) } }
         if (bounds.outWidth !in 1..16000 || bounds.outHeight !in 1..16000) return false
         if (!decode) return true
         val options = BitmapFactory.Options().apply {
             inSampleSize = (maxOf(bounds.outWidth, bounds.outHeight) / 512).coerceAtLeast(1)
         }
-        val bitmap = BitmapFactory.decodeFile(absolutePath, options) ?: return false
+        val bitmap = runCatching { inputStream().use { BitmapFactory.decodeStream(it, null, options) } }.getOrNull() ?: return false
         bitmap.recycle()
         return true
     }
@@ -184,9 +222,11 @@ private class PersistentRemoteImageStore(context: Context) {
         const val CONNECT_TIMEOUT_MS = 4_000
         const val READ_TIMEOUT_MS = 8_000
         const val MAX_IMAGE_BYTES = 20L * 1024 * 1024
-        const val MAX_CACHE_BYTES = 256L * 1024 * 1024
-        const val CACHE_PRUNE_TARGET_BYTES = 224L * 1024 * 1024
+        const val MAX_CACHE_BYTES = 1024L * 1024 * 1024
+        const val CACHE_PRUNE_TARGET_BYTES = 896L * 1024 * 1024
         const val FAILURE_RETRY_DELAY_MS = 60L * 60 * 1_000
+        const val TOUCH_INTERVAL_MS = 10L * 60 * 1_000
+        const val VERIFIED_CACHE_ENTRIES = 512
         const val USER_AGENT = "AniMeow/2.0 Android cover-cache"
         val downloads = Semaphore(9)
         val http = OkHttpClient.Builder().connectTimeout(CONNECT_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)

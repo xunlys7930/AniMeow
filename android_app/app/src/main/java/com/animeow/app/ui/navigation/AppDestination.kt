@@ -40,6 +40,12 @@ enum class AppDestination(
         icon = AppIcons.Statistics,
         selectedIcon = AppIcons.Statistics.selected(),
     ),
+    ASSISTANT(
+        route = "assistant",
+        label = "助手",
+        icon = AppIcons.Sparkles,
+        selectedIcon = AppIcons.Sparkles.selected(),
+    ),
     PROFILE(
         route = "profile",
         label = "我的",

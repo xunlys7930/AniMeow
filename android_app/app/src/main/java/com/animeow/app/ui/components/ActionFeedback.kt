@@ -20,6 +20,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalInspectionMode
 import com.animeow.app.R
 import com.animeow.app.ui.theme.AppearanceSettings
 
@@ -126,6 +127,15 @@ private val DisabledHapticFeedback = object : HapticFeedback {
 
 @Composable
 fun ProvideActionFeedback(settings: AppearanceSettings, content: @Composable () -> Unit) {
+    if (LocalInspectionMode.current) {
+        val previewFeedback = remember { ActionFeedback(null) }
+        CompositionLocalProvider(
+            LocalActionFeedback provides previewFeedback,
+            LocalHapticFeedback provides DisabledHapticFeedback,
+            content = content,
+        )
+        return
+    }
     val context = LocalContext.current.applicationContext
     val feedback = remember(context) { ActionFeedback(context) }
     val platformHaptic = LocalHapticFeedback.current

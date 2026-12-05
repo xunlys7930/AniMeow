@@ -1,14 +1,23 @@
 package com.animeow.app.ui.playback
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.lazy.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import com.animeow.app.ui.icons.AppIcon
+import com.animeow.app.ui.icons.AppIcons
 import com.animeow.app.AniMeowApplication
 import com.animeow.app.data.playback.*
 import com.animeow.app.ui.components.motionAnimateContentSize
@@ -30,9 +39,11 @@ internal fun PlaybackHistoryScreen(back: () -> Unit) {
     var removing by remember { mutableStateOf<List<PlaybackHistoryEntry>?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+    val associations = remember(context) { PlaybackAssociations(context) }
+    val tokens = playbackTokens()
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { rows = history.entries() }
     LaunchedEffect(history) {
         val identities = PlaybackIdentities(context)
-        val associations = PlaybackAssociations(context)
         app.database.libraryDao().getActiveAnimes().filter { it.subjectType == "anime" }.forEach { anime ->
             val key = identities.key(anime)
             val checkpoint = history.read(key)
@@ -59,6 +70,7 @@ internal fun PlaybackHistoryScreen(back: () -> Unit) {
         }
     } }
     Scaffold(
+        containerColor = tokens.colors.background,
         topBar = {
             TopAppBar(
                 title = { Text("播放历史") },
@@ -91,39 +103,13 @@ internal fun PlaybackHistoryScreen(back: () -> Unit) {
                 }
             }
             items(rows, key = { it.key }) { row ->
-                ElevatedCard(Modifier.fillMaxWidth().then(motionAnimateItem()).motionAnimateContentSize()) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            PlaybackCover(row.cover)
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(row.title, style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    listOf(row.episode, row.checkpoint?.let { "${playbackTime(it.positionMs)} / ${if (it.durationMs > 0) playbackTime(it.durationMs) else "时长未知"}" }).filterNotNull().joinToString(" · "),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                                Text(
-                                    java.text.DateFormat.getDateTimeInstance().format(java.util.Date(row.updatedAt)),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            FilledTonalButton(
-                                onClick = { open(row, false) },
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                            ) {
-                                Text(if (playbackCompleted(row.checkpoint)) "重播本集" else "继续观看")
-                            }
-                            if (remember(row) { completedPlaybackNext(row.checkpoint, PlaybackAssociations(context).read(row.key)) } != null)
-                                OutlinedButton(onClick = { open(row, false, next = true) }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) { Text("播放下一集") }
-                            if (!playbackCompleted(row.checkpoint)) TextButton(onClick = { open(row, true) }) { Text("从头播放") }
-                            TextButton(onClick = { open(row, false, true) }) { Text("查看详情") }
-                            TextButton(onClick = { removing = listOf(row) }) { Text("移除") }
-                        }
-                    }
-                }
+                val next = remember(row) { completedPlaybackNext(row.checkpoint, associations.read(row.key)) }
+                PlaybackHistoryCard(row, next != null, Modifier.then(motionAnimateItem()).motionAnimateContentSize(),
+                    resume = { open(row, false, next = next != null) },
+                    restart = { open(row, fromStart = !playbackCompleted(row.checkpoint)) },
+                    details = { open(row, fromStart = false, details = true) },
+                    remove = { removing = listOf(row) },
+                )
             }
         }
     }
@@ -131,4 +117,83 @@ internal fun PlaybackHistoryScreen(back: () -> Unit) {
         text = { Text("仅清除这 ${selected.size} 部作品的播放历史和续播位置，保留资料库已看进度、评分和下载。") },
         confirmButton = { TextButton(onClick = { selected.forEach { history.remove(it.key) }; rows = history.entries(); removing = null }) { Text("清除历史") } },
         dismissButton = { TextButton(onClick = { removing = null }) { Text("保留") } }) }
+}
+
+
+@Composable
+internal fun PlaybackHistoryCard(
+    row: PlaybackHistoryEntry, canPlayNext: Boolean, modifier: Modifier = Modifier,
+    resume: () -> Unit, restart: () -> Unit, details: () -> Unit, remove: () -> Unit,
+) {
+    val tokens = playbackTokens()
+    val completed = playbackCompleted(row.checkpoint)
+    var menu by remember { mutableStateOf(false) }
+    Surface(modifier.fillMaxWidth(), shape = tokens.card,
+        color = tokens.colors.surface, border = BorderStroke(1.dp, tokens.edge)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                val saved = row.checkpoint
+                Box(Modifier.size(60.dp, 80.dp).clip(tokens.episode)) {
+                    PlaybackCover(row.cover, modifier = Modifier.matchParentSize(), compact = true)
+                    if (saved != null && saved.durationMs > 0L) {
+                        val fraction = (saved.positionMs.toFloat() / saved.durationMs).coerceIn(0f, 1f)
+                        Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp)
+                            .background(tokens.colors.surfaceContainerLow)) {
+                            Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(tokens.progress))
+                        }
+                    }
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(row.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (row.episode.isNotBlank()) Text(row.episode, style = MaterialTheme.typography.bodyMedium)
+                    if (saved != null) Text(
+                        playbackTime(saved.positionMs) + if (saved.durationMs > 0) " / ${playbackTime(saved.durationMs)}" else " · 时长未知",
+                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = PlaybackTabularNumbers),
+                        color = tokens.colors.onSurfaceVariant,
+                    )
+                    Text(playbackHistoryRelativeTime(row.updatedAt), style = MaterialTheme.typography.labelSmall,
+                        color = tokens.colors.onSurfaceVariant)
+                }
+                Box(Modifier.align(Alignment.Top)) {
+                    IconButton(onClick = { menu = true }, modifier = Modifier.size(48.dp)) {
+                        AppIcon(AppIcons.MoreVertical, "更多播放历史操作")
+                    }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        if (canPlayNext || !completed && saved != null) {
+                            DropdownMenuItem(text = { Text(if (completed) "重播本集" else "从头播放") }, onClick = {
+                                menu = false
+                                restart()
+                            })
+                        }
+                        DropdownMenuItem(text = { Text("查看详情") }, onClick = {
+                            menu = false
+                            details()
+                        })
+                        DropdownMenuItem(text = { Text("移除") }, onClick = {
+                            menu = false
+                            remove()
+                        })
+                    }
+                }
+            }
+            FilledTonalButton(
+                onClick = resume,
+                shape = CircleShape, modifier = Modifier.align(Alignment.End).heightIn(min = 48.dp),
+            ) {
+                Text(when { canPlayNext -> "播放下一集"; completed -> "重播本集"; else -> "继续观看" })
+            }
+        }
+    }
+}
+
+internal fun playbackHistoryRelativeTime(timestamp: Long, now: Long = System.currentTimeMillis()): String {
+    if (timestamp <= 0L) return "播放时间未知"
+    val minutes = (now - timestamp).coerceAtLeast(0L) / 60_000
+    return when {
+        minutes == 0L -> "刚刚"
+        minutes < 60L -> "${minutes} 分钟前"
+        minutes < 1440L -> "${minutes / 60} 小时前"
+        minutes < 10_080L -> "${minutes / 1440} 天前"
+        else -> java.text.DateFormat.getDateInstance().format(java.util.Date(timestamp))
+    }
 }

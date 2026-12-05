@@ -90,23 +90,74 @@ class DiscoveryRepository internal constructor(
         forceRefresh: Boolean = false,
         onProgress: suspend (RemoteFetchResult, String) -> Unit = { _, _ -> },
         preference: DiscoveryPreferenceProfile = DiscoveryPreferenceProfile(),
+        startUpstreamPage: Int = page,
     ): RemoteFetchResult {
-        if (filters.sort != DiscoverySort.TRENDING) return loadFeed(source, subjectType, filters, DiscoveryFeedMode.FEATURED, null, page, forceRefresh, onProgress)
-        fun arrange(result: RemoteFetchResult): RemoteFetchResult = result.copy(
-            items = recommendedDiscoveryItems(result.items, preference), totalCount = 0, totalCountExact = false, totalPages = null,
-            resultScope = (if (preference.tags.isEmpty()) "本批推荐：评分可信度 65%＋人气 25%＋新近度 10%；添加收藏标签后可按偏好推荐" else
-                "本批推荐：标签偏好 45%＋评分可信度 35%＋人气 15%＋新近度 5%") + "；至少 100 人评分，减少重复类型，排除已收藏作品")
-        val result = loadFeed(source, subjectType, filters, DiscoveryFeedMode.FEATURED, null, page, forceRefresh) { value, message -> onProgress(arrange(value), message) }
-        val candidates = result.items.toMutableList()
-        if (filters.tag == null) {
+        if (filters.sort != DiscoverySort.TRENDING) {
+            return loadFeed(source, subjectType, filters, DiscoveryFeedMode.FEATURED, null, startUpstreamPage, forceRefresh, onProgress)
+                .copy(page = page, consumedUntilPage = startUpstreamPage)
+        }
+        fun arrange(result: RemoteFetchResult, consumedPage: Int): RemoteFetchResult {
+            val outcome = recommendedDiscoveryOutcome(result.items, preference)
+            val baseScope = (if (preference.tags.isEmpty()) "本批推荐：评分可信度 65%＋人气 25%＋新近度 10%；添加收藏标签后可按偏好推荐" else
+                "本批推荐：标签偏好 45%＋评分可信度 35%＋人气 15%＋新近度 5%") + "；至少 100 人评分，减少重复类型，排除已收藏"
+            val skippedNote = if (outcome.skippedOwnedCount > 0) "；已自动跳过 ${outcome.skippedOwnedCount} 部已收藏" else ""
+            return result.copy(
+                items = outcome.items,
+                page = page,
+                totalCount = 0,
+                totalCountExact = false,
+                totalPages = null,
+                skippedOwnedCount = outcome.skippedOwnedCount,
+                consumedUntilPage = consumedPage,
+                resultScope = baseScope + skippedNote,
+            )
+        }
+        var lastFetchedPage = startUpstreamPage
+        val firstResult = loadFeed(source, subjectType, filters, DiscoveryFeedMode.FEATURED, null, startUpstreamPage, forceRefresh) { value, message ->
+            onProgress(arrange(value, startUpstreamPage), message)
+        }
+        val candidates = firstResult.items.toMutableList()
+        val warnings = firstResult.warnings.toMutableList()
+        var lastHasMore = firstResult.hasMore
+        if (filters.tag == null && page == 1) {
             preference.tags.keys.take(2).forEach { tag ->
                 com.animeow.app.util.runCatchingCancellable {
-                    if (source == DiscoverySourceFilter.ANILIST) aniList.discoverPaged(null, filters.copy(tag = tag), page, limit = 12)
-                    else bangumi.discoverPaged(null, subjectType, filters.copy(tag = tag), page, limit = 12, forceServer = source == DiscoverySourceFilter.SERVER)
+                    if (source == DiscoverySourceFilter.ANILIST) aniList.discoverPaged(null, filters.copy(tag = tag), startUpstreamPage, limit = 12)
+                    else bangumi.discoverPaged(null, subjectType, filters.copy(tag = tag), startUpstreamPage, limit = 12, forceServer = source == DiscoverySourceFilter.SERVER)
                 }.getOrNull()?.let { candidates += it.items }
             }
         }
-        return arrange(result.copy(items = candidates))
+        var arranged = arrange(firstResult.copy(items = candidates, warnings = warnings.distinct(), hasMore = lastHasMore), lastFetchedPage)
+        var extraPagesLoaded = 0
+        while (arranged.items.size < TARGET_RECOMMENDED_MIN && lastHasMore && extraPagesLoaded < MAX_AUTO_BACKFILL_PAGES) {
+            val nextUpstreamPage = lastFetchedPage + 1
+            extraPagesLoaded += 1
+            onProgress(
+                arranged,
+                if (arranged.skippedOwnedCount > 0) {
+                    "已跳过 ${arranged.skippedOwnedCount} 部已收藏，正在继续补充推荐…"
+                } else {
+                    "当前候选较少，正在补充更多推荐…"
+                },
+            )
+            val nextResult = com.animeow.app.util.runCatchingCancellable {
+                loadFeed(source, subjectType, filters, DiscoveryFeedMode.FEATURED, null, nextUpstreamPage, forceRefresh) { _, _ -> }
+            }.getOrNull() ?: break
+            lastFetchedPage = nextUpstreamPage
+            lastHasMore = nextResult.hasMore
+            if (nextResult.items.isNotEmpty()) {
+                candidates += nextResult.items
+            }
+            if (nextResult.warnings.isNotEmpty()) {
+                warnings += nextResult.warnings
+            }
+            arranged = arrange(
+                firstResult.copy(items = candidates, warnings = warnings.distinct(), hasMore = lastHasMore),
+                lastFetchedPage,
+            )
+            if (nextResult.items.isEmpty() && !nextResult.hasMore) break
+        }
+        return arranged
     }
 
     suspend fun ranking(
@@ -182,9 +233,9 @@ class DiscoveryRepository internal constructor(
                 totalPages = paged.totalPages.takeIf { paged.filtersApplied && paged.totalKnown }, hasMore = paged.hasMore,
                 totalCount = if (paged.filtersApplied && paged.totalKnown) paged.total else 0,
                 totalCountExact = paged.filtersApplied && paged.totalKnown,
-                resultScope = if (filters.sort in listOf(DiscoverySort.RANK, DiscoverySort.POPULARITY)) "服务器暂无独立排名与人气数据，当前按评分排序" else
-                    if (filters.sort == DiscoverySort.TRENDING) "服务器趋势按最新放送排列；分批加载" else
-                    if (paged.filtersApplied && paged.totalKnown) null else "服务器分批加载，筛选当前批次；匹配总数暂不可用")
+                resultScope = if (filters.sort in listOf(DiscoverySort.RANK, DiscoverySort.POPULARITY)) "当前来源暂不提供独立排名与人气，按评分排序" else
+                    if (filters.sort == DiscoverySort.TRENDING) "按最新放送排列，分批加载" else
+                    if (paged.filtersApplied && paged.totalKnown) null else "分批加载，仅筛选当前批次；匹配总数暂不可用")
         }
         if (source == DiscoverySourceFilter.SERVER) {
             return serverPage().also { synchronized(feedCache) { feedCache[key] = System.currentTimeMillis() to it } }
@@ -275,5 +326,9 @@ class DiscoveryRepository internal constructor(
         }
     }
 
-    private companion object { const val CACHE_DURATION_MS = 5 * 60 * 1_000L }
+    private companion object {
+        const val CACHE_DURATION_MS = 5 * 60 * 1_000L
+        const val TARGET_RECOMMENDED_MIN = 18
+        const val MAX_AUTO_BACKFILL_PAGES = 4
+    }
 }

@@ -464,6 +464,10 @@ class CustomizationViewModel @JvmOverloads constructor(
     fun setShowCalendar(value: Boolean) = mutate { it.withNavigationDestinationVisible("calendar", value) }
     fun setShowCommunity(value: Boolean) = mutate { it.withNavigationDestinationVisible("community", value) }
     fun setShowStatistics(value: Boolean) = mutate { it.withNavigationDestinationVisible("statistics", value) }
+    fun setShowAssistant(value: Boolean) = mutate { it.withNavigationDestinationVisible("assistant", value) }
+    fun setShowAgentEntryInHome(value: Boolean) = mutate { it.copy(showAgentEntryInHome = value) }
+    fun setShowAgentEntryInProfile(value: Boolean) = mutate { it.copy(showAgentEntryInProfile = value) }
+    fun setShowAgentEntryInDetail(value: Boolean) = mutate { it.copy(showAgentEntryInDetail = value) }
     fun setCalendarPreset(value: CalendarLayoutPreset) = mutate { if (it.frontendMode == com.animeow.app.ui.theme.FrontendMode.LEGACY) it.copy(legacyCalendarLayoutPreset = value) else it.copy(calendarLayoutPreset = value) }
 
     private fun randomAccent(current: Long?): Long =

@@ -32,6 +32,8 @@ internal const val CHARACTER_COMMUNITY_ROUTE = "characters/community"
 internal const val BANGUMI_IMPORT_ROUTE = "data/bangumi-import"
 internal const val BANGUMI_UPLOAD_ROUTE = "data/bangumi-upload"
 internal const val LEGADO_SYNC_ROUTE = "data/legado-sync"
+internal const val NOVELIA_ROUTE = "reader/novelia"
+internal const val NOVELIA_ROUTE_PATTERN = "$NOVELIA_ROUTE?query={query}&bookId={bookId}"
 internal const val SPREADSHEET_TRANSFER_ROUTE = "data/spreadsheet"
 internal const val CUSTOMIZATION_ROUTE = "settings/customization"
 internal const val CUSTOMIZATION_ROUTE_PATTERN = "settings/customization?query={query}&section={section}"
@@ -56,6 +58,19 @@ internal const val USER_MANUAL_ROUTE = "settings/manual"
 internal const val GAME_COLLECTION_ROUTE = "library/games"
 internal const val AUDIO_COLLECTION_ROUTE = "library/audio"
 internal const val GAME_DISCOVERY_ROUTE = "discovery/games"
+internal const val AGENT_CHAT_ROUTE = "agent/chat"
+internal const val AGENT_CHAT_ROUTE_PATTERN = "agent/chat?workKind={workKind}&workId={workId}"
+internal const val AGENT_CONFIG_ROUTE = "agent/config"
+
+internal fun noveliaRoute(title: String, bookId: Long): String =
+    "$NOVELIA_ROUTE?query=${Uri.encode(title)}&bookId=$bookId"
+
+internal fun agentChatRoute(workKind: String? = null, workId: Long = -1L): String =
+    if (workId > 0 && !workKind.isNullOrBlank()) {
+        "agent/chat?workKind=${Uri.encode(workKind)}&workId=$workId"
+    } else {
+        AGENT_CHAT_ROUTE
+    }
 
 /** [section] 直达外观定制的三级页（进阶分区），返回时回到来源页面。 */
 internal fun customizationRoute(query: String = "", section: String? = null): String {

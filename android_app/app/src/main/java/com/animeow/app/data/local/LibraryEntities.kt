@@ -110,6 +110,9 @@ data class WatchRecordEntity(
     val episode: Int,
     val status: String? = null,
     val recordDate: String? = null,
+    val recordSyncId: String? = null,
+    val originalRecordDate: String? = null,
+    val recordDateEditedAt: Long? = null,
 )
 
 data class LatestWatchRecord(val animeId: Long, val recordDate: String?, val id: Long)
@@ -268,17 +271,6 @@ data class BangumiPendingSyncEntity(
     val payloadJson: String,
     val createdAt: String,
     val attempts: Int = 0,
-)
-
-@Entity(tableName = "app_logs", indices = [Index("timestamp")])
-data class DiagnosticLogEntity(
-    @PrimaryKey(autoGenerate = true)
-    val id: Long = 0,
-    val level: String = "operation",
-    val message: String,
-    @androidx.room.ColumnInfo(name = "stack_trace")
-    val stackTrace: String? = null,
-    val timestamp: String,
 )
 
 /**

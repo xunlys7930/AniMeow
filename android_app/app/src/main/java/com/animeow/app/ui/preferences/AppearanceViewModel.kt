@@ -198,6 +198,22 @@ class AppearanceViewModel(application: Application) : AndroidViewModel(applicati
         preferences.setShowStatistics(show)
     }
 
+    fun setShowAssistant(show: Boolean) = viewModelScope.launch {
+        preferences.setShowAssistant(show)
+    }
+
+    fun setShowAgentEntryInHome(show: Boolean) = viewModelScope.launch {
+        preferences.setShowAgentEntryInHome(show)
+    }
+
+    fun setShowAgentEntryInProfile(show: Boolean) = viewModelScope.launch {
+        preferences.setShowAgentEntryInProfile(show)
+    }
+
+    fun setShowAgentEntryInDetail(show: Boolean) = viewModelScope.launch {
+        preferences.setShowAgentEntryInDetail(show)
+    }
+
     fun setDetailModuleOrder(order: List<DetailModule>) = viewModelScope.launch {
         preferences.setDetailModuleOrder(order)
     }

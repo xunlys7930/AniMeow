@@ -1,14 +1,17 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import {
+  animateFlipMorph,
+  measureRect,
+  MOTION_DURATION,
+  MOTION_EASING,
+  type MotionRect
+} from '../../utils/continuityMotion'
 import { IconSpark } from './AgentIcons'
 
 export type AgentFloatingStatus = 'running' | 'completed' | 'error' | 'idle'
 
-export interface MorphRect {
-  left: number
-  top: number
-  width: number
-  height: number
-}
+export type MorphRect = MotionRect
 
 export interface AgentFloatingPillProps {
   status: AgentFloatingStatus
@@ -16,6 +19,7 @@ export interface AgentFloatingPillProps {
   detail: string
   pendingProposalCount: number
   zIndex: number
+  standaloneWindow?: boolean
   morphFromRect?: MorphRect | null
   onMorphConsumed?: () => void
   onBringToFront?: () => void
@@ -33,6 +37,7 @@ export const AgentFloatingPill: React.FC<AgentFloatingPillProps> = ({
   detail,
   pendingProposalCount,
   zIndex,
+  standaloneWindow = false,
   morphFromRect,
   onMorphConsumed,
   onBringToFront,
@@ -47,46 +52,21 @@ export const AgentFloatingPill: React.FC<AgentFloatingPillProps> = ({
   useLayoutEffect(() => {
     if (!morphFromRect) return
     onMorphConsumed?.()
-    const el = pillRef.current
-    if (!el || typeof el.animate !== 'function') return
-    const reduce =
-      document.documentElement.dataset.reduceMotion === 'true' ||
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-    if (reduce) return
-    const target = el.getBoundingClientRect()
-    if (target.width <= 0 || target.height <= 0) return
-    const dx = morphFromRect.left + morphFromRect.width / 2 - (target.left + target.width / 2)
-    const dy = morphFromRect.top + morphFromRect.height / 2 - (target.top + target.height / 2)
-    const sx = Math.min(2.6, Math.max(0.4, morphFromRect.width / target.width))
-    const sy = Math.min(3.2, Math.max(0.4, morphFromRect.height / target.height))
-    el.animate(
-      [
-        {
-          transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`,
-          opacity: 0.45,
-          borderRadius: '14px'
-        },
-        {
-          transform: 'translate(0px, 0px) scale(1, 1)',
-          opacity: 1,
-          borderRadius: '999px'
-        }
-      ],
-      {
-        duration: 240,
-        easing: 'cubic-bezier(0.22, 1, 0.36, 1)'
-      }
-    )
+    animateFlipMorph(pillRef.current, morphFromRect, {
+      duration: MOTION_DURATION.morph,
+      easing: MOTION_EASING.snappy,
+      minScaleX: 0.4,
+      maxScaleX: 2.6,
+      minScaleY: 0.4,
+      maxScaleY: 3.2,
+      fromOpacity: 0.45,
+      skipWhenReduced: true
+    })
   }, [morphFromRect, onMorphConsumed])
 
   const triggerExpand = () => {
-    const el = pillRef.current
-    if (el) {
-      const r = el.getBoundingClientRect()
-      onExpand({ left: r.left, top: r.top, width: r.width, height: r.height })
-    } else {
-      onExpand()
-    }
+    const rect = measureRect(pillRef.current)
+    onExpand(rect ?? undefined)
   }
 
   const dragRef = useRef<{
@@ -96,11 +76,12 @@ export const AgentFloatingPill: React.FC<AgentFloatingPillProps> = ({
     origLeft: number
     origTop: number
     moved: boolean
+    nativeDragStarted: boolean
   } | null>(null)
 
-  // 窗口缩放时自动把悬浮球钳制回可见视口内
+  // 窗口缩放时自动把悬浮球钳制回可见视口内（独立系统窗口无需视口钳制）
   useEffect(() => {
-    if (!pos) return
+    if (standaloneWindow || !pos) return
     const handleResize = () => {
       const el = pillRef.current
       if (!el) return
@@ -116,7 +97,7 @@ export const AgentFloatingPill: React.FC<AgentFloatingPillProps> = ({
     }
     window.addEventListener('resize', handleResize)
     return () => window.removeEventListener('resize', handleResize)
-  }, [pos])
+  }, [pos, standaloneWindow])
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return
@@ -124,6 +105,18 @@ export const AgentFloatingPill: React.FC<AgentFloatingPillProps> = ({
     if (target?.closest('button[data-pill-action]')) return
     const el = pillRef.current
     if (!el) return
+    if (standaloneWindow) {
+      dragRef.current = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        origLeft: 0,
+        origTop: 0,
+        moved: false,
+        nativeDragStarted: false
+      }
+      return
+    }
     const rect = el.getBoundingClientRect()
     try {
       e.currentTarget.setPointerCapture(e.pointerId)
@@ -136,7 +129,8 @@ export const AgentFloatingPill: React.FC<AgentFloatingPillProps> = ({
       startY: e.clientY,
       origLeft: rect.left,
       origTop: rect.top,
-      moved: false
+      moved: false,
+      nativeDragStarted: false
     }
   }
 
@@ -145,6 +139,23 @@ export const AgentFloatingPill: React.FC<AgentFloatingPillProps> = ({
     if (!st || st.pointerId !== e.pointerId) return
     const dx = e.clientX - st.startX
     const dy = e.clientY - st.startY
+    if (standaloneWindow) {
+      if (!st.nativeDragStarted && Math.hypot(dx, dy) > 4) {
+        st.moved = true
+        st.nativeDragStarted = true
+        setDragging(true)
+        void getCurrentWindow()
+          .startDragging()
+          .catch((err) => {
+            console.warn('[AgentFloatingPill] 拖动独立悬浮球失败:', err)
+          })
+          .finally(() => {
+            dragRef.current = null
+            setDragging(false)
+          })
+      }
+      return
+    }
     if (!st.moved && Math.hypot(dx, dy) > 5) {
       st.moved = true
       setDragging(true)
@@ -161,15 +172,17 @@ export const AgentFloatingPill: React.FC<AgentFloatingPillProps> = ({
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     const st = dragRef.current
     if (!st || st.pointerId !== e.pointerId) return
-    const wasMoved = st.moved
+    const wasMoved = st.moved || st.nativeDragStarted
     dragRef.current = null
     setDragging(false)
-    try {
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId)
+    if (!standaloneWindow) {
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId)
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
     if (!wasMoved) {
       triggerExpand()
@@ -178,28 +191,34 @@ export const AgentFloatingPill: React.FC<AgentFloatingPillProps> = ({
 
   const hasDetail = detail.trim().length > 0
 
-  const style: React.CSSProperties = pos
-    ? {
-        left: pos.x,
-        top: pos.y,
-        right: 'auto',
-        bottom: 'auto',
-        zIndex
-      }
-    : {
-        right: DEFAULT_MARGIN_RIGHT,
-        bottom: DEFAULT_MARGIN_BOTTOM,
-        zIndex
-      }
+  const style: React.CSSProperties = standaloneWindow
+    ? { zIndex }
+    : pos
+      ? {
+          left: pos.x,
+          top: pos.y,
+          right: 'auto',
+          bottom: 'auto',
+          zIndex
+        }
+      : {
+          right: DEFAULT_MARGIN_RIGHT,
+          bottom: DEFAULT_MARGIN_BOTTOM,
+          zIndex
+        }
 
   return (
     <div
       ref={pillRef}
-      className={`agent-floating-pill is-${status} ${hasDetail ? '' : 'is-compact'} ${dragging ? 'is-dragging' : ''}`}
+      className={`agent-floating-pill is-${status} ${hasDetail ? '' : 'is-compact'} ${dragging ? 'is-dragging' : ''} ${standaloneWindow ? 'is-standalone-window' : ''}`}
       style={style}
       role="region"
       aria-label="追番喵 AI 助手悬浮球"
-      title="点击展开 AI 助手，按住可自由拖动位置"
+      title={
+        standaloneWindow
+          ? '点击展开 AI 助手独立窗口，按住可拖到桌面任意位置'
+          : '点击展开 AI 助手，按住可自由拖动位置'
+      }
       onPointerDownCapture={onBringToFront}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
@@ -271,8 +290,12 @@ export const AgentFloatingPill: React.FC<AgentFloatingPillProps> = ({
           type="button"
           data-pill-action="close"
           className="agent-floating-action-btn"
-          title="关闭悬浮模式（可随时按 Ctrl+J 或点顶栏 AI 助手重新打开）"
-          aria-label="关闭悬浮模式"
+          title={
+            standaloneWindow
+              ? '关闭 AI 助手（可随时按 Ctrl+J 或点顶栏 AI 助手重新打开）'
+              : '关闭悬浮模式（可随时按 Ctrl+J 或点顶栏 AI 助手重新打开）'
+          }
+          aria-label={standaloneWindow ? '关闭 AI 助手' : '关闭悬浮模式'}
           onClick={(e) => {
             e.stopPropagation()
             onClose()

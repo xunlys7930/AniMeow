@@ -32,6 +32,7 @@ internal class FakeBangumiUploadRemote : BangumiUploadRemoteClient {
     val applied = mutableListOf<JSONObject>()
     var pageLoader: ((Int) -> JSONObject)? = null
     var beforePrepare: suspend () -> Unit = {}
+    var rejectedSubject: Long? = null
     var onApply: suspend () -> Unit = {}
     override suspend fun captureAccount() = account
     override suspend fun verifyAccount(account: BangumiUploadAccount) { check(this.account == account) { "账号已变化，请重新读取" } }
@@ -42,6 +43,9 @@ internal class FakeBangumiUploadRemote : BangumiUploadRemoteClient {
         ?: JSONObject().put("total", rows.size).put("offset", offset).put("data", JSONArray(rows.values.drop(offset).take(50)))
     override suspend fun prepare(account: BangumiUploadAccount, row: BangumiUploadRow, fields: JSONObject, privateNew: Boolean): JSONObject {
         beforePrepare()
+        if (rejectedSubject != null && row.local.subjectId == rejectedSubject) {
+            throw BangumiPreparationSkipped("集数超出已读取本篇范围，本次请保留进度")
+        }
         val current = rows[row.local.subjectId]
         check(current?.getString("fingerprint") == row.remote?.fingerprint) { "远端已变化" }
         return JSONObject().put("collection", current ?: JSONObject.NULL)
@@ -149,6 +153,36 @@ class BangumiUploadServiceTest {
         val report = JSONObject(service.execute(preview, chosen(preview), true))
         assertEquals("skipped", report.getJSONArray("items").getJSONObject(0).getString("state"))
         assertTrue(remote.applied.isEmpty())
+    }
+
+    @Test fun invalidEpisodeRangeSkipsOnlyThatWorkAndKeepsItsRecords() = runBlocking {
+        val original = (1L..3L).associateWith { subject ->
+            val id = local(subject)
+            remote.rows[subject] = uploadFixtureRow(subject)
+            db.libraryDao().getAnime(id)
+        }
+        val service = service()
+        val preview = service.preview(BangumiUploadKind.ANIME)
+        remote.rejectedSubject = preview.rows[1].local.subjectId
+        val skippedSnapshot = remote.rows.getValue(remote.rejectedSubject!!).toString()
+        val report = JSONObject(service.execute(preview, chosen(preview), true))
+        val items = report.getJSONArray("items")
+        assertEquals("finished", report.getString("state"))
+        assertEquals("uploaded", items.getJSONObject(0).getString("state"))
+        assertEquals("skipped", items.getJSONObject(1).getString("state"))
+        assertEquals("集数超出已读取本篇范围，本次请保留进度", items.getJSONObject(1).getString("message"))
+        assertEquals("uploaded", items.getJSONObject(2).getString("state"))
+        assertEquals(2, remote.applied.size)
+        assertEquals(skippedSnapshot, remote.rows.getValue(remote.rejectedSubject!!).toString())
+        assertEquals(original[remote.rejectedSubject], db.libraryDao().getAnime(preview.rows[1].local.id))
+    }
+
+    @Test fun onlyKnownItemValidationCanBeSkipped() {
+        val reason = "集数超出已读取本篇范围，本次请保留进度"
+        assertEquals(reason, bangumiPreparationSkipReason(400, "bangumi_upload_invalid", reason))
+        assertNull(bangumiPreparationSkipReason(400, "bangumi_upload_invalid", "关联参数无效"))
+        assertNull(bangumiPreparationSkipReason(409, "bangumi_upload_changed", reason))
+        assertNull(bangumiPreparationSkipReason(429, "rate_limited", reason))
     }
 
     @Test fun unknownWriteOutcomeStopsRemainingRowsAndRequiresANewPreview() = runBlocking {

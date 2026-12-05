@@ -1,6 +1,8 @@
 package com.animeow.app.ui.tags
 
+import com.animeow.app.ui.components.StableModalBottomSheet
 import com.animeow.app.ui.icons.AppIcons
+import androidx.compose.ui.platform.LocalConfiguration
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.background
@@ -17,6 +19,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -113,9 +117,6 @@ fun TagIndexScreen(
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showMergeDialog by remember { mutableStateOf(false) }
     val visibleIds = remember(state.items) { state.items.map { it.tag.id } }
-    val selectedTagItems = remember(state.items, selectedIds) {
-        state.items.filter { it.tag.id in selectedIds }
-    }
     val allVisibleSelected = selectedIds.isNotEmpty() && visibleIds.all { it in selectedIds }
 
     LaunchedEffect(viewModel) {
@@ -194,6 +195,9 @@ fun TagIndexScreen(
         bottomBar = {
             if (selectionMode) {
                 if (selectionKind == TagSelectionKind.BROWSE) {
+                    val selectedTagItems = remember(state.items, selectedIds) {
+                        state.items.filter { it.tag.id in selectedIds }
+                    }
                     BottomAppBar {
                         Column(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
@@ -366,38 +370,59 @@ fun TagIndexScreen(
         )
     }
     if (showMergeDialog) {
-        AlertDialog(
-            onDismissRequest = { showMergeDialog = false },
-            title = { Text("合并同义标签") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("选择要保留的标签，其它已选标签的作品关联会合并到它，并删除其它标签。")
-                    if (selectedTagItems.isEmpty()) {
-                        Text("没有可合并的标签", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    } else {
-                        selectedTagItems.forEach { item ->
-                            ElevatedCard(
-                                modifier = Modifier.fillMaxWidth().clickable {
-                                    showMergeDialog = false
-                                    viewModel.mergeSelected(item.tag.id)
-                                },
+        val selectedTagItems = remember(state.allItems, selectedIds) { state.allItems.filter { it.tag.id in selectedIds } }
+        TagMergeTargetDialog(
+            candidates = selectedTagItems,
+            onSelect = { id -> showMergeDialog = false; viewModel.mergeSelected(id) },
+            onDismiss = { showMergeDialog = false },
+        )
+    }
+}
+
+@Composable
+internal fun TagMergeTargetDialog(
+    candidates: List<TagIndexItem>,
+    onSelect: (Long) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var query by rememberSaveable { mutableStateOf("") }
+    val shownTags = remember(candidates, query) {
+        candidates.filter { it.tag.name.contains(query.trim(), ignoreCase = true) }
+    }
+    StableModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            Modifier.fillMaxWidth().heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.82f).dp)
+                .navigationBarsPadding().padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("合并同义标签", style = MaterialTheme.typography.headlineSmall)
+            Text("已选 ${candidates.size} 个标签。其余标签的作品关联会归入保留项，其余标签会删除。")
+            if (candidates.size < 2) {
+                Text("至少需要两个可合并的标签")
+            } else {
+                OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(),
+                    label = { Text("搜索已选标签") }, singleLine = true)
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (shownTags.isEmpty()) item { Text("没有匹配的标签") }
+                    items(shownTags, key = { it.tag.id }) { item ->
+                        ElevatedCard(onClick = { onSelect(item.tag.id) }, modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text("#${item.tag.name}", modifier = Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-                                    Text("保留", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-                                }
+                                Text("#${item.tag.name}", modifier = Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                                Text("保留", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showMergeDialog = false }) { Text("取消") }
-            },
-        )
+            }
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
     }
 }
 

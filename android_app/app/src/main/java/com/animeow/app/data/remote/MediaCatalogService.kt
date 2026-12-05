@@ -29,7 +29,8 @@ internal class MediaCatalogService(private val client: JsonHttpClient = JsonHttp
         check(baseUrl.isNotBlank()) { "当前构建未配置资料与观看服务" }
         val query = parameters.entries.joinToString("&") { (key, value) -> "$key=${URLEncoder.encode(value, "UTF-8")}" }
         try {
-            val root = JSONObject(client.get("$baseUrl/api/$path" + if (query.isBlank()) "" else "?$query"))
+            val url = "$baseUrl/api/$path" + if (query.isBlank()) "" else "?$query"
+            val root = JSONObject(client.get(url, respectRateLimit = path == "audio/search" || path == "audio/metadata"))
             check(root.optString("status") == "success") { "来源暂时不可用，请稍后重试" }
             return root
         } catch (error: CancellationException) { throw error }
@@ -37,7 +38,7 @@ internal class MediaCatalogService(private val client: JsonHttpClient = JsonHttp
             when (error.statusCode) {
                 404, 405 -> error("服务器尚未开通此功能，请稍后重试")
                 400 -> error(runCatching { JSONObject(error.responseBody).optString("message").takeIf { it.length in 1..100 && !it.contains('<') } }.getOrNull() ?: "请检查作品编号或链接")
-                429 -> error("请求较多，请稍后再试")
+                429 -> throw IllegalStateException("请求较多，请稍后再试", error)
                 else -> error("来源暂时无法读取，请重试或切换其他来源与线路")
             }
         }

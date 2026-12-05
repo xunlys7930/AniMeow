@@ -55,6 +55,7 @@ class MetadataFieldsStorageTest {
                 .callback(object : SupportSQLiteOpenHelper.Callback(12) {
                     override fun onCreate(db: SupportSQLiteDatabase) {
                         statements.forEach { db.execSQL(it) }
+                        db.dropWatchDateEditColumnsForLegacyFixture()
                     }
                     override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
                 }).build(),

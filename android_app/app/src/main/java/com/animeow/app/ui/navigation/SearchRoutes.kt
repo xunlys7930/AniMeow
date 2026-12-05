@@ -282,6 +282,8 @@ internal fun NavGraphBuilder.searchRoutes(navController: NavHostController, sett
                 page("角色管理与关系星图", "查找角色、配音、作品及角色关系", "人物 声优 关系图 星图", AppIcons.Group, CHARACTERS_ROUTE),
                 page("角色组管理", "整理角色组与组内作品", "群组 角色小组 分组", AppIcons.Group, CHARACTER_GROUPS_ROUTE),
                 page("以图搜番", "用截图识别动画及集数", "识图 图片 截图 画面 反向搜索", AppIcons.ImageSearch, IMAGE_SEARCH_ROUTE),
+                page("AI 助手", "追番伴看、防剧透问答与藏品检索", "人工智能 AI 助手 对话 伴看 推番 调试报告", AppIcons.Sparkles, AGENT_CHAT_ROUTE),
+                page("AI 助手设置", "配置对话模型、密钥体检与人设", "AI 模型 接口 密钥 人设 防剧透", AppIcons.Tune, AGENT_CONFIG_ROUTE),
                 page("AI 看番风格", "查看追番分析和历史报告", "人工智能 AI 追番统计 报告 偏好", AppIcons.Statistics, ANIME_ANALYSIS_ROUTE),
                 page("趣味评级 Tier List", "对作品分档并分享排行", "等级 排行 梯度 Tier 评级", AppIcons.Statistics, TIER_LIST_ROUTE),
                 page("追番日历", "按日、周、月查看排期与阅读足迹", "放送 更新 播出 时间表 议程", AppIcons.Calendar, AppDestination.CALENDAR.pageRoute),

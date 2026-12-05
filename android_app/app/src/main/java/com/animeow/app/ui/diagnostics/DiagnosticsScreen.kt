@@ -43,12 +43,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.animeow.app.data.local.DiagnosticLogEntity
+import com.animeow.app.data.diagnostics.DiagnosticLogEntry
+import com.animeow.app.data.diagnostics.DiagnosticStorageStatus
 import com.animeow.app.ui.components.motionAnimateContentSize
 import kotlinx.coroutines.launch
 
@@ -103,7 +107,7 @@ fun DiagnosticsScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("可选操作日志", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                                Text("默认关闭；只保存在本机，不进入本地或云端资料备份")
+                                Text("默认关闭。记录只留在本机，换机时不迁移")
                             }
                             Switch(
                                 checked = state.enabled,
@@ -111,7 +115,7 @@ fun DiagnosticsScreen(
                                 enabled = !state.busy,
                             )
                         }
-                        Text("日志最多保留 500 条和 14 天，密码、Token、API Key 与授权头会自动脱敏。崩溃记录会在下次启动恢复。")
+                        Text("日志最多保留 500 条和 14 天。复制和导出会隐藏敏感信息。崩溃记录会在下次启动恢复。")
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -119,9 +123,9 @@ fun DiagnosticsScreen(
                             FilledTonalButton(
                                 onClick = {
                                     scope.launch {
-                                        clipboard.setClipEntry(
-                                            ClipEntry(ClipData.newPlainText("诊断日志", state.copyText)),
-                                        )
+                                        viewModel.copyReport()?.let { text ->
+                                            clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("诊断日志", text)))
+                                        }
                                     }
                                 },
                                 enabled = state.logs.isNotEmpty() && !state.busy,
@@ -138,7 +142,7 @@ fun DiagnosticsScreen(
                             }
                             FilledTonalButton(
                                 onClick = viewModel::clear,
-                                enabled = state.logs.isNotEmpty() && !state.busy,
+                                enabled = !state.busy && (state.logs.isNotEmpty() || state.storage.writeFailed || state.storage.recoveryFailed),
                             ) {
                                 Icon(AppIcons.DeleteSweep, contentDescription = null)
                                 Text("清空", modifier = Modifier.padding(start = 5.dp))
@@ -147,15 +151,34 @@ fun DiagnosticsScreen(
                     }
                 }
             }
+            item { DiagnosticStorageNotice(state.storage, state.busy, viewModel::refresh) }
             if (state.busy) item { CircularProgressIndicator(modifier = Modifier.padding(20.dp)) }
             if (!state.busy && state.logs.isEmpty()) item { Text("暂无诊断记录", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-            items(state.logs, key = { it.id }) { log -> LogCard(log) }
+            items(state.logs, key = { it.key }) { log -> LogCard(log) }
         }
     }
 }
 
 @Composable
-private fun LogCard(log: DiagnosticLogEntity) {
+internal fun DiagnosticStorageNotice(status: DiagnosticStorageStatus, busy: Boolean, onRetry: () -> Unit) {
+    if (!status.writeFailed && !status.recoveryFailed && status.droppedRecords == 0) return
+    Column(
+        modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        if (status.writeFailed) Text("部分日志暂未保存。", color = MaterialTheme.colorScheme.error)
+        if (status.recoveryFailed) Text("部分崩溃记录暂未恢复。", color = MaterialTheme.colorScheme.error)
+        if (status.droppedRecords > 0) {
+            Text("有 ${status.droppedRecords} 条记录因等待保存的条数过多而遗漏。", color = MaterialTheme.colorScheme.error)
+        }
+        if (status.writeFailed || status.recoveryFailed) {
+            FilledTonalButton(onClick = onRetry, enabled = !busy) { Text("重试") }
+        }
+    }
+}
+
+@Composable
+private fun LogCard(log: DiagnosticLogEntry) {
     var expanded by remember { mutableStateOf(false) }
     ElevatedCard(modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded }.motionAnimateContentSize()) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -165,7 +188,7 @@ private fun LogCard(log: DiagnosticLogEntity) {
             )
             Text(log.message, fontWeight = FontWeight.SemiBold)
             if (expanded) {
-                Text(log.stackTrace.orEmpty().ifBlank { "无附加信息" }, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                Text(log.detail.orEmpty().ifBlank { "无附加信息" }, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
             }
         }
     }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { memo, useCallback, useEffect, useState } from 'react'
 import { studioApi } from '../api'
 import type {
   ActiveCompanionInfo,
@@ -28,7 +28,7 @@ function loadInitialPlayerOptIn(): boolean {
   }
 }
 
-export function CompanionTab({
+export const CompanionTab = memo(function CompanionTab({
   items,
   activeCompanion,
   onRefreshCompanion,
@@ -544,4 +544,4 @@ export function CompanionTab({
       </div>
     </div>
   )
-}
+})

@@ -92,7 +92,8 @@ internal class ServerCatalogService(
     suspend fun proxyAniList(operation: String, variables: JSONObject): String {
         check(isConfigured) { "尚未配置 AniList 备用线路，请在数据源设置中填写代理地址" }
         return client.post(baseUrl() + "/api/catalog/proxy/anilist",
-            JSONObject().put("operation", operation).put("variables", variables).toString(), authHeaders())
+            JSONObject().put("operation", operation).put("variables", variables).toString(), authHeaders(),
+            respectRateLimit = operation == "search")
     }
 
     suspend fun search(
@@ -142,7 +143,7 @@ internal class ServerCatalogService(
                 },
             )
         }
-        val root = JSONObject(client.get(url, authHeaders()))
+        val root = JSONObject(client.get(url, authHeaders(), respectRateLimit = true))
         checkSuccess(root)
         val data = root.optJSONArray("data") ?: JSONArray()
         val rawItems = buildList {

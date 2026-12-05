@@ -1,14 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useAgentWindowState } from './hooks/useAgentWindowState'
+import { createPortal } from 'react-dom'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { classifyBookSubkind, classifyStatusLane, studioApi } from './api'
+import { setDefaultMediaBaseUrl, studioApi } from './api'
+import appIconUrl from './assets/app-icon.png'
 import { AnalyticsYearbookTab } from './components/AnalyticsYearbookTab'
-import { AgentDrawer } from './components/agent/AgentDrawer'
-import { IconSliders, IconSpark } from './components/agent/AgentIcons'
-import { BroadcastCalendarTab } from './components/BroadcastCalendarTab'
 import {
-  CommandPaletteModal,
-  type CommandPaletteTab
-} from './components/CommandPaletteModal'
+  IconPanelRight,
+  IconSearch,
+  IconSliders,
+  IconSpark,
+  IconUser
+} from './components/agent/AgentIcons'
+import { BroadcastCalendarTab } from './components/BroadcastCalendarTab'
+import type { CommandPaletteTab } from './components/CommandPaletteModal'
 import { CompanionTab } from './components/CompanionTab'
 import { CuratorSheet, formatProgressText } from './components/CuratorSheet'
 import { FeedbackModal } from './components/FeedbackModal'
@@ -18,29 +23,44 @@ import {
   LibraryMaintenanceModal,
   type MaintenanceSection
 } from './components/LibraryMaintenanceModal'
+import { LoadingSpinner } from './components/LoadingIndicator'
 import { LocalPlayerTab } from './components/LocalPlayerTab'
-import { QuickCaptureHud } from './components/QuickCaptureHud'
 import { ReviewStudioTab } from './components/ReviewStudioTab'
 import { SettingsModal, type SettingsSection } from './components/SettingsModal'
 import { useStudioDialog } from './components/StudioDialog'
+import { StudioSidebar } from './components/StudioSidebar'
 import { UserManualModal } from './components/UserManualModal'
 import { VaultAndSyncTab } from './components/VaultAndSyncTab'
-import { WorkEditorWindow } from './components/WorkEditorWindow'
+import { deriveTitleAlignTopbarBadge } from './hooks/titleAlignLogic'
+import { useSlidingIndicator } from './hooks/useSlidingIndicator'
+import type { InspectorMorphOrigin } from './utils/continuityMotion'
 import { useDesktopUpdater } from './hooks/useDesktopUpdater'
+import { useTitleAlignTask } from './hooks/useTitleAlignTask'
 import {
   DEFAULT_TAB_ORDER,
   WORKSPACE_TAB_DEFS,
   type ManualJumpTarget
 } from './manualData'
 import {
+  CLOUD_SESSION_CHANGED_EVENT
+} from './utils/cloudSessionEvent'
+import {
+  buildAgentFilterLabel,
+  computeLibraryCounts,
+  filterCuratorItems,
+  hasExtraCuratorFilters,
+  type CarrierFilter,
+  type RatingFilter,
+  type SmartFilter
+} from './utils/curatorFilters'
+import {
   DEFAULT_DESKTOP_SETTINGS,
   DESKTOP_SETTINGS_EVENT,
-  loadLocalDesktopSettings,
   normalizeDesktopSettings,
   persistLocalDesktopSettings
 } from './utils/desktopSettings'
+import { resolveEffectiveProgress } from './utils/bookProgress'
 import {
-  AGENT_POPOUT_LABEL,
   COMMAND_PALETTE_POPOUT_LABEL,
   QUICK_CAPTURE_POPOUT_LABEL,
   emitPopoutSync,
@@ -49,10 +69,14 @@ import {
   openAgentPopout,
   openCommandPalettePopout,
   openQuickCapturePopout,
-  openWorkEditorPopout,
-  workEditorPopoutLabel
+  openWorkEditorPopout
 } from './utils/popout'
+import {
+  ACCENT_PRESETS, APPEARANCE_STORAGE_KEY, DEFAULT_APPEARANCE, STUDIO_THEMES, TAB_ORDER_STORAGE_KEY,
+  THEME_STORAGE_KEY, hexToRgba, loadInitialAppearance, loadInitialDesktopSettings, type CustomAppearance
+} from './utils/workspaceAppearance'
 import { matchesShortcut } from './utils/shortcuts'
+import { computeAutoProgressStatus } from './utils/taxonomy'
 import type {
   ActiveCompanionInfo,
   AgentActiveContextChip,
@@ -64,15 +88,15 @@ import type {
   LegacyDiscovery,
   LocalPlaybackTicket,
   MediaCarrier,
+  PublicCloudSessionInfo,
   StudioThemeId,
+  TagManageItem,
   UniverseMode,
   VaultFileRow,
   VaultRootRow,
+  WatchStatusItem,
   WorkspaceTab
 } from './types'
-
-type CarrierFilter = 'all' | MediaCarrier | 'book:novel' | 'book:manga' | 'book:other'
-type SmartFilter = 'none' | 'active' | 'with_vault' | 'with_review' | 'delta'
 
 interface OpenReviewTab {
   tabId: string
@@ -83,121 +107,7 @@ interface OpenReviewTab {
 interface UndoAction {
   message: string
   revertPatch: CellPatch
-}
-
-interface ThemeDescriptor {
-  id: StudioThemeId
-  name: string
-  craftNote: string
-  swatchBg: string
-  swatchAccent: string
-}
-
-const STUDIO_THEMES: ThemeDescriptor[] = [
-  {
-    id: 'bunkobon',
-    name: '文库活版 · Bunkobon',
-    craftNote: '未漂白棉纸 · 宋体书眉 · 朱砂方印',
-    swatchBg: '#f3eee2',
-    swatchAccent: '#b53329'
-  },
-  {
-    id: 'sakuga',
-    name: '作画律表 · Sakuga',
-    craftNote: '暖碳灰 · 24fps 帧尺 · 0px 制表线',
-    swatchBg: '#151514',
-    swatchAccent: '#e09b3d'
-  },
-  {
-    id: 'halide',
-    name: '银盐暗房 · 35mm',
-    craftNote: '纯黑底片台 · 胶片齿孔 · 安全灯绯红',
-    swatchBg: '#080808',
-    swatchAccent: '#c93b35'
-  },
-  {
-    id: 'cassette',
-    name: '秋叶原磁带机 · Deck 98',
-    craftNote: '复古暖灰机壳 · 机械硬阴影 · 荧光绿 VFD',
-    swatchBg: '#dbd6ca',
-    swatchAccent: '#e05224'
-  },
-  {
-    id: 'hinoki',
-    name: '桧木书斋 · Hinoki',
-    craftNote: '烟熏胡桃侧栏 · 亚麻书桌 · 鼠尾草绿',
-    swatchBg: '#ede8df',
-    swatchAccent: '#3d6950'
-  }
-]
-
-const THEME_STORAGE_KEY = 'animeow.studio.theme'
-const APPEARANCE_STORAGE_KEY = 'animeow.studio.appearance.v1'
-
-interface CustomAppearance {
-  accentHex: string
-  fontScale: 'compact' | 'normal' | 'comfortable'
-  wallpaperDataUrl: string
-  wallpaperOpacity: number
-}
-
-const DEFAULT_APPEARANCE: CustomAppearance = {
-  accentHex: '',
-  fontScale: 'normal',
-  wallpaperDataUrl: '',
-  wallpaperOpacity: 0.16
-}
-
-const ACCENT_PRESETS = [
-  { name: '跟随主题', hex: '' },
-  { name: '松石绿', hex: '#2e7d5b' },
-  { name: '绯樱粉', hex: '#d14d72' },
-  { name: '晴空蓝', hex: '#2b6cb0' },
-  { name: '琥珀金', hex: '#c07a24' },
-  { name: '紫阳花', hex: '#6c5ce7' },
-  { name: '朱砂红', hex: '#b83b32' },
-  { name: '青瓷蓝', hex: '#1f8a96' }
-]
-
-function loadInitialAppearance(): CustomAppearance {
-  try {
-    const raw = localStorage.getItem(APPEARANCE_STORAGE_KEY)
-    if (!raw) return DEFAULT_APPEARANCE
-    const p = JSON.parse(raw)
-    return {
-      accentHex: typeof p.accentHex === 'string' ? p.accentHex : '',
-      fontScale:
-        p.fontScale === 'compact' || p.fontScale === 'comfortable' ? p.fontScale : 'normal',
-      wallpaperDataUrl: typeof p.wallpaperDataUrl === 'string' ? p.wallpaperDataUrl : '',
-      wallpaperOpacity:
-        typeof p.wallpaperOpacity === 'number'
-          ? Math.max(0.04, Math.min(0.45, p.wallpaperOpacity))
-          : 0.16
-    }
-  } catch {
-    return DEFAULT_APPEARANCE
-  }
-}
-
-function hexToRgba(hex: string, alpha: number): string {
-  const clean = hex.replace('#', '')
-  if (clean.length !== 6) return `rgba(61, 105, 80, ${alpha})`
-  const r = Number.parseInt(clean.slice(0, 2), 16)
-  const g = Number.parseInt(clean.slice(2, 4), 16)
-  const b = Number.parseInt(clean.slice(4, 6), 16)
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`
-}
-
-function loadInitialTheme(): StudioThemeId {
-  try {
-    const saved = localStorage.getItem(THEME_STORAGE_KEY)
-    if (saved && STUDIO_THEMES.some((t) => t.id === saved)) {
-      return saved as StudioThemeId
-    }
-  } catch {
-    // ignore
-  }
-  return 'bunkobon'
+  guard?: { progress: number; status: string; title: string }
 }
 
 const EMPTY_DISCOVERY: LegacyDiscovery = {
@@ -213,38 +123,29 @@ const EMPTY_DISCOVERY: LegacyDiscovery = {
   coverFileCount: 0
 }
 
-const TAB_ORDER_STORAGE_KEY = 'animeow.studio.tabOrder.v1'
-
-function loadInitialTabOrder(): WorkspaceTab[] {
-  try {
-    const raw = localStorage.getItem(TAB_ORDER_STORAGE_KEY)
-    if (raw) {
-      const parsed = JSON.parse(raw)
-      if (Array.isArray(parsed)) {
-        const validSet = new Set<string>(DEFAULT_TAB_ORDER)
-        const deduped: WorkspaceTab[] = []
-        for (const id of parsed) {
-          if (typeof id === 'string' && validSet.has(id) && !deduped.includes(id as WorkspaceTab)) {
-            deduped.push(id as WorkspaceTab)
-          }
-        }
-        for (const id of DEFAULT_TAB_ORDER) {
-          if (!deduped.includes(id)) deduped.push(id)
-        }
-        return deduped
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return [...DEFAULT_TAB_ORDER]
-}
+const WELCOME_THEME_OPTIONS = STUDIO_THEMES.map((t) => ({
+  id: t.id,
+  shortName: t.shortName,
+  name: t.name,
+  swatchBg: t.swatchBg,
+  swatchAccent: t.swatchAccent
+}))
 
 export function App() {
   const [studioDataDir, setStudioDataDir] = useState<string>('')
   const [mediaBaseUrl, setMediaBaseUrl] = useState<string>('')
   const [legacyDiscovery, setLegacyDiscovery] = useState<LegacyDiscovery>(EMPTY_DISCOVERY)
   const [items, setItems] = useState<CuratorItem[]>([])
+  const [bootLoaded, setBootLoaded] = useState<boolean>(false)
+  const [cloudSession, setCloudSession] = useState<PublicCloudSessionInfo | null>(null)
+  const [vaultActionRequest, setVaultActionRequest] = useState<{
+    action: 'focus_account' | 'import_zip'
+    seq: number
+  } | null>(null)
+  const openSyncAction = useCallback((action: 'focus_account' | 'import_zip') => {
+    setActiveTab('vault')
+    setVaultActionRequest((prev) => ({ action, seq: (prev?.seq ?? 0) + 1 }))
+  }, [])
   const [vaultRoots, setVaultRoots] = useState<VaultRootRow[]>([])
   const [vaultRevision, setVaultRevision] = useState<number>(0)
   const [activeCompanion, setActiveCompanion] = useState<ActiveCompanionInfo | null>(null)
@@ -258,30 +159,7 @@ export function App() {
   })
   const [legacyImporting, setLegacyImporting] = useState<boolean>(false)
 
-  const [desktopSettings, setDesktopSettings] = useState<DesktopSettings>(() => {
-    const base = loadLocalDesktopSettings()
-    const legacyTheme = loadInitialTheme()
-    const legacyAppearance = loadInitialAppearance()
-    const legacyTabOrder = loadInitialTabOrder()
-    const hasUnified = Boolean(localStorage.getItem('animeow.studio.desktopSettings.v1'))
-    if (hasUnified) return base
-    let legacySubView: CuratorSubView = base.defaultSubView
-    try {
-      const sv = localStorage.getItem('animeow.studio.curatorView')
-      if (sv === 'shelf' || sv === 'table' || sv === 'kanban') legacySubView = sv
-    } catch {
-      // ignore
-    }
-    return {
-      ...base,
-      theme: legacyTheme,
-      accentHex: legacyAppearance.accentHex,
-      fontScale: legacyAppearance.fontScale,
-      wallpaperOpacity: legacyAppearance.wallpaperOpacity,
-      defaultSubView: legacySubView,
-      tabOrder: legacyTabOrder
-    }
-  })
+  const [desktopSettings, setDesktopSettings] = useState(loadInitialDesktopSettings)
   const [theme, setTheme] = useState<StudioThemeId>(() => desktopSettings.theme)
   const [appearance, setAppearance] = useState<CustomAppearance>(() => ({
     ...loadInitialAppearance(),
@@ -301,6 +179,10 @@ export function App() {
   const [maintenanceOpen, setMaintenanceOpen] = useState<boolean>(false)
   const [maintenanceSection, setMaintenanceSection] =
     useState<MaintenanceSection>('duplicates')
+  const maintenanceOpenRef = useRef<boolean>(false)
+  const maintenanceSectionRef = useRef<MaintenanceSection>('duplicates')
+  maintenanceOpenRef.current = maintenanceOpen
+  maintenanceSectionRef.current = maintenanceSection
   const [maintenanceCharFocus, setMaintenanceCharFocus] = useState<{
     id: number | null
     seq: number
@@ -321,9 +203,6 @@ export function App() {
   } | null>(null)
   const [manualOpen, setManualOpen] = useState<boolean>(false)
   const [feedbackOpen, setFeedbackOpen] = useState<boolean>(false)
-  const [agentMode, setAgentMode] = useState<'closed' | 'drawer' | 'floating'>('closed')
-  const agentOpen = agentMode === 'drawer'
-  const agentFloating = agentMode === 'floating'
   const [agentToast, setAgentToast] = useState<string | null>(null)
   const agentToastTimerRef = useRef<number | null>(null)
   const showAgentToast = useCallback((msg: string) => {
@@ -455,55 +334,6 @@ export function App() {
     persistTabOrder([...DEFAULT_TAB_ORDER])
   }, [persistTabOrder])
 
-  const handleManualJump = useCallback((target: ManualJumpTarget) => {
-    if (target.type === 'tab') {
-      setActiveTab(target.tab)
-    } else if (target.type === 'universe') {
-      if (target.mode) {
-        setUniverseRequestedMode((prev) => ({
-          mode: target.mode!,
-          focusNodeId: null,
-          seq: (prev?.seq ?? 0) + 1
-        }))
-      }
-      setActiveTab('universe')
-    } else if (target.type === 'palette') {
-      void focusPopoutIfOpenSafe(COMMAND_PALETTE_POPOUT_LABEL).then((focused) => {
-        if (focused) {
-          showAgentToast('检索窗口已在独立窗口打开，已为你切换过去')
-        } else {
-          setCommandInitialTab('bangumi')
-          setCommandOpen(true)
-        }
-      })
-    } else if (target.type === 'maintenance') {
-      setMaintenanceSection(target.section ?? 'duplicates')
-      setMaintenanceOpen(true)
-    } else if (target.type === 'capture') {
-      void focusPopoutIfOpenSafe(QUICK_CAPTURE_POPOUT_LABEL).then((focused) => {
-        if (focused) {
-          showAgentToast('灵感速记已在独立窗口打开，已为你切换过去')
-        } else {
-          setQuickCaptureOpen(true)
-        }
-      })
-    } else if (target.type === 'inspector') {
-      setActiveTab('curator')
-      setInspectorByTab((prev) => ({ ...prev, curator: true }))
-    } else if (target.type === 'settings') {
-      setSettingsOpen(true)
-    } else if (target.type === 'agent') {
-      void focusPopoutIfOpenSafe(AGENT_POPOUT_LABEL).then((focused) => {
-        if (focused) {
-          setAgentMode('closed')
-          showAgentToast('AI 助手已在独立窗口打开，已为你切换过去')
-        } else {
-          setAgentMode('drawer')
-        }
-      })
-    }
-  }, [showAgentToast])
-
   const handleTabPointerDown = (e: React.PointerEvent<HTMLButtonElement>, tabId: WorkspaceTab) => {
     if (e.button !== 0) return
     e.stopPropagation()
@@ -582,48 +412,25 @@ export function App() {
   const [carrierFilter, setCarrierFilter] = useState<CarrierFilter>('all')
   const [smartFilter, setSmartFilter] = useState<SmartFilter>('none')
   const [seriesFilter, setSeriesFilter] = useState<string | null>(null)
-  const [seriesSearch, setSeriesSearch] = useState<string>('')
-  const [seriesSectionOpen, setSeriesSectionOpen] = useState<boolean>(true)
-  const [smartSectionOpen, setSmartSectionOpen] = useState<boolean>(true)
-  const [seriesSidebarLimit, setSeriesSidebarLimit] = useState<number>(8)
   const [statusFilter, setStatusFilter] = useState<string>('all')
   const [tagFilter, setTagFilter] = useState<string>('all')
-  const [ratingFilter, setRatingFilter] = useState<'all' | 'rated' | 'unrated' | 'high'>('all')
+  const [ratingFilter, setRatingFilter] = useState<RatingFilter>('all')
   const [searchQuery, setSearchQuery] = useState<string>('')
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
-
-  const [commandOpen, setCommandOpen] = useState<boolean>(false)
-  const [commandInitialTab, setCommandInitialTab] = useState<CommandPaletteTab>('local')
-  const [quickCaptureOpen, setQuickCaptureOpen] = useState<boolean>(false)
-  const [openWorkEditors, setOpenWorkEditors] = useState<
-    Array<{ key: string; kind: MediaCarrier; id: number; focusSeq: number }>
-  >([])
-
-  const openWorkEditorWindowInline = useCallback((kind: MediaCarrier, id: number) => {
-    const key = `${kind}:${id}`
-    setOpenWorkEditors((prev) => {
-      const idx = prev.findIndex((w) => w.key === key)
-      if (idx >= 0) {
-        return prev.map((w, i) => (i === idx ? { ...w, focusSeq: w.focusSeq + 1 } : w))
-      }
-      return [...prev, { key, kind, id, focusSeq: 1 }]
-    })
-  }, [])
+  const [watchStatuses, setWatchStatuses] = useState<WatchStatusItem[]>([])
+  const [tagMetaList, setTagMetaList] = useState<TagManageItem[]>([])
 
   const openWorkEditorWindow = useCallback(
     (target: CuratorItem) => {
-      void focusPopoutIfOpenSafe(workEditorPopoutLabel(target.kind, target.id)).then((focused) => {
-        if (focused) {
-          showAgentToast(`《${target.title}》正在独立窗口编辑，已为你切换过去`)
-          return
-        }
-        openWorkEditorWindowInline(target.kind, target.id)
+      void openWorkEditorPopout(target.kind, target.id, target.title).catch((err) => {
+        showAgentToast(err instanceof Error ? err.message : '打开独立编辑窗口失败')
       })
     },
-    [openWorkEditorWindowInline, showAgentToast]
+    [showAgentToast]
   )
 
   const selectedItemRef = useRef<CuratorItem | null>(null)
+  const inspectorMorphOriginRef = useRef<InspectorMorphOrigin | null>(null)
   const agentContextSnapshotRef = useRef<{
     contextChip: AgentActiveContextChip | null
     filterLabel: string
@@ -636,26 +443,26 @@ export function App() {
   const agentUiActionHandlerRef = useRef<((cmd: AgentUiActionCommand) => void) | null>(null)
 
   const openCommandPalette = useCallback(
-    (tab: CommandPaletteTab = 'local', toggleIfInline = false) => {
-      void focusPopoutIfOpenSafe(COMMAND_PALETTE_POPOUT_LABEL).then((focused) => {
-        if (focused) {
-          setCommandOpen(false)
-          void emitPopoutSync({ domain: 'popout-params', commandTab: tab })
-          showAgentToast('检索窗口已在独立窗口打开，已为你切换过去')
-          return
-        }
-        setCommandInitialTab(tab)
-        setCommandOpen((v) => (toggleIfInline ? !v : true))
-      })
+    (tab: CommandPaletteTab = 'local') => {
+      void focusPopoutIfOpenSafe(COMMAND_PALETTE_POPOUT_LABEL)
+        .then((focused) => {
+          if (focused) {
+            void emitPopoutSync({ domain: 'popout-params', commandTab: tab })
+            return
+          }
+          return openCommandPalettePopout(tab)
+        })
+        .catch((err) => {
+          showAgentToast(err instanceof Error ? err.message : '打开独立检索窗口失败')
+        })
     },
     [showAgentToast]
   )
 
-  const requestOpenQuickCapture = useCallback(
-    (toggleIfInline = false) => {
-      void focusPopoutIfOpenSafe(QUICK_CAPTURE_POPOUT_LABEL).then((focused) => {
+  const requestOpenQuickCapture = useCallback(() => {
+    void focusPopoutIfOpenSafe(QUICK_CAPTURE_POPOUT_LABEL)
+      .then((focused) => {
         if (focused) {
-          setQuickCaptureOpen(false)
           const sel = selectedItemRef.current
           if (sel) {
             void emitPopoutSync({
@@ -663,29 +470,53 @@ export function App() {
               quickCaptureWork: { kind: sel.kind, id: sel.id }
             })
           }
-          showAgentToast('灵感速记已在独立窗口打开，已为你切换过去')
           return
         }
-        setQuickCaptureOpen((v) => (toggleIfInline ? !v : true))
+        const sel = selectedItemRef.current
+        return openQuickCapturePopout(sel ? { kind: sel.kind, id: sel.id } : null)
       })
-    },
-    [showAgentToast]
-  )
+      .catch((err) => {
+        showAgentToast(err instanceof Error ? err.message : '打开灵感速记窗口失败')
+      })
+  }, [showAgentToast])
 
   const requestToggleAgent = useCallback(() => {
-    void focusPopoutIfOpenSafe(AGENT_POPOUT_LABEL).then((focused) => {
-      if (focused) {
-        setAgentMode('closed')
-        showAgentToast('AI 助手已在独立窗口打开，已为你切换过去')
-        return
-      }
-      setAgentMode((m) => (m === 'drawer' ? 'closed' : 'drawer'))
+    void openAgentPopout().catch((err) => {
+      showAgentToast(err instanceof Error ? err.message : '打开 AI 助手独立窗口失败')
     })
   }, [showAgentToast])
 
-  const closeWorkEditorWindow = useCallback((key: string) => {
-    setOpenWorkEditors((prev) => prev.filter((w) => w.key !== key))
-  }, [])
+  const handleManualJump = useCallback(
+    (target: ManualJumpTarget) => {
+      if (target.type === 'tab') {
+        setActiveTab(target.tab)
+      } else if (target.type === 'universe') {
+        if (target.mode) {
+          setUniverseRequestedMode((prev) => ({
+            mode: target.mode!,
+            focusNodeId: null,
+            seq: (prev?.seq ?? 0) + 1
+          }))
+        }
+        setActiveTab('universe')
+      } else if (target.type === 'palette') {
+        openCommandPalette('bangumi')
+      } else if (target.type === 'maintenance') {
+        setMaintenanceSection(target.section ?? 'duplicates')
+        setMaintenanceOpen(true)
+      } else if (target.type === 'capture') {
+        requestOpenQuickCapture()
+      } else if (target.type === 'inspector') {
+        setActiveTab('curator')
+        setInspectorByTab((prev) => ({ ...prev, curator: true }))
+      } else if (target.type === 'settings') {
+        setSettingsOpen(true)
+      } else if (target.type === 'agent') {
+        requestToggleAgent()
+      }
+    },
+    [openCommandPalette, requestOpenQuickCapture, requestToggleAgent]
+  )
 
   const focusWorkInCanvas = useCallback((target: CuratorItem) => {
     const preferredMode: UniverseMode = target.seriesName
@@ -711,6 +542,17 @@ export function App() {
   const undoTimerRef = useRef<number | null>(null)
 
   const tabStripRef = useRef<HTMLElement | null>(null)
+  const tabIndicator = useSlidingIndicator(
+    tabStripRef,
+    '.workspace-tab.active',
+    [activeTab, tabOrder, reviewTabs.length, showSidebar, draggingTabId],
+    {
+      axis: 'x',
+      stretchOnMove: false,
+      fixedHeight: 2.5,
+      disabled: draggingTabId !== null
+    }
+  )
   const [tabOverflow, setTabOverflow] = useState<{ left: boolean; right: boolean }>({
     left: false,
     right: false
@@ -824,13 +666,6 @@ export function App() {
     }
   }
 
-  const switchTheme = useCallback(
-    (nextTheme: StudioThemeId) => {
-      updateDesktopSettings({ theme: nextTheme })
-    },
-    [updateDesktopSettings]
-  )
-
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
   }, [theme])
@@ -880,6 +715,21 @@ export function App() {
     reader.readAsDataURL(file)
   }
 
+  const refreshTaxonomy = useCallback(async () => {
+    const [wsList, tmList] = await Promise.all([
+      studioApi.listWatchStatuses().catch((err) => {
+        console.warn('[App] 读取自定义状态列表失败:', err)
+        return null
+      }),
+      studioApi.listTagsManage().catch((err) => {
+        console.warn('[App] 读取标签管理列表失败:', err)
+        return null
+      })
+    ])
+    if (wsList) setWatchStatuses(wsList)
+    if (tmList) setTagMetaList(tmList)
+  }, [])
+
   const refreshAll = useCallback(async () => {
     try {
       const [boot, diskSettings] = await Promise.all([
@@ -891,12 +741,14 @@ export function App() {
       ])
       setStudioDataDir(boot.studioDataDir)
       setMediaBaseUrl(boot.mediaBaseUrl)
+      setDefaultMediaBaseUrl(boot.mediaBaseUrl)
       setLegacyDiscovery(boot.legacyDiscovery)
       setItems(boot.items)
       setVaultRoots(boot.vaultRoots)
       setActiveCompanion(boot.activeCompanion)
       setVaultRevision((v) => v + 1)
       setBootError(null)
+      void refreshTaxonomy()
       if (diskSettings && Object.keys(diskSettings).length > 0) {
         const normalized = normalizeDesktopSettings(diskSettings, desktopSettingsRef.current)
         applyDesktopSettings(normalized, false)
@@ -909,6 +761,8 @@ export function App() {
       }
     } catch (err) {
       setBootError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBootLoaded(true)
     }
   }, [applyDesktopSettings])
 
@@ -916,10 +770,65 @@ export function App() {
     refreshAll()
   }, [refreshAll])
 
+  useEffect(() => {
+    let cancelled = false
+    studioApi
+      .getCloudSession()
+      .then((sess) => {
+        if (!cancelled) setCloudSession(sess)
+      })
+      .catch((err) => {
+        console.warn('[App] 读取云账号登录状态失败:', err)
+      })
+    const onSessionChanged = (e: Event) => {
+      const detail = (e as CustomEvent<PublicCloudSessionInfo>).detail
+      if (detail) setCloudSession(detail)
+    }
+    window.addEventListener(CLOUD_SESSION_CHANGED_EVENT, onSessionChanged)
+    return () => {
+      cancelled = true
+      window.removeEventListener(CLOUD_SESSION_CHANGED_EVENT, onSessionChanged)
+    }
+  }, [])
+
   const refreshItemsOnly = useCallback(async () => {
     const list = await studioApi.listCurator()
     setItems(list)
-  }, [])
+    void refreshTaxonomy()
+  }, [refreshTaxonomy])
+
+  const handleMaintenanceDataChanged = useCallback(async () => {
+    await refreshItemsOnly()
+    setUniverseRevision((v) => v + 1)
+    void emitPopoutSync({ domain: 'items' }).catch((err) => {
+      console.warn('[App] 通知独立窗口刷新数据失败:', err)
+    })
+  }, [refreshItemsOnly])
+
+  const titleAlign = useTitleAlignTask({
+    onLibraryDataChanged: handleMaintenanceDataChanged,
+    onScanFinished: (summary) => {
+      const isViewingTitleAlign =
+        maintenanceOpenRef.current && maintenanceSectionRef.current === 'title_align'
+      if (!isViewingTitleAlign && !summary.stopped) {
+        showAgentToast(
+          summary.actionable > 0
+            ? `标题对齐拉取完成：发现 ${summary.actionable} 部可更新标题，点击顶栏「标题对齐」查看确认`
+            : summary.message
+        )
+      }
+    }
+  })
+
+  const closeMaintenanceModal = useCallback(() => {
+    setMaintenanceOpen(false)
+    const snap = titleAlign.getStatusSnapshot()
+    if (snap.scanStatus === 'scanning') {
+      showAgentToast(
+        `标题对齐已在后台继续（已对比 ${snap.scanProgress.done}/${snap.scanProgress.total}），可随时从顶栏查看`
+      )
+    }
+  }, [showAgentToast, titleAlign.getStatusSnapshot])
 
   // 监听来自独立弹出窗口（编辑窗 / AI 助手 / 速记 / 检索入库）的数据与外观同步事件
   useEffect(() => {
@@ -937,24 +846,6 @@ export function App() {
       }
       if (payload.domain === 'ui-action' && payload.uiAction) {
         agentUiActionHandlerRef.current?.(payload.uiAction)
-      }
-      if (payload.domain === 'dock' && payload.dockPanel) {
-        const dp = payload.dockPanel
-        if (dp.kind === 'agent') {
-          setAgentMode('drawer')
-        } else if (dp.kind === 'quick-capture') {
-          setQuickCaptureOpen(true)
-        } else if (dp.kind === 'command-palette') {
-          setCommandInitialTab((dp.initialTab as CommandPaletteTab) || 'online')
-          setCommandOpen(true)
-        } else if (dp.kind === 'work-editor' && dp.workKind && dp.workId) {
-          openWorkEditorWindowInline(dp.workKind, dp.workId)
-        }
-      }
-      if (payload.closeInlinePanel) {
-        if (payload.closeInlinePanel === 'agent') setAgentMode('closed')
-        else if (payload.closeInlinePanel === 'quick-capture') setQuickCaptureOpen(false)
-        else if (payload.closeInlinePanel === 'command-palette') setCommandOpen(false)
       }
       if (payload.domain === 'items' || payload.domain === 'all') {
         void refreshItemsOnly()
@@ -989,7 +880,9 @@ export function App() {
       cancelled = true
       unlisten?.()
     }
-  }, [applyDesktopSettings, openWorkEditorWindowInline, refreshItemsOnly, setShowInspector])
+  }, [applyDesktopSettings, refreshItemsOnly, setShowInspector])
+
+  const agentWindowState = useAgentWindowState()
 
   const refreshCompanion = useCallback(async () => {
     const status = await studioApi.getCompanionStatus()
@@ -1101,7 +994,16 @@ export function App() {
     if (undoTimerRef.current != null) {
       window.clearTimeout(undoTimerRef.current)
     }
-    await handleUpdateCell(patch)
+    if (undoAction.guard) {
+      const restored = await studioApi.updateAnimeProgressGuarded(patch, undoAction.guard.progress, undoAction.guard.status, undoAction.guard.title)
+      if (!restored) {
+        showAgentToast('进度已变化，无法撤销本次记录')
+        return
+      }
+      await refreshItemsOnly()
+    } else {
+      await handleUpdateCell(patch)
+    }
   }
 
   const handleSoftDeleteItem = useCallback(
@@ -1118,7 +1020,7 @@ export function App() {
   )
 
   const handleSyncAnimeEpisodeWithUndo = useCallback(
-    async (animeId: number, targetEpisode: number) => {
+    async (animeId: number, targetEpisode: number, automatic = false) => {
       const target = items.find((it) => it.kind === 'anime' && it.id === animeId)
       if (!target) return
       const revertPatch: CellPatch = {
@@ -1129,25 +1031,27 @@ export function App() {
       }
       const boundedEp =
         target.progressTotal > 0 ? Math.min(targetEpisode, target.progressTotal) : targetEpisode
-      const nextStatus =
+      const nextStatus = computeAutoProgressStatus(
+        'anime',
+        target.status,
         target.progressTotal > 0 && boundedEp >= target.progressTotal
-          ? '看完'
-          : target.status === '未看'
-            ? '在看'
-            : target.status
-      await studioApi.updateCell({
-        kind: 'anime',
-        id: animeId,
-        status: nextStatus,
-        progressPrimary: boundedEp
-      })
+      )
+      const patch = { kind: 'anime' as const, id: animeId, status: nextStatus, progressPrimary: boundedEp }
+      if (automatic) {
+        if (boundedEp !== target.progressPrimary + 1) return
+        const marked = await studioApi.updateAnimeProgressGuarded(patch, target.progressPrimary, target.status, target.title)
+        if (!marked) return
+      } else {
+        await studioApi.updateCell(patch)
+      }
       await refreshItemsOnly()
       if (undoTimerRef.current != null) {
         window.clearTimeout(undoTimerRef.current)
       }
       setUndoAction({
         message: `已同步《${target.title}》进度 → 第 ${boundedEp} 集（${nextStatus}）`,
-        revertPatch
+        revertPatch,
+        guard: automatic ? { progress: boundedEp, status: nextStatus, title: target.title } : undefined
       })
       undoTimerRef.current = window.setTimeout(() => {
         setUndoAction(null)
@@ -1196,161 +1100,42 @@ export function App() {
     setActiveTab('player')
   }, [])
 
-  const counts = useMemo(() => {
-    let anime = 0
-    let book = 0
-    let bookNovel = 0
-    let bookManga = 0
-    let bookOther = 0
-    let game = 0
-    let audio = 0
-    let active = 0
-    let withVault = 0
-    let withReview = 0
-    let delta = 0
-    const seriesMap = new Map<string, number>()
+  const counts = useMemo(
+    () => computeLibraryCounts(items, carrierFilter, watchStatuses, tagMetaList),
+    [items, carrierFilter, watchStatuses, tagMetaList]
+  )
 
-    for (const it of items) {
-      if (it.kind === 'anime') anime++
-      else if (it.kind === 'book') {
-        book++
-        const sub = classifyBookSubkind(it)
-        if (sub === 'novel') bookNovel++
-        else if (sub === 'manga') bookManga++
-        else bookOther++
-      } else if (it.kind === 'game') game++
-      else if (it.kind === 'audio') audio++
-
-      if (classifyStatusLane(it.status) === 'active') active++
-      if (it.localFileCount > 0) withVault++
-      if (it.review.trim().length > 0) withReview++
-      if (it.scoreDelta != null && Math.abs(it.scoreDelta) >= 1.0) delta++
-      if (it.seriesName) {
-        seriesMap.set(it.seriesName, (seriesMap.get(it.seriesName) ?? 0) + 1)
-      }
-    }
-
-    const allSeries = [...seriesMap.entries()].sort((a, b) =>
-      b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0], 'zh-CN')
-    )
-    const statusMap = new Map<string, number>()
-    const tagMap = new Map<string, number>()
-    for (const it of items) {
-      if (carrierFilter === 'book:novel') {
-        if (it.kind !== 'book' || classifyBookSubkind(it) !== 'novel') continue
-      } else if (carrierFilter === 'book:manga') {
-        if (it.kind !== 'book' || classifyBookSubkind(it) !== 'manga') continue
-      } else if (carrierFilter === 'book:other') {
-        if (it.kind !== 'book' || classifyBookSubkind(it) !== 'other') continue
-      } else if (carrierFilter !== 'all' && it.kind !== carrierFilter) {
-        continue
-      }
-      const st = it.status.trim()
-      if (st) statusMap.set(st, (statusMap.get(st) ?? 0) + 1)
-      for (const tg of it.tags) {
-        const clean = tg.trim()
-        if (clean) tagMap.set(clean, (tagMap.get(clean) ?? 0) + 1)
-      }
-    }
-    const availableStatuses = [...statusMap.entries()].sort((a, b) => b[1] - a[1])
-    const availableTags = [...tagMap.entries()].sort((a, b) =>
-      b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0], 'zh-CN')
-    )
-    return {
-      total: items.length,
-      anime,
-      book,
-      bookNovel,
-      bookManga,
-      bookOther,
-      game,
-      audio,
-      active,
-      withVault,
-      withReview,
-      delta,
-      allSeries,
-      availableStatuses,
-      availableTags
-    }
-  }, [items, carrierFilter])
-
-  const matchedSidebarSeries = useMemo(() => {
-    const q = seriesSearch.trim().toLowerCase()
-    if (!q) return counts.allSeries
-    return counts.allSeries.filter(([name]) => name.toLowerCase().includes(q))
-  }, [counts.allSeries, seriesSearch])
-
-  const visibleSidebarSeries = useMemo(() => {
-    const limit = seriesSearch.trim() ? 30 : seriesSidebarLimit
-    const slice = matchedSidebarSeries.slice(0, limit)
-    if (seriesFilter && !slice.some(([n]) => n === seriesFilter)) {
-      const found = counts.allSeries.find(([n]) => n === seriesFilter)
-      if (found) return [found, ...slice]
-    }
-    return slice
-  }, [matchedSidebarSeries, seriesSearch, seriesSidebarLimit, seriesFilter, counts.allSeries])
-
-  const filteredItems = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase()
-    return items.filter((it) => {
-      if (carrierFilter === 'book:novel') {
-        if (it.kind !== 'book' || classifyBookSubkind(it) !== 'novel') return false
-      } else if (carrierFilter === 'book:manga') {
-        if (it.kind !== 'book' || classifyBookSubkind(it) !== 'manga') return false
-      } else if (carrierFilter === 'book:other') {
-        if (it.kind !== 'book' || classifyBookSubkind(it) !== 'other') return false
-      } else if (carrierFilter !== 'all' && it.kind !== carrierFilter) {
-        return false
-      }
-      if (seriesFilter && it.seriesName !== seriesFilter) return false
-      if (statusFilter !== 'all' && it.status.trim() !== statusFilter) return false
-      if (tagFilter !== 'all' && !it.tags.some((t) => t.trim() === tagFilter)) return false
-      if (ratingFilter === 'rated' && it.personalScore == null) return false
-      if (ratingFilter === 'unrated' && it.personalScore != null) return false
-      if (ratingFilter === 'high' && (it.personalScore == null || it.personalScore < 8.0)) return false
-      if (smartFilter === 'active') {
-        if (classifyStatusLane(it.status) !== 'active') return false
-      } else if (smartFilter === 'with_vault') {
-        if (it.localFileCount === 0) return false
-      } else if (smartFilter === 'with_review') {
-        if (it.review.trim().length === 0) return false
-      } else if (smartFilter === 'delta') {
-        if (it.scoreDelta == null || Math.abs(it.scoreDelta) < 1.0) return false
-      }
-
-      if (q) {
-        const hay = [
-          it.title,
-          it.originalTitle,
-          it.studioOrCircle,
-          it.seriesName ?? '',
-          it.mediaFormat ?? '',
-          it.memo ?? '',
-          it.review,
-          ...it.tags
-        ]
-          .join(' ')
-          .toLowerCase()
-        if (!hay.includes(q)) return false
-      }
-      return true
-    })
-  }, [
-    items,
-    carrierFilter,
-    smartFilter,
-    seriesFilter,
-    statusFilter,
-    tagFilter,
-    ratingFilter,
-    searchQuery
-  ])
+  const filteredItems = useMemo(
+    () =>
+      filterCuratorItems(items, {
+        carrierFilter,
+        smartFilter,
+        seriesFilter,
+        statusFilter,
+        tagFilter,
+        ratingFilter,
+        searchQuery
+      }),
+    [
+      items,
+      carrierFilter,
+      smartFilter,
+      seriesFilter,
+      statusFilter,
+      tagFilter,
+      ratingFilter,
+      searchQuery
+    ]
+  )
 
   const selectedItem = useMemo(
     () => items.find((it) => `${it.kind}:${it.id}` === selectedKey) ?? null,
     [items, selectedKey]
   )
+
+  const animeItems = useMemo(() => items.filter((it) => it.kind === 'anime'), [items])
+  const itemsRef = useRef<CuratorItem[]>(items)
+  itemsRef.current = items
 
   const playerBoundItem = useMemo(
     () => items.find((it) => `${it.kind}:${it.id}` === playerBoundKey) ?? null,
@@ -1368,7 +1153,7 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (matchesShortcut(e, sc.commandPalette)) {
         e.preventDefault()
-        openCommandPalette('local', true)
+        openCommandPalette('local')
         return
       }
       if (matchesShortcut(e, sc.toggleAgent)) {
@@ -1378,7 +1163,7 @@ export function App() {
       }
       if (matchesShortcut(e, sc.quickCapture)) {
         e.preventDefault()
-        requestOpenQuickCapture(true)
+        requestOpenQuickCapture()
         return
       }
       if (matchesShortcut(e, sc.toggleSidebar)) {
@@ -1402,11 +1187,9 @@ export function App() {
         return
       }
       if (e.key === 'Escape') {
-        if (manualOpen || maintenanceOpen || commandOpen || quickCaptureOpen || settingsOpen) {
+        if (manualOpen || maintenanceOpen || settingsOpen) {
           setManualOpen(false)
-          setMaintenanceOpen(false)
-          setCommandOpen(false)
-          setQuickCaptureOpen(false)
+          if (maintenanceOpen) closeMaintenanceModal()
           setSettingsOpen(false)
         } else if (showInspector) {
           setShowInspector(false)
@@ -1419,8 +1202,6 @@ export function App() {
         tag === 'INPUT' ||
         tag === 'TEXTAREA' ||
         tag === 'SELECT' ||
-        commandOpen ||
-        quickCaptureOpen ||
         manualOpen ||
         maintenanceOpen ||
         settingsOpen
@@ -1455,7 +1236,7 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [
     activeTab,
-    commandOpen,
+    closeMaintenanceModal,
     desktopSettings.shortcuts,
     filteredItems,
     handleStepProgressWithUndo,
@@ -1463,7 +1244,6 @@ export function App() {
     manualOpen,
     openCommandPalette,
     openReviewStudio,
-    quickCaptureOpen,
     requestOpenQuickCapture,
     requestToggleAgent,
     selectedItem,
@@ -1481,17 +1261,7 @@ export function App() {
 
   const agentContextChip = useMemo<AgentActiveContextChip>(() => {
     const sel = selectedKey ? items.find((i) => i.syncKey === selectedKey) ?? null : null
-    const inferUnit = (it: CuratorItem | null): string | null => {
-      if (!it) return null
-      if (it.kind === 'anime') return '集'
-      if (it.kind === 'game') return '小时'
-      const fmt = (it.mediaFormat ?? '').toLowerCase()
-      if (fmt.includes('漫画') || fmt.includes('manga') || fmt.includes('comic')) {
-        return it.bookChapters != null && it.bookChapters > 0 ? '话' : '卷'
-      }
-      if (fmt.includes('小说') || fmt.includes('novel')) return '卷'
-      return it.bookVolumes != null && it.bookVolumes > 0 ? '卷' : '话'
-    }
+    const eff = sel ? resolveEffectiveProgress(sel) : null
     return {
       activeTab,
       activeSubView: activeTab === 'curator' ? curatorSubView : null,
@@ -1500,22 +1270,24 @@ export function App() {
       workTitle: sel?.title ?? null,
       workStatus: sel?.status ?? null,
       mediaFormat: sel?.mediaFormat ?? null,
-      progressUnit: inferUnit(sel),
-      progressPrimary: sel?.progressPrimary ?? null,
+      progressUnit: eff?.unit ?? null,
+      progressPrimary: eff?.value ?? null,
       progressTotal: sel?.progressTotal ?? null,
       antiSpoilerEnabled: true
     }
   }, [activeTab, curatorSubView, items, selectedKey])
 
-  const agentFilterLabel = useMemo(() => {
-    const parts: string[] = []
-    if (carrierFilter !== 'all') parts.push(`类型:${carrierFilter}`)
-    if (statusFilter !== 'all') parts.push(`状态:${statusFilter}`)
-    if (seriesFilter) parts.push(`系列:${seriesFilter}`)
-    if (tagFilter !== 'all') parts.push(`标签:${tagFilter}`)
-    if (searchQuery.trim()) parts.push(`关键词:${searchQuery.trim()}`)
-    return parts.length > 0 ? parts.join(' / ') : '当前全部藏品'
-  }, [carrierFilter, searchQuery, seriesFilter, statusFilter, tagFilter])
+  const agentFilterLabel = useMemo(
+    () =>
+      buildAgentFilterLabel({
+        carrierFilter,
+        statusFilter,
+        seriesFilter,
+        tagFilter,
+        searchQuery
+      }),
+    [carrierFilter, searchQuery, seriesFilter, statusFilter, tagFilter]
+  )
 
   const filteredWorkKeys = useMemo(() => filteredItems.map((i) => i.syncKey), [filteredItems])
 
@@ -1544,7 +1316,21 @@ export function App() {
         } else if (target === 'manual') {
           setManualOpen(true)
         } else if (target === 'maintenance') {
-          setMaintenanceSection('duplicates')
+          const rawSec = typeof p.section === 'string' ? p.section.trim() : ''
+          const validSections: string[] = [
+            'title_align',
+            'duplicates',
+            'series',
+            'series_manage',
+            'tags_manage',
+            'characters_manage',
+            'trash',
+            'csv'
+          ]
+          const sec = validSections.includes(rawSec)
+            ? (rawSec as MaintenanceSection)
+            : 'duplicates'
+          setMaintenanceSection(sec)
           setMaintenanceOpen(true)
         } else if (target === 'series_mgr') {
           setMaintenanceSection('series_manage')
@@ -1558,7 +1344,7 @@ export function App() {
         } else if (target === 'sync') {
           setActiveTab('vault')
         } else if (target === 'quick_capture') {
-          requestOpenQuickCapture(false)
+          requestOpenQuickCapture()
         } else {
           const tab = (p.tab as string | undefined) ?? 'curator'
           setActiveTab(tab)
@@ -1625,296 +1411,119 @@ export function App() {
 
   agentUiActionHandlerRef.current = handleAgentUiAction
 
+  const handleCollapseSidebar = useCallback(() => setShowSidebar(false), [])
+  const handleSelectCarrier = useCallback((key: CarrierFilter) => {
+    setCarrierFilter(key)
+    setSeriesFilter(null)
+    setActiveTab('curator')
+  }, [])
+  const handleToggleSmartFilter = useCallback((key: SmartFilter) => {
+    setSmartFilter((prev) => (prev === key ? 'none' : key))
+    setActiveTab('curator')
+  }, [])
+  const handleResetSmartFilter = useCallback(() => setSmartFilter('none'), [])
+  const handleToggleSeriesFilter = useCallback((sName: string) => {
+    setSeriesFilter((prev) => (prev === sName ? null : sName))
+    setCarrierFilter('all')
+    setActiveTab('curator')
+  }, [])
+  const handleClearSeriesFilter = useCallback(() => setSeriesFilter(null), [])
+  const handleOpenMaintenance = useCallback((section: MaintenanceSection) => {
+    setMaintenanceSection(section)
+    setMaintenanceOpen(true)
+  }, [])
+  const handleOpenManual = useCallback(() => setManualOpen(true), [])
+  const handleOpenFeedback = useCallback(() => setFeedbackOpen(true), [])
+  const handleOpenSettings = useCallback(() => setSettingsOpen(true), [])
+
+  const handleSelectTheme = useCallback(
+    (id: StudioThemeId) => updateDesktopSettings({ theme: id }),
+    [updateDesktopSettings]
+  )
+  const handleOpenSyncLogin = useCallback(() => openSyncAction('focus_account'), [openSyncAction])
+  const handleImportLocalBackup = useCallback(() => openSyncAction('import_zip'), [openSyncAction])
+  const handleOpenDiscover = useCallback(() => setActiveTab('calendar'), [])
+  const handleClearAllFilters = useCallback(() => {
+    setStatusFilter('all')
+    setTagFilter('all')
+    setRatingFilter('all')
+    setSmartFilter('none')
+    setSeriesFilter(null)
+    setSearchQuery('')
+  }, [])
+  const handleSelectCuratorItem = useCallback(
+    (item: CuratorItem, origin?: InspectorMorphOrigin | null) => {
+      inspectorMorphOriginRef.current = origin ?? null
+      setSelectedKey(`${item.kind}:${item.id}`)
+      setShowInspector(true)
+    },
+    [setShowInspector]
+  )
+  const handleSelectWorkFromTab = useCallback(
+    (kind: string, id: number) => {
+      setSelectedKey(`${kind}:${id}`)
+      setShowInspector(true)
+    },
+    [setShowInspector]
+  )
+  const handleCalendarOpenOnlinePlay = useCallback(
+    (work: CuratorItem | null, titleFallback?: string) => {
+      if (work) {
+        setOnlineSearchTitle(null)
+        handleWatchAnimeOnline(work)
+      } else {
+        setOnlineWatchAnimeId(null)
+        setOnlineSearchTitle(titleFallback ?? null)
+        setPlayerPreferredMode('online')
+        setActiveTab('player')
+      }
+    },
+    [handleWatchAnimeOnline]
+  )
+  const handleUniverseOpenReview = useCallback(
+    (kind: string, id: number) => {
+      const target = itemsRef.current.find((it) => it.kind === kind && it.id === id)
+      if (target) openReviewStudio(target)
+    },
+    [openReviewStudio]
+  )
+  const handleUniverseOpenSeriesManage = useCallback(() => {
+    setMaintenanceSection('series_manage')
+    setMaintenanceOpen(true)
+  }, [])
+  const handleUniverseDataChanged = useCallback(async () => {
+    await refreshItemsOnly()
+    setUniverseRevision((v) => v + 1)
+  }, [refreshItemsOnly])
+
   return (
     <div className={`studio-shell ${isMaximized ? 'is-maximized' : ''}`}>
       {/* 一体化双区主结构：左侧藏品筛选树，右侧顶栏可拖拽页签与主内容区 */}
       <div className="studio-workspace">
-        <aside
-          className={`studio-sidebar ${showSidebar ? 'is-open' : 'is-collapsed'}`}
-          aria-hidden={!showSidebar}
-        >
-          <div className="studio-sidebar-inner">
-            <div
-              className="sidebar-masthead"
-              onMouseDown={handleDragMouseDown}
-              title="按住可拖动窗口 · 双击切换最大化"
-            >
-              <div className="brand-lockup">
-                <span className="brand-seal">喵</span>
-                <div className="brand-titles">
-                  <span className="brand-cn">追番喵</span>
-                  <span className="brand-en">ANIMEOW</span>
-                </div>
-              </div>
-              <button
-                className="sidebar-collapse-btn"
-                onClick={() => setShowSidebar(false)}
-                title="折叠侧边栏 (Ctrl+B)"
-              >
-                «
-              </button>
-            </div>
-
-            <div className="sidebar-scroll">
-              <div>
-                <div className="tree-group-title">
-                  <span>藏品分类</span>
-                </div>
-                {(
-                  [
-                    ['all', '全部藏品', counts.total, false],
-                    ['anime', '动画番剧', counts.anime, false],
-                    ['book', '轻小说与漫画', counts.book, false],
-                    ['book:novel', '小说 / 轻小说', counts.bookNovel, true],
-                    ['book:manga', '漫画', counts.bookManga, true],
-                    ['book:other', '其他', counts.bookOther, true],
-                    ['game', 'Galgame 与游戏', counts.game, false],
-                    ['audio', '音声与 ASMR', counts.audio, false]
-                  ] as const
-                ).map(([key, label, cnt, indented]) => (
-                  <button
-                    key={key}
-                    className={`tree-item ${activeTab === 'curator' && carrierFilter === key && !seriesFilter ? 'active' : ''}`}
-                    style={
-                      indented
-                        ? { paddingLeft: 24, fontSize: '0.9231rem', opacity: 0.92 }
-                        : undefined
-                    }
-                    onClick={() => {
-                      setCarrierFilter(key)
-                      setSeriesFilter(null)
-                      setActiveTab('curator')
-                    }}
-                  >
-                    <span>{indented ? `└ ${label}` : label}</span>
-                    <span className="tree-count">{cnt}</span>
-                  </button>
-                ))}
-              </div>
-
-              <div>
-                <div className="tree-group-title">
-                  <span
-                    style={{ cursor: 'pointer', userSelect: 'none' }}
-                    onClick={() => setSmartSectionOpen((v) => !v)}
-                    title={smartSectionOpen ? '折叠快捷筛选' : '展开快捷筛选'}
-                  >
-                    {smartSectionOpen ? '▾' : '▸'} 快捷筛选
-                  </span>
-                  {smartFilter !== 'none' && (
-                    <span
-                      style={{ cursor: 'pointer', color: 'var(--accent)' }}
-                      onClick={() => setSmartFilter('none')}
-                    >
-                      重置
-                    </span>
-                  )}
-                </div>
-                {smartSectionOpen &&
-                  (
-                    [
-                      ['active', '正在追看 / 游玩 / 收听', counts.active],
-                      ['with_vault', '已关联本机媒体', counts.withVault],
-                      ['with_review', '已写长评', counts.withReview],
-                      ['delta', '个人评分与均分差异大', counts.delta]
-                    ] as const
-                  ).map(([key, label, cnt]) => (
-                    <button
-                      key={key}
-                      className={`tree-item ${smartFilter === key ? 'active' : ''}`}
-                      onClick={() => {
-                        setSmartFilter((prev) => (prev === key ? 'none' : key))
-                        setActiveTab('curator')
-                      }}
-                    >
-                      <span>{label}</span>
-                      <span className="tree-count">{cnt}</span>
-                    </button>
-                  ))}
-              </div>
-
-              {(counts.allSeries.length > 0 || items.length > 0) && (
-                <div>
-                  <div className="tree-group-title">
-                    <span
-                      style={{ cursor: 'pointer', userSelect: 'none' }}
-                      onClick={() => setSeriesSectionOpen((v) => !v)}
-                      title={seriesSectionOpen ? '折叠系列列表' : '展开系列列表'}
-                    >
-                      {seriesSectionOpen ? '▾' : '▸'} 系列 ({counts.allSeries.length})
-                    </span>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                      <span
-                        style={{ cursor: 'pointer', color: 'var(--accent)' }}
-                        title="自动扫描全库，将同系列多季/剧场版/原作轻小说一键归类或合并拆分系列"
-                        onClick={() => {
-                          setMaintenanceSection('series')
-                          setMaintenanceOpen(true)
-                        }}
-                      >
-                        归类
-                      </span>
-                      {seriesFilter && (
-                        <span
-                          style={{ cursor: 'pointer', color: 'var(--text-muted)' }}
-                          onClick={() => setSeriesFilter(null)}
-                        >
-                          清除
-                        </span>
-                      )}
-                    </span>
-                  </div>
-                  {seriesSectionOpen && (
-                    <>
-                      {counts.allSeries.length > 6 && (
-                        <div style={{ padding: '2px 4px 6px' }}>
-                          <input
-                            className="inline-input"
-                            style={{ width: '100%', height: 24, fontSize: '0.8846rem' }}
-                            value={seriesSearch}
-                            onChange={(e) => {
-                              setSeriesSearch(e.target.value)
-                              setSeriesSidebarLimit(8)
-                            }}
-                            placeholder={`搜全部 ${counts.allSeries.length} 个系列...`}
-                          />
-                        </div>
-                      )}
-                      {visibleSidebarSeries.map(([sName, cnt]) => (
-                        <button
-                          key={sName}
-                          className={`tree-item ${seriesFilter === sName ? 'active' : ''}`}
-                          onClick={() => {
-                            setSeriesFilter((prev) => (prev === sName ? null : sName))
-                            setCarrierFilter('all')
-                            setActiveTab('curator')
-                          }}
-                        >
-                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {sName}
-                          </span>
-                          <span className="tree-count">{cnt}</span>
-                        </button>
-                      ))}
-                      {seriesSearch.trim() && visibleSidebarSeries.length === 0 && (
-                        <div style={{ padding: '4px 10px', fontSize: '0.8846rem', color: 'var(--text-muted)' }}>
-                          未匹配到系列「{seriesSearch.trim()}」
-                        </div>
-                      )}
-                      {!seriesSearch.trim() && matchedSidebarSeries.length > seriesSidebarLimit && (
-                        <div style={{ display: 'flex', gap: 4, padding: '4px 4px 0' }}>
-                          <button
-                            className="sidebar-tool-btn"
-                            style={{ flex: 1, fontSize: '0.8462rem' }}
-                            onClick={() => setSeriesSidebarLimit((v) => v + 20)}
-                          >
-                            展开更多 ({visibleSidebarSeries.length}/{matchedSidebarSeries.length})
-                          </button>
-                          <button
-                            className="sidebar-tool-btn"
-                            style={{ fontSize: '0.8462rem', padding: '0 6px' }}
-                            onClick={() => {
-                              setMaintenanceSection('series_manage')
-                              setMaintenanceOpen(true)
-                            }}
-                            title="打开系列管理面板查看与编辑全部系列"
-                          >
-                            全部
-                          </button>
-                        </div>
-                      )}
-                      {!seriesSearch.trim() && seriesSidebarLimit > 8 && (
-                        <button
-                          className="sidebar-tool-btn"
-                          style={{ width: '100%', fontSize: '0.8462rem', marginTop: 2 }}
-                          onClick={() => setSeriesSidebarLimit(8)}
-                        >
-                          收起列表
-                        </button>
-                      )}
-                    </>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* 固定底部快捷坞：无论系列多少，管理入口与设置永远一键触达、无需滚动 */}
-            <div className="sidebar-footer">
-              <div className="sidebar-dock-grid">
-                <button
-                  className="sidebar-dock-btn"
-                  onClick={() => {
-                    setMaintenanceSection('series_manage')
-                    setMaintenanceOpen(true)
-                  }}
-                  title="管理全部系列：重命名、合并、解散、成员定位与增删作品"
-                >
-                  系列管理
-                </button>
-                <button
-                  className="sidebar-dock-btn"
-                  onClick={() => {
-                    setMaintenanceSection('tags_manage')
-                    setMaintenanceOpen(true)
-                  }}
-                  title="统一管理全库标签：重命名、合并、屏蔽与清理未使用标签"
-                >
-                  标签管理
-                </button>
-                <button
-                  className="sidebar-dock-btn"
-                  onClick={() => {
-                    setMaintenanceSection('characters_manage')
-                    setMaintenanceOpen(true)
-                  }}
-                  title="管理角色档案、角色与作品关联及角色间关系"
-                >
-                  角色管理
-                </button>
-                <button
-                  className="sidebar-dock-btn"
-                  onClick={() => {
-                    setMaintenanceSection('duplicates')
-                    setMaintenanceOpen(true)
-                  }}
-                  title="智能查重、同系列归类、回收站还原与 CSV 批量导入"
-                >
-                  查重 / 整理
-                </button>
-              </div>
-              <div className="sidebar-tool-row">
-                <button
-                  className="sidebar-tool-btn"
-                  onClick={() => requestOpenQuickCapture(false)}
-                  title={`随时记录追番笔记或灵感 (${desktopSettings.shortcuts.quickCapture})`}
-                >
-                  速记
-                </button>
-                <button
-                  className="sidebar-tool-btn"
-                  onClick={() => setManualOpen(true)}
-                  title={`查看动态使用手册与快捷键速查 (${desktopSettings.shortcuts.manual})`}
-                >
-                  手册
-                </button>
-                <button
-                  className={`sidebar-tool-btn ${feedbackOpen ? 'active' : ''}`}
-                  onClick={() => setFeedbackOpen(true)}
-                  title="问题反馈 · 复制 QQ 群号、点击链接或扫码加入追番喵用户交流群"
-                >
-                  反馈
-                </button>
-                <button
-                  className={`sidebar-tool-btn ${settingsOpen ? 'active' : ''}`}
-                  onClick={() => setSettingsOpen(true)}
-                  title={`偏好设置：外观、开机自启、快捷键、超分与云同步 (${desktopSettings.shortcuts.settings})`}
-                >
-                  设置
-                </button>
-              </div>
-            </div>
-          </div>
-        </aside>
+        <StudioSidebar
+          showSidebar={showSidebar}
+          hasBootstrapped={bootLoaded && !bootError}
+          activeTab={activeTab}
+          carrierFilter={carrierFilter}
+          smartFilter={smartFilter}
+          seriesFilter={seriesFilter}
+          counts={counts}
+          shortcuts={desktopSettings.shortcuts}
+          feedbackOpen={feedbackOpen}
+          settingsOpen={settingsOpen}
+          onDragMouseDown={handleDragMouseDown}
+          onCollapseSidebar={handleCollapseSidebar}
+          onSelectCarrier={handleSelectCarrier}
+          onToggleSmartFilter={handleToggleSmartFilter}
+          onResetSmartFilter={handleResetSmartFilter}
+          onToggleSeriesFilter={handleToggleSeriesFilter}
+          onClearSeriesFilter={handleClearSeriesFilter}
+          onOpenMaintenance={handleOpenMaintenance}
+          onOpenQuickCapture={requestOpenQuickCapture}
+          onOpenManual={handleOpenManual}
+          onOpenFeedback={handleOpenFeedback}
+          onOpenSettings={handleOpenSettings}
+        />
 
         <div className="studio-main-column">
           {/* 顶部可拖拽排序工作区页签 + 工具按钮 + 窗口控制 */}
@@ -1926,9 +1535,7 @@ export function App() {
               aria-hidden={showSidebar}
               title="展开侧边栏 (Ctrl+B)"
             >
-              <span className="brand-seal" style={{ width: 20, height: 20, fontSize: '0.8462rem' }}>
-                喵
-              </span>
+              <img className="brand-app-icon is-sm" src={appIconUrl} alt="追番喵" />
               <span className="heading-font" style={{ fontWeight: 700, fontSize: '1.0385rem' }}>
                 追番喵
               </span>
@@ -1937,7 +1544,7 @@ export function App() {
             <div className="tab-strip-wrap">
               <nav
                 ref={tabStripRef}
-                className="tab-strip"
+                className={`tab-strip ${tabIndicator.box ? 'has-sliding-indicator' : ''}`}
                 onScroll={syncTabOverflow}
                 onWheel={(e) => {
                   if (e.deltaY !== 0 && tabStripRef.current) {
@@ -2007,6 +1614,18 @@ export function App() {
                     </span>
                   </div>
                 ))}
+                {tabIndicator.box && (
+                  <span
+                    ref={tabIndicator.indicatorRef}
+                    className="sliding-pill tab-strip-indicator"
+                    aria-hidden="true"
+                    style={{
+                      width: tabIndicator.box.width,
+                      height: tabIndicator.box.height,
+                      transform: `translate3d(${tabIndicator.box.left}px, ${tabIndicator.box.top}px, 0)`
+                    }}
+                  />
+                )}
               </nav>
 
               {(tabOverflow.left || tabOverflow.right) && (
@@ -2048,6 +1667,49 @@ export function App() {
                 </div>
               )}
 
+              {(() => {
+                const titleAlignBadge = deriveTitleAlignTopbarBadge({
+                  scanStatus: titleAlign.scanStatus,
+                  scanMode: titleAlign.scanMode,
+                  scanProgress: titleAlign.scanProgress,
+                  previewRowCount: titleAlign.previewRows.length,
+                  remainingCount: titleAlign.remainingCount,
+                  actionableCount: titleAlign.counts.actionable,
+                  failedCount: titleAlign.counts.failed,
+                  modalOpen: maintenanceOpen,
+                  isViewingTitleAlign: maintenanceSection === 'title_align'
+                })
+                if (!titleAlignBadge) return null
+                return (
+                  <button
+                    className={`btn ${
+                      titleAlignBadge.kind === 'ready'
+                        ? 'btn-primary'
+                        : titleAlignBadge.kind === 'scanning' ||
+                            titleAlignBadge.kind === 'paused'
+                          ? 'is-soft-active'
+                          : ''
+                    }`}
+                    style={{
+                      height: 26,
+                      padding: '0 9px',
+                      fontSize: '0.8846rem',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5
+                    }}
+                    onClick={() => {
+                      setMaintenanceSection('title_align')
+                      setMaintenanceOpen(true)
+                    }}
+                    title={titleAlignBadge.title}
+                  >
+                    {titleAlignBadge.kind === 'scanning' && <LoadingSpinner size="sm" />}
+                    <span>{titleAlignBadge.label}</span>
+                  </button>
+                )
+              })()}
+
               {(desktopUpdater.state.status === 'available' ||
                 desktopUpdater.state.status === 'downloading' ||
                 desktopUpdater.state.status === 'verifying' ||
@@ -2069,47 +1731,77 @@ export function App() {
               )}
 
               <button
-                className="topbar-cmd-trigger"
+                className="btn topbar-icon-btn"
                 onClick={() => openCommandPalette('local')}
-                title={`呼出全局检索、主题指令与 Bangumi 入库面板 (${desktopSettings.shortcuts.commandPalette})`}
+                title={`全局检索与入库 (${desktopSettings.shortcuts.commandPalette})`}
+                aria-label={`全局检索与入库 (${desktopSettings.shortcuts.commandPalette})`}
               >
-                <span>检索</span>
-                <span className="topbar-kbd">{desktopSettings.shortcuts.commandPalette}</span>
+                <IconSearch size={14} />
               </button>
 
               <button
-                className={`btn ${agentOpen ? 'btn-primary' : agentFloating ? 'is-soft-active' : ''}`}
+                className={`btn ${
+                  agentWindowState === 'open'
+                    ? 'btn-primary'
+                    : agentWindowState === 'floating'
+                      ? 'is-soft-active'
+                      : ''
+                }`}
                 onClick={requestToggleAgent}
                 title={
-                  agentFloating
-                    ? `AI 助手正在悬浮模式运行，点击展开完整窗口 (${desktopSettings.shortcuts.toggleAgent})`
-                    : `追番喵 AI 智能体（桌面端独有 · ${desktopSettings.shortcuts.toggleAgent}）`
+                  agentWindowState === 'floating'
+                    ? `AI 助手正在桌面悬浮球运行，点击展开独立窗口 (${desktopSettings.shortcuts.toggleAgent})`
+                    : agentWindowState === 'open'
+                      ? `AI 助手已在独立窗口打开，点击切换过去 (${desktopSettings.shortcuts.toggleAgent})`
+                      : `以独立窗口打开追番喵 AI 助手 (${desktopSettings.shortcuts.toggleAgent})`
                 }
               >
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                   <IconSpark size={13} />
-                  <span>{agentFloating ? 'AI 悬浮中' : 'AI 助手'}</span>
+                  <span>{agentWindowState === 'floating' ? 'AI 悬浮中' : 'AI 助手'}</span>
                 </span>
               </button>
 
               <button
-                className={`btn ${showInspector ? 'btn-primary' : ''}`}
+                className={`btn topbar-icon-btn ${showInspector ? 'btn-primary' : ''}`}
                 onClick={() => setShowInspector((v) => !v)}
                 title={`显示/隐藏右侧作品详情面板 (${desktopSettings.shortcuts.toggleInspector} / Esc)`}
+                aria-label={`显示/隐藏右侧作品详情面板 (${desktopSettings.shortcuts.toggleInspector} / Esc)`}
               >
-                详情
+                <IconPanelRight size={14} />
               </button>
 
               <button
-                className={`btn ${settingsOpen ? 'btn-primary' : ''}`}
+                className={`btn topbar-icon-btn ${settingsOpen ? 'btn-primary' : ''}`}
                 onClick={() => setSettingsOpen(true)}
-                title={`偏好设置：主题、开机自启、快捷键、超分与跨设备同步 (${desktopSettings.shortcuts.settings}) · 当前主题：${currentThemeInfo.name}`}
+                title={`偏好设置：主题、快捷键、超分与同步 (${desktopSettings.shortcuts.settings}) · 当前主题：${currentThemeInfo.name}`}
+                aria-label={`偏好设置 (${desktopSettings.shortcuts.settings})`}
               >
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                  <IconSliders size={13} />
-                  <span>设置</span>
-                </span>
+                <IconSliders size={14} />
               </button>
+
+              {cloudSession?.loggedIn ? (
+                <button
+                  className={`btn topbar-account-btn is-logged-in ${activeTab === 'vault' ? 'is-soft-active' : ''}`}
+                  onClick={() => openSyncAction('focus_account')}
+                  title={`已登录追番喵账号（${cloudSession.username ?? `UID ${cloudSession.userId}`}），点击管理云同步与备份`}
+                >
+                  <span className="topbar-account-dot" aria-hidden="true" />
+                  <IconUser size={13} />
+                  <span className="topbar-account-name">
+                    {cloudSession.username ?? `UID ${cloudSession.userId}`}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  className={`btn topbar-account-btn ${bootLoaded && items.length === 0 ? 'btn-primary' : ''}`}
+                  onClick={() => openSyncAction('focus_account')}
+                  title="登录追番喵账号，与手机端同步藏品与云备份"
+                >
+                  <IconUser size={13} />
+                  <span>登录 / 同步</span>
+                </button>
+              )}
             </div>
 
             {/* 随主题一体化的原生窗口控制组 */}
@@ -2239,6 +1931,16 @@ export function App() {
                 <div className={`workspace-pane ${activeTab === 'curator' ? 'is-active' : 'is-hidden'}`}>
                   <CuratorSheet
                     items={filteredItems}
+                    totalLibraryCount={items.length}
+                    bootLoaded={bootLoaded}
+                    theme={theme}
+                    themes={WELCOME_THEME_OPTIONS}
+                    loggedIn={Boolean(cloudSession?.loggedIn)}
+                    accountName={cloudSession?.username ?? null}
+                    onSelectTheme={handleSelectTheme}
+                    onOpenSyncLogin={handleOpenSyncLogin}
+                    onImportLocalBackup={handleImportLocalBackup}
+                    onOpenDiscover={handleOpenDiscover}
                     mediaBaseUrl={mediaBaseUrl}
                     selectedKey={selectedKey}
                     subView={curatorSubView}
@@ -2247,34 +1949,26 @@ export function App() {
                     statusFilter={statusFilter}
                     onStatusFilterChange={setStatusFilter}
                     availableStatuses={counts.availableStatuses}
+                    watchStatuses={watchStatuses}
                     tagFilter={tagFilter}
                     onTagFilterChange={setTagFilter}
                     availableTags={counts.availableTags}
+                    tagMetaMap={counts.tagMetaMap}
                     ratingFilter={ratingFilter}
                     onRatingFilterChange={setRatingFilter}
                     activeSeriesFilter={seriesFilter}
-                    onClearSeriesFilter={() => setSeriesFilter(null)}
-                    hasExtraFilters={
-                      statusFilter !== 'all' ||
-                      tagFilter !== 'all' ||
-                      ratingFilter !== 'all' ||
-                      smartFilter !== 'none' ||
-                      seriesFilter !== null ||
-                      searchQuery.trim().length > 0
-                    }
-                    onClearAllFilters={() => {
-                      setStatusFilter('all')
-                      setTagFilter('all')
-                      setRatingFilter('all')
-                      setSmartFilter('none')
-                      setSeriesFilter(null)
-                      setSearchQuery('')
-                    }}
+                    onClearSeriesFilter={handleClearSeriesFilter}
+                    hasExtraFilters={hasExtraCuratorFilters({
+                      smartFilter,
+                      seriesFilter,
+                      statusFilter,
+                      tagFilter,
+                      ratingFilter,
+                      searchQuery
+                    })}
+                    onClearAllFilters={handleClearAllFilters}
                     onSubViewChange={handleCuratorSubViewChange}
-                    onSelectItem={(item) => {
-                      setSelectedKey(`${item.kind}:${item.id}`)
-                      setShowInspector(true)
-                    }}
+                    onSelectItem={handleSelectCuratorItem}
                     onOpenEditor={openWorkEditorWindow}
                     onFocusInCanvas={focusWorkInCanvas}
                     onOpenReviewStudio={openReviewStudio}
@@ -2295,21 +1989,8 @@ export function App() {
                     items={items}
                     mediaBaseUrl={mediaBaseUrl}
                     onDataChanged={refreshItemsOnly}
-                    onOpenOnlinePlay={(work, titleFallback) => {
-                      if (work) {
-                        setOnlineSearchTitle(null)
-                        handleWatchAnimeOnline(work)
-                      } else {
-                        setOnlineWatchAnimeId(null)
-                        setOnlineSearchTitle(titleFallback ?? null)
-                        setPlayerPreferredMode('online')
-                        setActiveTab('player')
-                      }
-                    }}
-                    onSelectWork={(kind, id) => {
-                      setSelectedKey(`${kind}:${id}`)
-                      setShowInspector(true)
-                    }}
+                    onOpenOnlinePlay={handleCalendarOpenOnlinePlay}
+                    onSelectWork={handleSelectWorkFromTab}
                   />
                 </div>
               )}
@@ -2320,7 +2001,7 @@ export function App() {
                     ticket={playerTicket}
                     boundItem={playerBoundItem}
                     items={items}
-                    animeItems={items.filter((it) => it.kind === 'anime')}
+                    animeItems={animeItems}
                     vaultRoots={vaultRoots}
                     vaultRevision={vaultRevision}
                     onlineTargetAnime={
@@ -2330,7 +2011,10 @@ export function App() {
                     }
                     onlineSearchTitle={onlineSearchTitle}
                     preferredMode={playerPreferredMode}
-                    onSelectOnlineAnime={(it) => setOnlineWatchAnimeId(it ? it.id : null)}
+                    onSelectOnlineAnime={(item) => {
+                      setPlayerPreferredMode('online')
+                      setOnlineWatchAnimeId(item?.id ?? null)
+                    }}
                     onTicketChange={(ticket, item) => {
                       setPlayerTicket(ticket)
                       setPlayerBoundKey(item ? `${item.kind}:${item.id}` : null)
@@ -2350,7 +2034,7 @@ export function App() {
                     items={items}
                     activeCompanion={activeCompanion}
                     onRefreshCompanion={refreshCompanion}
-                    onOpenQuickCapture={() => requestOpenQuickCapture(false)}
+                    onOpenQuickCapture={requestOpenQuickCapture}
                     onSyncAnimeEpisodeWithUndo={handleSyncAnimeEpisodeWithUndo}
                     onUpdateCell={handleUpdateCell}
                   />
@@ -2364,25 +2048,11 @@ export function App() {
                     mediaBaseUrl={mediaBaseUrl}
                     refreshRevision={universeRevision}
                     requestedMode={universeRequestedMode}
-                    onSelectWork={(kind, id) => {
-                      setSelectedKey(`${kind}:${id}`)
-                      setShowInspector(true)
-                    }}
-                    onOpenReview={(kind, id) => {
-                      const target = items.find((it) => it.kind === kind && it.id === id)
-                      if (target) openReviewStudio(target)
-                    }}
-                    onOpenCharacterManage={(charId) => {
-                      openCharacterManage(charId)
-                    }}
-                    onOpenSeriesManage={() => {
-                      setMaintenanceSection('series_manage')
-                      setMaintenanceOpen(true)
-                    }}
-                    onDataChanged={async () => {
-                      await refreshItemsOnly()
-                      setUniverseRevision((v) => v + 1)
-                    }}
+                    onSelectWork={handleSelectWorkFromTab}
+                    onOpenReview={handleUniverseOpenReview}
+                    onOpenCharacterManage={openCharacterManage}
+                    onOpenSeriesManage={handleUniverseOpenSeriesManage}
+                    onDataChanged={handleUniverseDataChanged}
                   />
                 </div>
               )}
@@ -2395,6 +2065,7 @@ export function App() {
                     vaultRoots={vaultRoots}
                     items={items}
                     updater={desktopUpdater}
+                    actionRequest={vaultActionRequest}
                     onRefreshAll={refreshAll}
                     onPlayVaultFile={handlePlayVaultFile}
                   />
@@ -2406,10 +2077,8 @@ export function App() {
                   <AnalyticsYearbookTab
                     items={items}
                     mediaBaseUrl={mediaBaseUrl}
-                    onSelectWork={(kind, id) => {
-                      setSelectedKey(`${kind}:${id}`)
-                      setShowInspector(true)
-                    }}
+                    onSelectWork={handleSelectWorkFromTab}
+                    onDataChanged={refreshItemsOnly}
                   />
                 </div>
               )}
@@ -2442,8 +2111,11 @@ export function App() {
                 activeTab === 'yearbook') && (
               <InspectorDrawer
                 item={selectedItem}
+                morphOriginRef={inspectorMorphOriginRef}
                 mediaBaseUrl={mediaBaseUrl}
                 vaultRevision={vaultRevision}
+                watchStatuses={watchStatuses}
+                tagMetaMap={counts.tagMetaMap}
                 onClose={() => setShowInspector(false)}
                 onUpdateCell={handleUpdateCell}
                 onOpenEditor={openWorkEditorWindow}
@@ -2466,7 +2138,7 @@ export function App() {
       </div>
 
       {/* 进度步进撤销浮条（遵循产品必读规范：快捷 +1 操作提供一键撤销） */}
-      {undoAction && (
+      {undoAction && createPortal(
         <div className="undo-toast">
           <span style={{ fontWeight: 600 }}>{undoAction.message}</span>
           <button className="btn btn-primary" onClick={handleUndoClick}>
@@ -2475,79 +2147,9 @@ export function App() {
           <button className="btn btn-ghost" onClick={() => setUndoAction(null)}>
             ×
           </button>
-        </div>
+        </div>,
+        document.fullscreenElement ?? document.body
       )}
-
-      {/* Ctrl+K 全局命令与 Bangumi 入库面板 */}
-      <CommandPaletteModal
-        open={commandOpen}
-        initialTab={commandInitialTab}
-        items={items}
-        onClose={() => setCommandOpen(false)}
-        onPopOut={() => {
-          void openCommandPalettePopout(commandInitialTab)
-            .then(() => setCommandOpen(false))
-            .catch((err) => showAgentToast(err instanceof Error ? err.message : '打开独立窗口失败'))
-        }}
-        onSelectLocalItem={(item) => {
-          setSelectedKey(`${item.kind}:${item.id}`)
-          setActiveTab('curator')
-          setShowInspector(true, 'curator')
-        }}
-        onSwitchTheme={switchTheme}
-        onOpenQuickCapture={() => requestOpenQuickCapture(false)}
-        onItemCreated={async () => {
-          await refreshItemsOnly()
-          await emitPopoutSync({ domain: 'items' })
-        }}
-      />
-
-      {/* Alt+Space 灵感速记微窗 */}
-      <QuickCaptureHud
-        open={quickCaptureOpen}
-        items={items}
-        defaultItem={selectedItem}
-        activeCompanion={activeCompanion}
-        onClose={() => setQuickCaptureOpen(false)}
-        onPopOut={() => {
-          void openQuickCapturePopout(
-            selectedItem ? { kind: selectedItem.kind, id: selectedItem.id } : null
-          )
-            .then(() => setQuickCaptureOpen(false))
-            .catch((err) => showAgentToast(err instanceof Error ? err.message : '打开独立窗口失败'))
-        }}
-        onSaved={async () => {
-          await refreshItemsOnly()
-          setVaultRevision((v) => v + 1)
-          await emitPopoutSync({ domain: 'items' })
-        }}
-      />
-
-      {/* 可多开的独立作品编辑窗口 */}
-      {openWorkEditors.map((win, idx) => {
-        const liveItem = items.find((it) => it.kind === win.kind && it.id === win.id)
-        if (!liveItem) return null
-        return (
-          <WorkEditorWindow
-            key={win.key}
-            item={liveItem}
-            mediaBaseUrl={mediaBaseUrl}
-            windowIndex={idx}
-            focusSeq={win.focusSeq}
-            onClose={() => closeWorkEditorWindow(win.key)}
-            onPopOut={() => {
-              void openWorkEditorPopout(liveItem.kind, liveItem.id, liveItem.title)
-                .then(() => closeWorkEditorWindow(win.key))
-                .catch((err) => showAgentToast(err instanceof Error ? err.message : '打开独立窗口失败'))
-            }}
-            onUpdateCell={handleUpdateCell}
-            onRefreshItems={async () => {
-              await refreshItemsOnly()
-              await emitPopoutSync({ domain: 'items' })
-            }}
-          />
-        )
-      })}
 
       {/* 藏品库整理与管理（系列管理 / 智能归类 / 标签管理 / 角色管理 / 查重 / 回收站 / CSV） */}
       <LibraryMaintenanceModal
@@ -2557,11 +2159,9 @@ export function App() {
         initialCharacterSeq={maintenanceCharFocus.seq}
         allItems={items}
         mediaBaseUrl={mediaBaseUrl}
-        onClose={() => setMaintenanceOpen(false)}
-        onDataChanged={async () => {
-          await refreshItemsOnly()
-          setUniverseRevision((v) => v + 1)
-        }}
+        titleAlign={titleAlign}
+        onClose={closeMaintenanceModal}
+        onDataChanged={handleMaintenanceDataChanged}
         onOpenCanvasCharacters={() => {
           setMaintenanceOpen(false)
           setUniverseRequestedMode((prev) => ({
@@ -2623,48 +2223,6 @@ export function App() {
       <FeedbackModal
         open={feedbackOpen}
         onClose={() => setFeedbackOpen(false)}
-        onToast={showAgentToast}
-      />
-
-      {/* 桌面端独有 AI 智能体抽屉与悬浮模式 (Ctrl+J) */}
-      <AgentDrawer
-        open={agentOpen}
-        floating={agentFloating}
-        onClose={() => setAgentMode('closed')}
-        onToggleFloating={(next) => setAgentMode(next ? 'floating' : 'drawer')}
-        onPopOut={() => {
-          void openAgentPopout()
-            .then(() => setAgentMode('closed'))
-            .catch((err) => showAgentToast(err instanceof Error ? err.message : '打开独立窗口失败'))
-        }}
-        contextChip={agentContextChip}
-        filteredItems={filteredItems}
-        filterLabel={agentFilterLabel}
-        onOpenWork={(kind, id) => {
-          const found = items.find((i) => i.kind === kind && i.id === id)
-          if (found) {
-            setActiveTab('curator')
-            setSelectedKey(found.syncKey)
-            setShowInspector(true, 'curator')
-          } else {
-            showAgentToast(`未找到对应作品 #${id}`)
-          }
-        }}
-        settings={desktopSettings}
-        onApplySettingsPatch={(patch) => updateDesktopSettings(patch)}
-        onExecuteUiAction={handleAgentUiAction}
-        onDomainsChanged={async (domains) => {
-          if (domains.includes('items') || domains.includes('series') || domains.includes('tags')) {
-            await refreshItemsOnly()
-          }
-          if (
-            domains.includes('series') ||
-            domains.includes('characters') ||
-            domains.includes('items')
-          ) {
-            setUniverseRevision((v) => v + 1)
-          }
-        }}
         onToast={showAgentToast}
       />
 

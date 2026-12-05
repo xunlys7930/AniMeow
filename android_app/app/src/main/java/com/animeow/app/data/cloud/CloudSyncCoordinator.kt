@@ -250,6 +250,7 @@ internal class CloudSyncCoordinator(
         session: CloudSession,
         backup: CloudBackupInfo,
         selection: NativeRestoreSelection,
+        itemDecisions: Map<String, com.animeow.app.data.backup.MergeItemDecision> = emptyMap(),
     ): CloudSyncResult = withDataTransferLock {
         require(!selection.isEmpty) { "至少选择一类云端数据" }
         var remote: PreparedCloudRestore? = null
@@ -260,7 +261,7 @@ internal class CloudSyncCoordinator(
                 "旧版云备份只能完整迁移，不能选择部分内容合并"
             }
             val remoteFingerprint = requireNotNull(preparedRemote.nativeSummary).dataFingerprint
-            val restored = service.merge(preparedRemote, selection)
+            val restored = service.merge(preparedRemote, selection, itemDecisions)
             remote = null
             val message = "已将云端新增作品合并到本机，相同作品保留本机修改（已自动保存恢复点）"
             // The remote snapshot is now the common ancestor. A later sync sees the merged

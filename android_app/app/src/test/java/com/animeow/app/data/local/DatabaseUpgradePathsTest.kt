@@ -24,7 +24,7 @@ class DatabaseUpgradePathsTest {
     @Test fun everyTrackedHistoricalVersionUpgradesWithPersonalDataAndRelations() = runBlocking {
         val baseline = requireNotNull(javaClass.getResourceAsStream("/v8.sql")).bufferedReader().use { it.readText() }
             .lineSequence().filterNot { it.startsWith("--") }.joinToString("\n").split(';').filter { it.isNotBlank() }
-        for (version in 8..25) {
+        for (version in 8..28) {
             val name = "upgrade-$version-${UUID.randomUUID()}.db"
             val helper = FrameworkSQLiteOpenHelperFactory().create(SupportSQLiteOpenHelper.Configuration.builder(context)
                 .name(name).callback(object : SupportSQLiteOpenHelper.Callback(version) {
@@ -39,6 +39,7 @@ class DatabaseUpgradePathsTest {
                         db.execSQL("INSERT INTO characters(id,name) VALUES(3,'旧角色')")
                         db.execSQL("INSERT INTO anime_characters(animeId,characterId,roleName,sortOrder) VALUES(1,3,'主角',0)")
                         db.execSQL("INSERT INTO watch_records(animeId,episode,status) VALUES(1,7,'watched')")
+                        db.execSQL("INSERT INTO app_logs(level,message,timestamp) VALUES('error','legacy diagnostic fixture','2026-12-01T00:00:00Z')")
                         if (version >= 12) db.execSQL("INSERT INTO episode_details(animeId,episode,review) VALUES(1,7,'分集感想')")
                     }
                     override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
@@ -57,6 +58,13 @@ class DatabaseUpgradePathsTest {
                 assertEquals(4L, saved.seriesId); assertEquals(listOf(2L), dao.getTagIdsForAnime(1))
                 assertEquals("主角", dao.getAnimeCharacter(1, 3)?.roleName)
                 assertEquals(1, dao.getWatchRecords().size)
+                upgraded.openHelper.writableDatabase.query("SELECT name FROM sqlite_master WHERE name='app_logs'").use {
+                    assertFalse("Legacy diagnostic data must leave the backup database", it.moveToFirst())
+                }
+                if (version == 28) {
+                    val raw = context.getDatabasePath(name).readBytes().toString(Charsets.ISO_8859_1)
+                    assertFalse("The old diagnostic fixture must not remain in the SQLite backup file", raw.contains("legacy diagnostic fixture"))
+                }
                 if (version >= 12) assertEquals("分集感想", dao.getEpisodeDetail(1, 7)?.review)
             } finally { upgraded.close(); context.deleteDatabase(name) }
         }
@@ -64,7 +72,7 @@ class DatabaseUpgradePathsTest {
 
     @Test fun exportedSchemaMatchesTheCurrentDatabase() {
         val schema = JSONObject(requireNotNull(javaClass.getResourceAsStream(
-            "/com.animeow.app.data.local.AniMeowDatabase/26.json")).bufferedReader().use { it.readText() }).getJSONObject("database")
+            "/com.animeow.app.data.local.AniMeowDatabase/29.json")).bufferedReader().use { it.readText() }).getJSONObject("database")
         val db = Room.inMemoryDatabaseBuilder(context, AniMeowDatabase::class.java).build()
         try {
             val sqlite = db.openHelper.writableDatabase

@@ -22,12 +22,16 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,6 +43,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import com.animeow.app.ui.components.AniMeowCoverImage
+import com.animeow.app.ui.components.AppSurfaceCard
+import com.animeow.app.ui.components.AppSurfaceRole
+import com.animeow.app.ui.components.LibraryLoadingSkeleton
+import com.animeow.app.ui.components.LibrarySkeletonLayout
+import com.animeow.app.ui.components.appCardColors
+import com.animeow.app.ui.components.motionAnimateItem
 import com.animeow.app.ui.components.motionAnimationSpec
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.platform.LocalFocusManager
@@ -52,6 +64,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import com.animeow.app.ui.icons.AppIcon as Icon
 import androidx.compose.material3.IconButton
@@ -173,18 +186,22 @@ private fun CatalogDiscoveryScreen(
         BackHandler(enabled = state.batchMode) { viewModel.endBatch() }
         val gridColumns = display.gridColumns.coerceIn(2, 5)
         val baseGridSpacing = when (gridColumns) {
-            5 -> 6f
-            4 -> 8f
-            else -> 12f
+            5 -> 4f
+            4 -> 5f
+            3 -> 7f
+            else -> 8f
         }
         val pageSpacing = (baseGridSpacing * display.density.scale).dp
-        val verticalSpacing = if (searching) minOf(pageSpacing, 6.dp) else pageSpacing
+        val verticalSpacing = minOf(pageSpacing, 8.dp)
+        val gridRows = remember(displayedItems, classicFeature, gridColumns) {
+            (if (classicFeature != null) displayedItems.drop(1) else displayedItems).chunked(gridColumns)
+        }
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             state = listState,
             contentPadding = PaddingValues(
                 start = pageSpacing,
-                top = if (searching) 4.dp else 8.dp,
+                top = 4.dp,
                 end = pageSpacing,
                 bottom = if (state.batchMode) maxOf(310.dp, LocalFloatingNavigationInset.current + 260.dp)
                     else maxOf(104.dp, LocalFloatingNavigationInset.current + 16.dp),
@@ -205,18 +222,22 @@ private fun CatalogDiscoveryScreen(
         }
         stickyHeader(key = "source-and-type") {
             Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxWidth()) {
-                Row(Modifier.padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.padding(vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (searching) {
                         Text("搜索结果", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                        if (!state.batchMode && displayedItems.isNotEmpty()) {
-                            TextButton(onClick = { viewModel.beginBatch() }, enabled = state.importingKey == null) { Text("多选") }
-                        }
                     } else {
-                        LazyRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LazyRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             items(com.animeow.app.ui.discovery.discoveryFeeds(state.subjectType)) { mode ->
                                 FilterChip(state.feedMode == mode, { viewModel.selectFeedMode(mode) }, label = { Text(mode.displayName) }, shape = CircleShape)
                             }
                         }
+                    }
+                    if (!state.batchMode && displayedItems.isNotEmpty()) {
+                        TextButton(
+                            onClick = { viewModel.beginBatch() },
+                            enabled = state.importingKey == null,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        ) { Text("多选") }
                     }
                     com.animeow.app.ui.components.BrowseFilterButton(
                         discoveryFilterCount(state.filters, state.sourceFilter, state.feedMode),
@@ -254,11 +275,21 @@ private fun CatalogDiscoveryScreen(
                 DiscoveryLoadingStatus(state.loadingMessage, hasContent = displayedItems.isNotEmpty())
             }
             if (displayedItems.isEmpty()) item(key = "loading-placeholders") {
-                com.animeow.app.ui.components.LibraryLoadingSkeleton(rows = 2)
+                val skeletonLayout = if (display.layout == DiscoveryResultLayout.LIST) {
+                    LibrarySkeletonLayout.LIST
+                } else {
+                    LibrarySkeletonLayout.GRID
+                }
+                LibraryLoadingSkeleton(
+                    rows = 2,
+                    layout = skeletonLayout,
+                    columns = gridColumns,
+                    aspectRatio = 2f / 3f,
+                )
             }
         }
         if (state.warnings.isNotEmpty() && state.error == null) item(key = "source-warning") {
-            Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+            AppSurfaceCard(role = AppSurfaceRole.SECONDARY_CONTAINER, shape = MaterialTheme.shapes.large) {
                 Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("部分来源暂不可用", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
@@ -317,26 +348,6 @@ private fun CatalogDiscoveryScreen(
                 }
             }
         }
-        if (!searching && (displayedItems.isNotEmpty() || state.isLoading || state.error == null)) item {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = when {
-                    state.feedMode == DiscoveryFeedMode.SEASONAL -> "新番资料"
-                    state.feedMode == DiscoveryFeedMode.RANKING -> "排行榜"
-                    state.subjectType == "book" -> "热门书籍"
-                    state.filters.activeCount > 0 -> "筛选推荐"
-                    else -> "发现好作品"
-                },
-                modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-            if (!state.batchMode) TextButton(onClick = { viewModel.beginBatch() }, enabled = state.importingKey == null) {
-                Text("多选")
-            }
-            }
-        }
-
         if (displayedItems.isEmpty() && !state.isLoading && state.error == null) {
             item {
                 AnimatedContent(
@@ -350,6 +361,7 @@ private fun CatalogDiscoveryScreen(
                                 state.feedMode == DiscoveryFeedMode.SEASONAL && !state.hasNextPage -> "暂未找到本季符合条件的作品，可切换季度或调整筛选后重试"
                                 state.filters.activeCount > 0 && state.hasNextPage -> "本页没有符合筛选条件的作品，可以继续下一页或放宽条件"
                                 state.filters.activeCount > 0 -> "没有找到符合当前筛选条件的作品，可以放宽条件后重试"
+                                featured && state.skippedOwnedCount > 0 && state.hasNextPage -> "当前批次作品大多已在藏品库中（已跳过 ${state.skippedOwnedCount} 部），可点下一页继续发现"
                                 featured -> "暂时没有获取到推荐作品"
                                 else -> "没有找到匹配作品，试试原文标题或切换来源"
                             },
@@ -368,7 +380,11 @@ private fun CatalogDiscoveryScreen(
                 }
             }
         } else if (display.layout == DiscoveryResultLayout.LIST) {
-            items(displayedItems, key = RemoteAnime::uniqueKey) { anime ->
+            items(
+                items = displayedItems,
+                key = RemoteAnime::uniqueKey,
+                contentType = { "remote-list" },
+            ) { anime ->
                 val isSelected = "${anime.importSource}:${anime.importId}" in state.batchSelected
                 RemoteResultCard(
                     anime = anime,
@@ -384,6 +400,7 @@ private fun CatalogDiscoveryScreen(
                         else viewModel.select(anime)
                     },
                     onImport = { viewModel.import(anime) },
+                    modifier = motionAnimateItem(enableFade = false),
                 )
             }
         } else {
@@ -409,8 +426,9 @@ private fun CatalogDiscoveryScreen(
                 }
             }
             items(
-                items = (if (classicFeature != null) displayedItems.drop(1) else displayedItems).chunked(gridColumns),
+                items = gridRows,
                 key = { row -> row.joinToString("|") { it.uniqueKey } },
+                contentType = { "remote-grid-row" },
             ) { rowItems ->
                 DiscoveryGridRow(
                     items = rowItems,
@@ -427,6 +445,7 @@ private fun CatalogDiscoveryScreen(
                         else viewModel.select(it)
                     },
                     onImport = { viewModel.import(it) },
+                    modifier = motionAnimateItem(enableFade = false),
                 )
             }
         }
@@ -437,7 +456,11 @@ private fun CatalogDiscoveryScreen(
                     totalPages = state.totalPages,
                     hasNext = state.hasNextPage || (state.totalPages != null && state.currentPage < state.totalPages!!),
                     loading = state.isLoading,
-                    status = if (state.totalCountExact) "共 ${state.totalCount} 部作品" else "本页 ${displayedItems.size} 部作品",
+                    status = when {
+                        state.totalCountExact -> "共 ${state.totalCount} 部作品"
+                        !searching && state.skippedOwnedCount > 0 -> "本页 ${displayedItems.size} 部（已跳过 ${state.skippedOwnedCount} 部已收藏）"
+                        else -> "本页 ${displayedItems.size} 部作品"
+                    },
                     onPageSelected = { newPage ->
                         viewModel.changePage(newPage)
                         coroutineScope.launch { listState.scrollToItem(0) }
@@ -447,10 +470,14 @@ private fun CatalogDiscoveryScreen(
             }
         }
         }
-        if (state.batchMode) {
+        androidx.compose.animation.AnimatedVisibility(
+            visible = state.batchMode,
+            enter = com.animeow.app.ui.components.motionBarEnter(),
+            exit = com.animeow.app.ui.components.motionBarExit(),
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
             Surface(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 8.dp)
                     .padding(bottom = LocalFloatingNavigationInset.current),
@@ -1165,6 +1192,7 @@ private fun RemoteResultCard(
     isSelected: Boolean = false,
     onToggleSelect: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
 ) {
     val scale = display.density.scale
     val metadata = remoteMeta(anime, display, includeSchedule = false)
@@ -1185,55 +1213,77 @@ private fun RemoteResultCard(
         )
     }
     ElevatedCard(
-        modifier = Modifier.fillMaxWidth().then(clickableModifier),
+        modifier = modifier.fillMaxWidth().then(clickableModifier),
         colors = CardDefaults.elevatedCardColors(
             containerColor = if (selectionMode && isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
             else MaterialTheme.colorScheme.surface
         ),
     ) {
         Row(
-            modifier = Modifier.padding((12 * scale).dp),
-            horizontalArrangement = Arrangement.spacedBy((12 * scale).dp),
+            modifier = Modifier.padding((8 * scale).dp),
+            horizontalArrangement = Arrangement.spacedBy((10 * scale).dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            RemoteCover(anime, Modifier.size(width = (76 * scale).dp, height = (108 * scale).dp))
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy((5 * scale).dp)) {
-                Text(anime.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                anime.originalTitle?.let {
-                    Text(it, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            RemoteCover(anime, Modifier.size(width = (56 * scale).dp, height = (80 * scale).dp))
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy((2 * scale).dp)) {
+                Text(
+                    anime.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val summary = buildList {
+                    addAll(discoveryScheduleFacts(anime, display.showAirDate))
+                    if (metadata.isNotEmpty()) add(metadata)
+                }.joinToString(" · ")
+                if (summary.isNotEmpty()) {
+                    Text(
+                        summary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.primary,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
                 }
-                DiscoveryScheduleFacts(anime, display)
-                if (metadata.isNotEmpty()) {
-                    Text(metadata, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
-                }
-                if (display.showTags && anime.tags.isNotEmpty()) {
-                    Text(anime.tags.take(3).joinToString(" · "), maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                val subline = buildList {
+                    anime.originalTitle?.takeIf(String::isNotBlank)?.let(::add)
+                    if (display.showTags && anime.tags.isNotEmpty()) add(anime.tags.take(3).joinToString(" · "))
+                }.joinToString(" · ")
+                if (subline.isNotEmpty()) {
+                    Text(
+                        subline,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
             if (selectionMode) {
                 Box(
                     modifier = Modifier
-                        .size(32.dp)
+                        .size(28.dp)
                         .clip(CircleShape)
                         .background(if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (isSelected) {
-                        Icon(AppIcons.Check, contentDescription = "已勾选", tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(20.dp))
+                        Icon(AppIcons.Check, contentDescription = "已勾选", tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(18.dp))
                     } else {
-                        Box(Modifier.size(20.dp).border(2.dp, MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f), CircleShape))
+                        Box(Modifier.size(18.dp).border(2.dp, MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f), CircleShape))
                     }
                 }
             } else {
-                FilledTonalButton(
+                FilledTonalIconButton(
                     onClick = onImport,
                     enabled = !importing,
-                    modifier = Modifier.semantics {
+                    modifier = Modifier.size(36.dp).semantics {
                         contentDescription = if (importing) "正在加入《${anime.title}》" else if (alreadyAdded) "打开已收录的《${anime.title}》" else "将《${anime.title}》加入资料库"
                     },
                 ) {
-                    if (importing) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                    else Icon(if (alreadyAdded) AppIcons.CheckCircle else AppIcons.Add, contentDescription = null)
+                    if (importing) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    else Icon(if (alreadyAdded) AppIcons.CheckCircle else AppIcons.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                 }
             }
         }
@@ -1255,7 +1305,7 @@ internal fun DiscoveryGridRow(
     onImport: (RemoteAnime) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    // Reserve only the information present in this row, keeping every action on the same baseline.
+    // Keep every card in a row aligned to the same baseline and uniform height.
     val hasMetadata = items.any { remoteMeta(it, display, includeSchedule = false).isNotEmpty() }
     val hasTags = display.showTags && items.any { it.tags.isNotEmpty() }
     Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(spacing)) {
@@ -1406,22 +1456,54 @@ internal fun RemoteGridCard(
                     }
                 }
             }
-            Column(Modifier.padding(horizontal = 4.dp, vertical = 3.dp)) {
-                DiscoveryScheduleFacts(anime, display, stacked = true)
+            Column(Modifier.padding(horizontal = 5.dp, vertical = 3.dp)) {
+                val compactFacts = buildList {
+                    addAll(discoveryScheduleFacts(anime, display.showAirDate))
+                    if (display.showScore) anime.score?.let {
+                        add(if (anime.importSource == "bangumi" || it <= 10.0) "%.1f".format(it) else "${it.toInt()}%")
+                    }
+                }.joinToString(" · ")
+                Text(
+                    text = compactFacts.ifBlank { " " },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    minLines = 1,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
         return
     }
-    val metadata = remoteMeta(anime, display, includeSchedule = false)
+    val scoreBadge = if (display.showScore) {
+        anime.score?.let { if (anime.importSource == "bangumi" || it <= 10.0) "%.1f".format(it) else "${it.toInt()}%" }
+    } else null
+    val compactFacts = buildList {
+        addAll(discoveryScheduleFacts(anime, display.showAirDate))
+        if (display.showSource) add(anime.source.displayName)
+        anime.format?.let(::add)
+    }.joinToString(" · ")
     ElevatedCard(
         modifier = modifier.then(clickableModifier),
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = if (selectionMode && isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
-            else MaterialTheme.colorScheme.surface
-        ),
+        colors = appCardColors(selected = selectionMode && isSelected),
     ) {
         Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f)) {
             RemoteCover(anime, Modifier.fillMaxSize())
+            if (scoreBadge != null) {
+                Surface(
+                    modifier = Modifier.align(Alignment.BottomStart).padding(6.dp),
+                    color = Color.Black.copy(alpha = 0.68f),
+                    shape = RoundedCornerShape(6.dp),
+                ) {
+                    Text(
+                        scoreBadge,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
             if (selectionMode) {
                 Box(
                     modifier = Modifier
@@ -1438,18 +1520,65 @@ internal fun RemoteGridCard(
                         Box(Modifier.size(18.dp).border(1.5.dp, MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f), CircleShape))
                     }
                 }
+            } else {
+                IconButton(
+                    onClick = onImport,
+                    enabled = !importing,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(38.dp)
+                        .semantics {
+                            contentDescription = if (importing) "正在加入《${anime.title}》" else if (alreadyAdded) "打开已收录的《${anime.title}》" else "将《${anime.title}》加入资料库"
+                        },
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (alreadyAdded) MaterialTheme.colorScheme.primary.copy(alpha = 0.92f)
+                                else Color.Black.copy(alpha = 0.52f),
+                            )
+                            .border(
+                                0.8.dp,
+                                Color.White.copy(alpha = if (alreadyAdded) 0.35f else 0.25f),
+                                CircleShape,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (importing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 1.8.dp,
+                                color = Color.White,
+                            )
+                        } else {
+                            Icon(
+                                if (alreadyAdded) AppIcons.Check else AppIcons.Add,
+                                contentDescription = null,
+                                tint = if (alreadyAdded) MaterialTheme.colorScheme.onPrimary else Color.White,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                    }
+                }
             }
         }
         Column(
-            modifier = Modifier.fillMaxWidth().padding((8 * scale).dp),
-            verticalArrangement = Arrangement.spacedBy((5 * scale).dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = (6 * scale).dp, vertical = (4 * scale).dp),
+            verticalArrangement = Arrangement.spacedBy((2 * scale).dp),
         ) {
-            Text(anime.title, minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold,
-                style = if (display.gridColumns == 2) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall)
-            DiscoveryScheduleFacts(anime, display, stacked = true)
-            if (reserveMetadata) {
+            Text(
+                anime.title,
+                minLines = 2,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.bodySmall.copy(lineHeight = 16.sp),
+            )
+            if (compactFacts.isNotEmpty() || reserveMetadata) {
                 Text(
-                    metadata,
+                    text = compactFacts.ifBlank { " " },
                     minLines = 1,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1466,44 +1595,6 @@ internal fun RemoteGridCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-            }
-            if (selectionMode) {
-                FilledTonalButton(
-                    onClick = { onToggleSelect?.invoke() },
-                    modifier = Modifier.fillMaxWidth().height(36.dp),
-                ) {
-                    Text(if (isSelected) "已勾选" else "勾选")
-                }
-            } else {
-                DiscoveryImportButton(anime.title, importing, alreadyAdded, onImport)
-            }
-        }
-    }
-}
-
-@Composable
-private fun DiscoveryImportButton(title: String, importing: Boolean, alreadyAdded: Boolean, onImport: () -> Unit) {
-    val label = if (importing) "加入中" else if (alreadyAdded) "已收录" else "加入"
-    val style = MaterialTheme.typography.labelLarge
-    val density = LocalDensity.current
-    val measurer = rememberTextMeasurer()
-    OutlinedButton(
-        onClick = onImport,
-        enabled = !importing,
-        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
-        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).semantics {
-            contentDescription = if (importing) "正在加入《$title》" else if (alreadyAdded) "打开已收录的《$title》" else "将《$title》加入资料库"
-        },
-    ) {
-        BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            val textWidth = with(density) { measurer.measure(label, style, softWrap = false, maxLines = 1).size.width.toDp() }
-            val showIcon = maxWidth >= textWidth + 22.dp
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (showIcon) {
-                    if (importing) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                    else Icon(if (alreadyAdded) AppIcons.CheckCircle else AppIcons.Add, null, Modifier.size(18.dp))
-                }
-                Text(label, style = style, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -1579,39 +1670,14 @@ private fun RemoteDetailSheet(
 
 @Composable
 internal fun RemoteCover(anime: RemoteAnime, modifier: Modifier) {
-    Box(
-        modifier = modifier.clip(MaterialTheme.shapes.medium).background(MaterialTheme.colorScheme.primaryContainer),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (!anime.coverUrl.isNullOrBlank()) {
-            AsyncImage(
-                model = anime.coverUrl,
-                contentDescription = anime.title,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop,
-            )
-        } else {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-                modifier = Modifier.padding(8.dp),
-            ) {
-                Icon(
-                    AppIcons.ImageSearch,
-                    contentDescription = "暂无封面",
-                    tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
-                    modifier = Modifier.size(28.dp),
-                )
-                Spacer(Modifier.size(4.dp))
-                Text(
-                    anime.title.take(2),
-                    color = MaterialTheme.colorScheme.primary,
-                    fontWeight = FontWeight.Bold,
-                    style = MaterialTheme.typography.labelMedium,
-                )
-            }
-        }
-    }
+    AniMeowCoverImage(
+        model = anime.coverUrl,
+        contentDescription = anime.title,
+        modifier = modifier.clip(MaterialTheme.shapes.medium),
+        placeholderTitle = anime.title,
+        subjectType = anime.subjectType,
+        contentScale = ContentScale.Crop,
+    )
 }
 
 @Composable

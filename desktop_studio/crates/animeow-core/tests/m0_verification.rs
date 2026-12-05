@@ -28,6 +28,34 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 #[test]
+fn corrected_watch_record_merges_with_the_original_android_snapshot() {
+    use animeow_core::merger::merge_native_snapshots;
+
+    let original = "2026-09-06T20:00:00+08:00";
+    let legacy = json!({
+        "animes": [{"id": 10, "title": "作品"}],
+        "watch_records": [{"id": 1, "animeId": 10, "episode": 12, "recordDate": original}]
+    });
+    let android = json!({
+        "animes": [{"id": 20, "title": "作品"}],
+        "watch_records": [
+            {"id": 1, "animeId": 20, "episode": 12, "recordDate": "2026-09-05",
+             "originalRecordDate": original, "recordDateEditedAt": 500},
+            {"id": 2, "animeId": 20, "episode": 12, "recordDate": original, "recordSyncId": "independent-rewatch"}
+        ]
+    });
+    for (local, remote) in [(&legacy, &android), (&android, &legacy)] {
+        let merged = merge_native_snapshots(local.as_object().unwrap(), remote.as_object().unwrap(), true, false);
+        let records = merged["watch_records"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        let corrected = records.iter().find(|row| row["recordDate"] == "2026-09-05").unwrap();
+        assert_eq!(corrected["originalRecordDate"], original);
+        assert_eq!(corrected["recordDateEditedAt"], 500);
+        assert!(records.iter().any(|row| row["recordSyncId"] == "independent-rewatch"));
+    }
+}
+
+#[test]
 fn android_v11_round_trip_and_merge_keep_local() {
     let tmp = TempDir::new().unwrap();
     let android_zip = tmp.path().join("android_export_v11.animeow.zip");

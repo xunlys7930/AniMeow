@@ -1,6 +1,7 @@
 package com.animeow.app.ui.theme
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -126,7 +127,7 @@ class AppStyleTest {
     @Test
     fun navigationOrderRestoresMissingDestinations() {
         assertEquals(
-            listOf("profile", "tracker", "discovery", "calendar", "community", "statistics"),
+            listOf("profile", "tracker", "discovery", "calendar", "community", "statistics", "assistant"),
             parseNavigationOrder("profile,tracker,unknown"),
         )
     }
@@ -138,6 +139,7 @@ class AppStyleTest {
             showCalendar = false,
             showCommunity = false,
             showStatistics = false,
+            showAssistant = false,
         ).normalizedNavigationVisibility()
         assertEquals(2, minimum.visibleNavigationDestinationCount())
         assertEquals(false, minimum.showDiscovery)
@@ -147,9 +149,34 @@ class AppStyleTest {
             showCalendar = true,
             showCommunity = true,
             showStatistics = true,
+            showAssistant = true,
         ).normalizedNavigationVisibility()
         assertEquals(5, maximum.visibleNavigationDestinationCount())
         assertEquals(false, maximum.showStatistics)
+        assertEquals(false, maximum.showAssistant)
+    }
+
+    @Test
+    fun assistantTabIsHiddenByDefaultAndNativeEntriesAreVisibleByDefault() {
+        val defaults = AppearanceSettings()
+        assertFalse(defaults.showAssistant)
+        assertTrue(defaults.showAgentEntryInHome)
+        assertTrue(defaults.showAgentEntryInProfile)
+        assertTrue(defaults.showAgentEntryInDetail)
+
+        assertEquals(
+            listOf("tracker", "discovery", "calendar", "profile"),
+            defaults.navigationOrder.filter(defaults::isNavigationDestinationVisible),
+        )
+        val withCommunity = defaults.withNavigationDestinationVisible("community", true)
+        assertTrue(withCommunity.showCommunity)
+        assertFalse(withCommunity.canSetNavigationDestinationVisible("assistant", true))
+        val swapped = withCommunity
+            .withNavigationDestinationVisible("community", false)
+            .withNavigationDestinationVisible("assistant", true)
+        assertTrue(swapped.showAssistant)
+        assertFalse(swapped.showCommunity)
+        assertEquals(5, swapped.visibleNavigationDestinationCount())
     }
 
     @Test

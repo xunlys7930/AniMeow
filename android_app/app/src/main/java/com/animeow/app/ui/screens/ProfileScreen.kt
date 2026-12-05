@@ -104,6 +104,7 @@ fun ProfileScreen(
     onTagIndexRequested: () -> Unit,
     onStatisticsRequested: () -> Unit,
     onAnimeAnalysisRequested: () -> Unit,
+    onAgentRequested: () -> Unit = {},
     onTierListRequested: () -> Unit,
     onCharactersRequested: () -> Unit,
     onCommunityRequested: () -> Unit,
@@ -144,11 +145,15 @@ fun ProfileScreen(
     var expandedSection by rememberSaveable(initialSection) { mutableStateOf(initialSection) }
     var showCategories by remember { mutableStateOf(false) }
     var showRecentBooks by rememberSaveable { mutableStateOf(false) }
+    var showNovelDownloads by rememberSaveable { mutableStateOf(false) }
     if (showRecentBooks) {
         com.animeow.app.ui.reader.RecentBookReadingSheet(
             onDismiss = { showRecentBooks = false },
             onOpenAnimeDetail = onOpenAnimeDetail,
         )
+    }
+    if (showNovelDownloads) {
+        com.animeow.app.ui.reader.NoveliaDownloadsSheet(onDismiss = { showNovelDownloads = false })
     }
     val visibleCategories by com.animeow.app.data.preferences.LibraryCategories.visible.collectAsStateWithLifecycle()
     LazyColumn(
@@ -182,7 +187,11 @@ fun ProfileScreen(
                             context.startActivity(com.animeow.app.ui.playback.PlaybackActivity.downloads(context))
                         }
                         SettingsDivider()
-                        PreferenceRow(AppIcons.Book, "最近阅读", "续读本地 TXT / EPUB 电子书与《开源阅读》记录", "查看") {
+                        PreferenceRow(AppIcons.Download, "小说下载", "查看、续读或移除 Novelia 下载", "查看") {
+                            showNovelDownloads = true
+                        }
+                        SettingsDivider()
+                        PreferenceRow(AppIcons.Book, "最近阅读", "续读 Novelia、本地电子书与《开源阅读》记录", "查看") {
                             showRecentBooks = true
                         }
                     }
@@ -263,7 +272,9 @@ fun ProfileScreen(
                     expanded = expandedSection == "extensions",
                     onExpandedChange = { expandedSection = if (it) "extensions" else null },
                 ) {
-                    PreferenceRow(AppIcons.Sparkles, "AI 看番风格", "生成隐私友好的偏好分析报告", onClick = onAnimeAnalysisRequested)
+                    PreferenceRow(AppIcons.Sparkles, "AI 助手", "伴看防剧透、藏品整理与角色对话", onClick = onAgentRequested)
+                    SettingsDivider()
+                    PreferenceRow(AppIcons.Report, "AI 看番风格", "生成隐私友好的偏好分析报告", onClick = onAnimeAnalysisRequested)
                     SettingsDivider()
                     PreferenceRow(AppIcons.Trophy, "趣味评级 Tier List", "拖动作品分档并分享排行", onClick = onTierListRequested)
                     SettingsDivider()

@@ -112,7 +112,8 @@ internal class AniListService(
         val settings = preferences?.snapshot() ?: DiscoveryNetworkSettings()
         if (settings.publicDataRoute == com.animeow.app.data.preferences.PublicDataRoute.SERVER) return checkResponse(PublicMetadataService().anilist(operation, variables))
         val body = JSONObject().put("query", query).put("variables", variables).toString()
-        suspend fun official() = checkResponse(client.post(API_URL, body))
+        val respectRateLimit = operation == "search"
+        suspend fun official() = checkResponse(client.post(API_URL, body, respectRateLimit = respectRateLimit))
         suspend fun proxy(): String {
             check(settings.allowAniListProxy) { "AniList 代理已关闭" }
             val custom = settings.aniListProxyUrl.trim()
@@ -120,15 +121,19 @@ internal class AniListService(
                 ServerCatalogService(client).proxyAniList(operation, variables)
             } else {
                 requireValidRemoteBase(custom)
-                client.post(custom, body)
+                client.post(custom, body, respectRateLimit = respectRateLimit)
             })
         }
         if (route == RemoteEndpointRoute.OFFICIAL) return official()
         if (route == RemoteEndpointRoute.PROXY) return proxy()
         val first = runCatchingCancellable { official() }
         if (first.isSuccess) return first.getOrThrow()
-        if (!settings.allowAniListProxy || !shouldTryRemoteFallback(first.exceptionOrNull()!!)) return first.getOrThrow()
-        return proxy()
+        val firstError = requireNotNull(first.exceptionOrNull())
+        if (!settings.allowAniListProxy || !shouldTryRemoteFallback(firstError)) throw firstError
+        return runCatchingCancellable { proxy() }.getOrElse { error ->
+            if (firstError !== error) error.addSuppressed(firstError)
+            throw error
+        }
     }
 
     private fun checkResponse(response: String): String {

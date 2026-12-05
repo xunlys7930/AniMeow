@@ -251,18 +251,18 @@ class WatchInteractionUiTest {
         }
     }
 
-    @Test fun watchDiscussionEntryButtonAppearsForAnimeAndHidesForBooks() {
+    @Test fun playbackActionBarShowsDiscussionForAnimeAndHidesItForBooks() {
         val anime = com.animeow.app.data.local.AnimeEntity(id = 11, title = "合成动画", subjectType = "anime")
         val book = com.animeow.app.data.local.AnimeEntity(id = 12, title = "合成轻小说", subjectType = "book")
         Robolectric.buildActivity(ComponentActivity::class.java).setup().use { host ->
             host.get().setContent { MaterialTheme {
                 Column {
-                    WatchDiscussionEntryButton(anime)
-                    WatchDiscussionEntryButton(book)
+                    PlaybackEntryButton(anime)
+                    PlaybackEntryButton(book)
                 }
             } }
             idle()
-            compose.onAllNodesWithText("作品讨论与单集评论").assertCountEquals(1)
+            compose.onAllNodesWithText("讨论").assertCountEquals(1)
         }
     }
 

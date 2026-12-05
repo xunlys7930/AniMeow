@@ -118,3 +118,72 @@ fn catalog_pull_preserves_missing_voice_actor_and_manual_editor_can_clear_it() {
     link_character_work(&sync, 87, 1372, Some("主角"), None).unwrap();
     assert_eq!(voice(), None);
 }
+
+fn block_provisional_link(sync: &Connection) {
+    sync.execute_batch(
+        "CREATE TRIGGER block_provisional_link BEFORE INSERT ON anime_characters
+         WHEN NEW.roleName = '暂定'
+         BEGIN SELECT RAISE(ABORT, 'fixture provisional link blocked'); END;",
+    )
+    .unwrap();
+}
+
+#[test]
+fn character_work_edit_rolls_back_if_propagation_fails() {
+    use animeow_core::studio_features::link_character_work;
+    let (_dir, sync, _local, _session) = fixture();
+    let role = || {
+        sync.query_row(
+            "SELECT roleName FROM anime_characters WHERE animeId = 1372 AND characterId = 87",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    block_provisional_link(&sync);
+
+    let error = link_character_work(&sync, 87, 1372, Some("配角"), None).unwrap_err();
+    assert!(error.to_string().contains("fixture provisional link blocked"));
+    assert_eq!(role(), "主角");
+
+    sync.execute_batch("DROP TRIGGER block_provisional_link;").unwrap();
+    link_character_work(&sync, 87, 1372, Some("配角"), None).unwrap();
+    assert_eq!(role(), "配角");
+    let provisional: String = sync.query_row(
+        "SELECT roleName FROM anime_characters WHERE animeId = 1372 AND characterId = 88",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(provisional, "暂定");
+}
+
+#[test]
+fn character_relation_edit_rolls_back_if_propagation_fails() {
+    use animeow_core::studio_features::{upsert_character_relation, UpsertCharacterRelationInput};
+    let (_dir, sync, _local, _session) = fixture();
+    let input = UpsertCharacterRelationInput {
+        id: Some(6),
+        source_character_id: 87,
+        target_character_id: 88,
+        relation_type: "师徒".into(),
+        source_role: None,
+        target_role: None,
+        note: None,
+        strength: None,
+    };
+    let relationship = || {
+        sync.query_row("SELECT relationType FROM character_relations WHERE id = 6", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    block_provisional_link(&sync);
+
+    let error = upsert_character_relation(&sync, &input).unwrap_err();
+    assert!(error.to_string().contains("fixture provisional link blocked"));
+    assert_eq!(relationship(), "朋友");
+
+    sync.execute_batch("DROP TRIGGER block_provisional_link;").unwrap();
+    assert_eq!(upsert_character_relation(&sync, &input).unwrap(), 6);
+    assert_eq!(relationship(), "师徒");
+}

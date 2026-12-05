@@ -45,15 +45,20 @@ internal fun DiscoveryModuleHost(
     var showDisplay by rememberSaveable { mutableStateOf(false) }
     HandlePageAction(pageActions, PageAction.CUSTOMIZE_DISCOVERY) { showDisplay = true }
     Column(modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             onBackRequested?.let { back ->
                 androidx.compose.material3.IconButton(onClick = back) { com.animeow.app.ui.icons.AppIcon(com.animeow.app.ui.icons.AppIcons.Back, "返回来源页面") }
             }
-            androidx.compose.material3.PrimaryTabRow(selectedTabIndex = modules.indexOfFirst { it.key == state.subjectType }.coerceAtLeast(0), modifier = Modifier.weight(1f), containerColor = androidx.compose.material3.MaterialTheme.colorScheme.background) {
-                modules.forEach { module ->
-                    androidx.compose.material3.Tab(selected = state.subjectType == module.key, onClick = { viewModel.selectSubjectType(module.key) }, text = { Text(module.label, maxLines = 1) })
-                }
-            }
+            com.animeow.app.ui.games.MediaCategoryTabs(
+                items = modules.map { it.key to it.label },
+                selectedKey = state.subjectType,
+                onSelected = viewModel::selectSubjectType,
+                modifier = Modifier.weight(1f, fill = false),
+            )
         }
         if (state.subjectType == "book") Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),

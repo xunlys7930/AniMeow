@@ -40,6 +40,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AssistChip
@@ -60,6 +61,7 @@ import com.animeow.app.ui.components.StableModalBottomSheet as ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -91,20 +93,25 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
+import com.animeow.app.data.local.isBookSubjectType
 import com.animeow.app.data.preferences.CalendarContentDensity
 import com.animeow.app.data.preferences.CalendarDisplaySettings
 import com.animeow.app.data.preferences.CalendarMarkerStyle
 import com.animeow.app.data.preferences.CalendarModule
 import com.animeow.app.data.preferences.CalendarPagePreset
+import com.animeow.app.ui.anime.EpisodeBackfillDialog
+import com.animeow.app.ui.anime.EpisodeBackfillSnackbar
 import com.animeow.app.ui.calendar.CalendarEvent
 import com.animeow.app.ui.calendar.CalendarEventType
 import com.animeow.app.ui.calendar.CalendarMode
 import com.animeow.app.ui.calendar.CalendarUiState
 import com.animeow.app.ui.calendar.CalendarViewModel
+import com.animeow.app.ui.calendar.CalendarBackfillWorkPicker
 import com.animeow.app.ui.calendar.BroadcastScheduleSheet
 import com.animeow.app.ui.calendar.MissingDateItem
 import com.animeow.app.ui.calendar.MissingDateKind
 import com.animeow.app.ui.components.StableModalBottomSheet
+import com.animeow.app.ui.components.WatchDatePicker
 import com.animeow.app.ui.components.motionAnimateContentSize
 import com.animeow.app.ui.components.motionFadeIn
 import com.animeow.app.ui.components.motionFadeOut
@@ -128,16 +135,21 @@ fun CalendarScreen(
     onAnimeClick: (Long) -> Unit = {},
     onEditAnime: (Long) -> Unit = {},
     onCalendarLayoutPresetSelected: (CalendarLayoutPreset) -> Unit = {},
+    initialWatchDate: LocalDate? = null,
     viewModel: CalendarViewModel = viewModel(),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    var recordToEdit by remember { mutableStateOf<CalendarEvent?>(null) }
+    val onEditRecord: (CalendarEvent) -> Unit = { recordToEdit = it }
     var showFilters by rememberSaveable { mutableStateOf(false) }
     var showCustomization by rememberSaveable { mutableStateOf(false) }
     var showMissingDates by rememberSaveable { mutableStateOf(false) }
     var showBroadcasts by rememberSaveable { mutableStateOf(false) }
+    var backfillDate by rememberSaveable { mutableStateOf<String?>(null) }
+    var backfillAnimeId by rememberSaveable { mutableStateOf<Long?>(null) }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) {}
@@ -163,6 +175,9 @@ fun CalendarScreen(
                 CalendarLayoutPreset.WEEK, CalendarLayoutPreset.WEEK_AGENDA -> CalendarMode.WEEK
             },
         )
+    }
+    LaunchedEffect(initialWatchDate) {
+        initialWatchDate?.let(viewModel::selectDate)
     }
     LaunchedEffect(state.repairState.message) {
         state.repairState.message?.let { message ->
@@ -195,6 +210,17 @@ fun CalendarScreen(
                 onMissingDatesRequested = { showMissingDates = true },
                 onBroadcastsRequested = { showBroadcasts = true },
             )
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "${state.selectedDate.monthValue} 月 ${state.selectedDate.dayOfMonth} 日",
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                TextButton(onClick = { backfillDate = state.selectedDate.toString() }) { Text("按日期补录") }
+            }
             AnimatedVisibility(
                 visible = state.displaySettings.showLegend,
                 enter = motionFadeIn(),
@@ -219,18 +245,60 @@ fun CalendarScreen(
                 label = "calendar_mode",
             ) { mode ->
                 when (mode) {
-                    CalendarMode.MONTH -> MonthContent(state, viewModel::selectDate, onAnimeClick, onDeleteRecord)
-                    CalendarMode.WEEK -> WeekContent(state, viewModel::selectDate, onAnimeClick, onDeleteRecord)
-                    CalendarMode.AGENDA -> AgendaContent(state, onAnimeClick, onDeleteRecord)
+                    CalendarMode.MONTH -> MonthContent(state, viewModel::selectDate, onAnimeClick, onDeleteRecord, onEditRecord)
+                    CalendarMode.WEEK -> WeekContent(state, viewModel::selectDate, onAnimeClick, onDeleteRecord, onEditRecord)
+                    CalendarMode.AGENDA -> AgendaContent(state, onAnimeClick, onDeleteRecord, onEditRecord)
                 }
             }
         }
         SnackbarHost(
             hostState = snackbarHostState,
             modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp + LocalFloatingNavigationInset.current),
-        )
+        ) { EpisodeBackfillSnackbar(it) }
     }
 
+    backfillDate?.let { dateText ->
+        val date = LocalDate.parse(dateText)
+        val works = remember(state.libraryAnimes) {
+            state.libraryAnimes.filter { it.deletedAt == null && !it.subjectType.isBookSubjectType() }
+        }
+        val dismiss = {
+            backfillDate = null
+            backfillAnimeId = null
+        }
+        val anime = works.firstOrNull { it.id == backfillAnimeId }
+        if (anime == null) {
+            CalendarBackfillWorkPicker(works, date, dismiss, onSelect = { backfillAnimeId = it })
+        } else {
+            EpisodeBackfillDialog(
+                anime = anime,
+                settings = settings,
+                snackbarHostState = snackbarHostState,
+                scope = scope,
+                onDismiss = dismiss,
+                initialDate = date,
+                onOpenDate = viewModel::selectDate,
+            )
+        }
+    }
+
+    recordToEdit?.let { event ->
+        WatchDatePicker(event.date, onDismiss = { recordToEdit = null }) { date ->
+            recordToEdit = null
+            if (date != event.date) scope.launch {
+                runCatchingCancellable { viewModel.changeWatchRecordDate(event, date) }
+                    .onSuccess {
+                        val action = snackbarHostState.showSnackbar(
+                            message = "观看日期已改为 $date",
+                            actionLabel = "查看当天",
+                            withDismissAction = true,
+                        )
+                        if (action == SnackbarResult.ActionPerformed) viewModel.selectDate(date)
+                    }
+                    .onFailure { error -> snackbarHostState.showSnackbar(prefixedUserError("修改日期失败", error)) }
+            }
+        }
+    }
     if (showFilters) {
         CalendarFilterSheet(
             settings = state.displaySettings,
@@ -423,6 +491,7 @@ private fun MonthContent(
     onDateSelected: (LocalDate) -> Unit,
     onAnimeClick: (Long) -> Unit,
     onDeleteRecord: (Long) -> Unit,
+    onEditRecord: (CalendarEvent) -> Unit,
 ) {
     val settings = state.displaySettings
     LazyColumn(
@@ -445,7 +514,7 @@ private fun MonthContent(
                         item("calendar-schedule-empty") { EmptyModuleMessage("当天没有记录") }
                     } else {
                         items(state.selectedEvents, key = { "selected-${it.id}" }) { event ->
-                            CalendarEventCard(event, settings, onAnimeClick = onAnimeClick, onDeleteRecord = onDeleteRecord)
+                            CalendarEventCard(event, settings, onAnimeClick = onAnimeClick, onDeleteRecord = onDeleteRecord, onEditRecord = onEditRecord)
                         }
                     }
                 }
@@ -463,6 +532,7 @@ private fun MonthContent(
                                 showDate = true,
                                 onAnimeClick = onAnimeClick,
                                 onDeleteRecord = onDeleteRecord,
+                                onEditRecord = onEditRecord,
                             )
                         }
                     }
@@ -598,6 +668,7 @@ internal fun WeekContent(
     onDateSelected: (LocalDate) -> Unit,
     onAnimeClick: (Long) -> Unit,
     onDeleteRecord: (Long) -> Unit,
+    onEditRecord: (CalendarEvent) -> Unit,
 ) {
     val start = state.selectedDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
     val days = (0L..6L).map(start::plusDays)
@@ -656,6 +727,7 @@ internal fun WeekContent(
                     state.displaySettings,
                     onAnimeClick = onAnimeClick,
                     onDeleteRecord = onDeleteRecord,
+                    onEditRecord = onEditRecord,
                 )
             }
         }
@@ -667,9 +739,16 @@ private fun AgendaContent(
     state: CalendarUiState,
     onAnimeClick: (Long) -> Unit,
     onDeleteRecord: (Long) -> Unit,
+    onEditRecord: (CalendarEvent) -> Unit,
 ) {
     val groups = state.monthEvents.groupBy(CalendarEvent::date).toSortedMap()
+    val listState = rememberLazyListState()
+    val selectedIndex = groups.entries.takeWhile { it.key < state.selectedDate }.sumOf { 1 + it.value.size }
+    LaunchedEffect(state.selectedDate, selectedIndex, state.selectedDate in groups) {
+        if (state.selectedDate in groups) listState.scrollToItem(selectedIndex)
+    }
     LazyColumn(
+        state = listState,
         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = maxOf(104.dp, LocalFloatingNavigationInset.current + 16.dp)),
         verticalArrangement = Arrangement.spacedBy(densitySpacing(state.displaySettings.density)),
     ) {
@@ -689,6 +768,7 @@ private fun AgendaContent(
                         state.displaySettings,
                         onAnimeClick = onAnimeClick,
                         onDeleteRecord = onDeleteRecord,
+                        onEditRecord = onEditRecord,
                     )
                 }
             }
@@ -703,6 +783,7 @@ private fun CalendarEventCard(
     showDate: Boolean = false,
     onAnimeClick: (Long) -> Unit,
     onDeleteRecord: (Long) -> Unit,
+    onEditRecord: (CalendarEvent) -> Unit,
 ) {
     val density = settings.density
     val compact = density == CalendarContentDensity.COMPACT
@@ -757,6 +838,15 @@ private fun CalendarEventCard(
                         expanded = showRecordMenu,
                         onDismissRequest = { showRecordMenu = false },
                     ) {
+                        if (event.editableRecord != null) {
+                            DropdownMenuItem(
+                                text = { Text("修改观看日期") },
+                                onClick = {
+                                    showRecordMenu = false
+                                    onEditRecord(event)
+                                },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("删除这条记录", color = MaterialTheme.colorScheme.error) },
                             leadingIcon = {

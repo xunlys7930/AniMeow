@@ -5,12 +5,15 @@ import type {
   AgentDiagnosticError,
   AgentMemoryChangeEvent,
   AgentMessage,
+  AgentPersona,
   AgentProposal,
   AgentSettingsUndoRecord,
   AgentToolTraceItem
 } from '../../types'
 import { IconBolt, IconBrain, IconSliders, IconWarning } from './AgentIcons'
+import { CoverImage } from '../CoverImage'
 import { AgentProposalCard } from './AgentProposalCard'
+import { extractMessageFileAttachment } from './agentDrawerLogic'
 
 function LibraryResultCard({ resultId, count, total, onOpenWork, onToast }: {
   resultId: string
@@ -89,6 +92,8 @@ interface AgentMessageItemProps {
   message: AgentMessage
   proposal?: AgentProposal | null
   proposals?: AgentProposal[]
+  personas?: AgentPersona[]
+  activePersona?: AgentPersona | null
   isLastAssistant?: boolean
   busy?: boolean
   onProposalUpdated: (proposal: AgentProposal, changedDomains?: string[]) => void
@@ -242,7 +247,89 @@ function parseTableAlignments(sepLine: string): Array<'left' | 'center' | 'right
   })
 }
 
-export const SimpleMarkdown: React.FC<{ text: string }> = ({ text }) => {
+export function renderRoleplayInline(text: string): React.ReactNode[] {
+  const hasDialogueQuote = /[“「『][^”」』\n]*[”」』]/.test(text)
+  const tokenRegex = /([“「『][^”」』\n]*[”」』]|（[^）\n]+）|\([^)\n]+\)|(?<!\*)\*[^*\n]+\*(?!\*))/g
+  const parts: React.ReactNode[] = []
+  let lastIndex = 0
+  let match: RegExpExecArray | null
+  let key = 0
+
+  while ((match = tokenRegex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      const gap = text.slice(lastIndex, match.index)
+      if (hasDialogueQuote && gap.trim().length > 0) {
+        parts.push(
+          <span key={`n-gap-${key++}`} className="agent-rp-narration">
+            {renderInlineMarkdown(gap)}
+          </span>
+        )
+      } else {
+        parts.push(<React.Fragment key={`t-gap-${key++}`}>{renderInlineMarkdown(gap)}</React.Fragment>)
+      }
+    }
+    const token = match[0]
+    const isDialogue =
+      (token.startsWith('“') && token.endsWith('”')) ||
+      (token.startsWith('「') && token.endsWith('」')) ||
+      (token.startsWith('『') && token.endsWith('』'))
+    if (isDialogue) {
+      parts.push(
+        <span key={`d-${key++}`} className="agent-rp-dialogue">
+          {renderInlineMarkdown(token)}
+        </span>
+      )
+    } else {
+      const inner =
+        token.startsWith('*') && token.endsWith('*') && token.length >= 2
+          ? `（${token.slice(1, -1)}）`
+          : token
+      parts.push(
+        <span key={`n-${key++}`} className="agent-rp-narration">
+          {renderInlineMarkdown(inner)}
+        </span>
+      )
+    }
+    lastIndex = tokenRegex.lastIndex
+  }
+
+  if (lastIndex < text.length) {
+    const tail = text.slice(lastIndex)
+    if (hasDialogueQuote && tail.trim().length > 0) {
+      parts.push(
+        <span key={`n-tail-${key++}`} className="agent-rp-narration">
+          {renderInlineMarkdown(tail)}
+        </span>
+      )
+    } else {
+      parts.push(<React.Fragment key={`t-tail-${key++}`}>{renderInlineMarkdown(tail)}</React.Fragment>)
+    }
+  }
+  return parts
+}
+
+export const RoleplayAvatarHeader: React.FC<{ persona: AgentPersona }> = ({ persona }) => (
+  <div className="agent-rp-header">
+    <span className="agent-rp-avatar" aria-hidden="true">
+      {persona.avatarUrl ? (
+        <CoverImage
+          coverUrl={persona.avatarUrl}
+          alt={persona.name}
+          style={{ width: '100%', height: '100%', objectFit: 'cover', objectPosition: 'top center' }}
+          fallback={<span>{persona.name.slice(0, 1)}</span>}
+        />
+      ) : (
+        <span>{persona.name.slice(0, 1)}</span>
+      )}
+    </span>
+    <span className="agent-rp-name">{persona.name}</span>
+  </div>
+)
+
+export const SimpleMarkdown: React.FC<{ text: string; roleplayStyle?: boolean }> = ({
+  text,
+  roleplayStyle = false
+}) => {
   const blocks = text.split(/```/)
   return (
     <div className="agent-md">
@@ -338,7 +425,11 @@ export const SimpleMarkdown: React.FC<{ text: string }> = ({ text }) => {
                 </div>
               )
             } else {
-              nodes.push(<p key={i}>{renderInlineMarkdown(line)}</p>)
+              nodes.push(
+                <p key={i}>
+                  {roleplayStyle ? renderRoleplayInline(line) : renderInlineMarkdown(line)}
+                </p>
+              )
             }
           }
           i++
@@ -353,6 +444,8 @@ export const AgentMessageItem: React.FC<AgentMessageItemProps> = ({
   message,
   proposal,
   proposals,
+  personas,
+  activePersona,
   isLastAssistant,
   busy,
   onProposalUpdated,
@@ -372,10 +465,15 @@ export const AgentMessageItem: React.FC<AgentMessageItemProps> = ({
   const [showSources, setShowSources] = useState(false)
   const [showTechErr, setShowTechErr] = useState(false)
   const [settingsReverted, setSettingsReverted] = useState(false)
+  const [showFileHeaders, setShowFileHeaders] = useState(false)
 
   if (message.role === 'tool') return null
 
   const isUser = message.role === 'user'
+  const isPureRoleplay = !isUser && activePersona?.mode === 'pure_roleplay'
+  const { attachment: fileAttachment, cleanContent } = isUser
+    ? extractMessageFileAttachment(message)
+    : { attachment: null, cleanContent: message.content }
   const activeVersion =
     !isUser && message.versions && message.versions.length > 0
       ? message.versions[message.activeVersionIdx ?? 0] ?? null
@@ -386,7 +484,7 @@ export const AgentMessageItem: React.FC<AgentMessageItemProps> = ({
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(message.content)
+      await navigator.clipboard.writeText(cleanContent)
       onToast?.('已复制到剪贴板')
     } catch {
       onToast?.('复制失败')
@@ -394,7 +492,12 @@ export const AgentMessageItem: React.FC<AgentMessageItemProps> = ({
   }
 
   return (
-    <div className={`agent-msg ${isUser ? 'is-user' : 'is-assistant'}`}>
+    <div
+      className={`agent-msg ${isUser ? 'is-user' : 'is-assistant'}${
+        isPureRoleplay ? ' is-pure-roleplay' : ''
+      }`}
+    >
+      {isPureRoleplay && activePersona && <RoleplayAvatarHeader persona={activePersona} />}
       <div className="agent-msg-bubble">
         {!isUser && message.reasoningContent && (
           <div className="agent-collapse-box">
@@ -469,7 +572,49 @@ export const AgentMessageItem: React.FC<AgentMessageItemProps> = ({
           </div>
         )}
 
-        {message.content && <SimpleMarkdown text={message.content} />}
+        {fileAttachment && (
+          <div className="agent-file-attach-card">
+            <div className="agent-file-attach-main">
+              <span className="agent-file-ext-badge">
+                {(fileAttachment.fileExt || fileAttachment.fileName.split('.').pop() || 'FILE').toUpperCase()}
+              </span>
+              <div className="agent-file-attach-info">
+                <strong className="agent-file-attach-name" title={fileAttachment.fileName}>
+                  {fileAttachment.fileName}
+                </strong>
+                <div className="agent-file-attach-meta">
+                  <span>共 {fileAttachment.totalRows} 行</span>
+                  {fileAttachment.headers.length > 0 && (
+                    <span>· {fileAttachment.headers.length} 列</span>
+                  )}
+                  {fileAttachment.sheetName && fileAttachment.sheetName !== '默认' && (
+                    <span>· 工作表「{fileAttachment.sheetName}」</span>
+                  )}
+                </div>
+              </div>
+              {fileAttachment.headers.length > 0 && (
+                <button
+                  type="button"
+                  className="agent-mini-btn"
+                  onClick={() => setShowFileHeaders((v) => !v)}
+                >
+                  {showFileHeaders ? '收起列' : '查看列'}
+                </button>
+              )}
+            </div>
+            {showFileHeaders && fileAttachment.headers.length > 0 && (
+              <div className="agent-file-headers-list">
+                {fileAttachment.headers.map((h, hi) => (
+                  <span key={`${h}-${hi}`} className="agent-file-header-pill">
+                    {h}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {cleanContent && <SimpleMarkdown text={cleanContent} roleplayStyle={isPureRoleplay} />}
 
         {!isUser && message.stopped && (
           <div
@@ -593,6 +738,7 @@ export const AgentMessageItem: React.FC<AgentMessageItemProps> = ({
               <AgentProposalCard
                 key={p.id}
                 proposal={p}
+                personas={personas}
                 cardIndex={list.length > 1 ? idx + 1 : undefined}
                 cardTotal={list.length > 1 ? list.length : undefined}
                 onUpdated={onProposalUpdated}
@@ -644,7 +790,16 @@ export const AgentMessageItem: React.FC<AgentMessageItemProps> = ({
           <time
             className="agent-msg-time"
             dateTime={displayCreatedAt}
-            title={fullTimeLabel ? `生成时间：${fullTimeLabel}` : undefined}
+            title={
+              [
+                fullTimeLabel ? `生成时间：${fullTimeLabel}` : '',
+                isPureRoleplay && message.tokenUsage
+                  ? `Token 用量：${message.tokenUsage.promptTokens}↑ / ${message.tokenUsage.completionTokens}↓ tok`
+                  : ''
+              ]
+                .filter(Boolean)
+                .join(' · ') || undefined
+            }
           >
             {timeLabel}
           </time>
@@ -672,7 +827,7 @@ export const AgentMessageItem: React.FC<AgentMessageItemProps> = ({
             </button>
           </div>
         )}
-        {!isUser && message.tokenUsage && (
+        {!isUser && !isPureRoleplay && message.tokenUsage && (
           <span
             className="agent-usage-pill"
             title={

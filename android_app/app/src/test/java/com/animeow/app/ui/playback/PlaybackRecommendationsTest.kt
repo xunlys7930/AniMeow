@@ -359,6 +359,41 @@ class PlaybackRecommendationsTest {
         }
     }
 
+    @Test fun retryingOneFailedSourceKeepsOtherSourcesSearching() {
+        val slowStarted = java.util.concurrent.CountDownLatch(1)
+        val slowRelease = java.util.concurrent.CountDownLatch(1)
+        val retryCount = java.util.concurrent.atomic.AtomicInteger()
+        Fixture { query ->
+            if (query["q"] != "parallel") works("initial")
+            else if (query["source"] == "giri") {
+                slowStarted.countDown()
+                check(slowRelease.await(5, TimeUnit.SECONDS))
+                works("slow source result")
+            } else {
+                check(retryCount.incrementAndGet() > 1)
+                works("retried source result")
+            }
+        }.use { fixture ->
+            val model = fixture.model
+            try {
+                model.query("parallel")
+                model.search()
+                waitUntil { slowStarted.count == 0L && model.state.value.searchGroups.any { it.source.id == "seven" && it.error != null } }
+                model.search("seven")
+                waitUntil { model.state.value.searchGroups.any { it.source.id == "seven" && it.results.singleOrNull()?.title == "retried source result" } }
+                assertTrue(model.state.value.searchGroups.first { it.source.id == "giri" }.loading)
+                slowRelease.countDown()
+                waitUntil { model.state.value.searchGroups.none { it.loading } }
+                assertEquals(
+                    listOf("slow source result", "retried source result"),
+                    model.state.value.searchGroups.sortedBy { it.source.id }.map { it.results.single().title },
+                )
+            } finally {
+                slowRelease.countDown()
+            }
+        }
+    }
+
     @Test fun remembersOnlyRealPlayingSourceAndAutoNextRequiresForegroundSameLineAndExplicitSetting() = runBlocking {
         Fixture { works("sample") }.use { fixture ->
             val model = fixture.model
@@ -377,10 +412,28 @@ class PlaybackRecommendationsTest {
             assertEquals(PlaybackSettings(1.5f, 30, true), preferences.read())
             model.play(first.episode)
             waitUntil { model.state.value.session?.id != first.id && !model.state.value.busy }
+            val cancelled = requireNotNull(model.state.value.session)
+            model.ended(cancelled.id, true)
+            waitUntil { model.state.value.autoNextSeconds == 5 }
+            model.cancelAutoNext()
+            shadowOf(Looper.getMainLooper()).idleFor(6, TimeUnit.SECONDS)
+            assertNull(model.state.value.autoNextSeconds)
+            assertEquals(cancelled.id, model.state.value.session?.id)
+            model.play(cancelled.episode)
+            waitUntil { model.state.value.session?.id != cancelled.id && !model.state.value.busy }
             val restarted = requireNotNull(model.state.value.session)
             model.line("2")
-            model.ended(restarted.id, false); assertEquals(restarted.id, model.state.value.session?.id)
+            waitUntil { model.state.value.session?.episode?.id == "2-1" && !model.state.value.busy }
+            val switched = requireNotNull(model.state.value.session)
+            model.ended(switched.id, false)
             model.ended(restarted.id, true)
+            assertNull(model.state.value.autoNextSeconds)
+            model.ended(switched.id, true)
+            waitUntil { model.state.value.autoNextSeconds == 5 }
+            shadowOf(Looper.getMainLooper()).idleFor(5, TimeUnit.SECONDS)
+            waitUntil { model.state.value.session?.episode?.id == "2-2" && !model.state.value.busy }
+            assertEquals("2", model.state.value.line)
+            model.line("1")
             waitUntil { model.state.value.session?.episode?.id == "1-2" && !model.state.value.busy }
             assertEquals("1", model.state.value.line)
             val second = requireNotNull(model.state.value.session)

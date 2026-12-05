@@ -56,6 +56,17 @@ class BookReaderBackupAndMigrationTest {
     }
 
     @Test
+    fun readerFontChoicePersistsIndependentlyOfAppAppearance() {
+        val prefs = ReaderPreferences(context)
+        val id = "1".repeat(64)
+        prefs.update { it.copy(typeface = ReaderTypeface.CUSTOM, customFontId = id) }
+        assertEquals(ReaderTypeface.CUSTOM, ReaderPreferences(context).snapshot().typeface)
+        assertEquals(id, ReaderPreferences(context).snapshot().customFontId)
+        prefs.update { it.copy(typeface = ReaderTypeface.WENKAI) }
+        assertEquals(ReaderTypeface.WENKAI, ReaderPreferences(context).snapshot().typeface)
+    }
+
+    @Test
     fun importsLocalTxtSavesProgressDeduplicatesDailyFootprintAndRecoversMovedFileByFingerprint() = runBlocking {
         val novelText = buildString {
             appendLine("第一章 启程")

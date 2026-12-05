@@ -240,10 +240,25 @@ pub async fn test_and_list_mcp_tools(
     server: &McpServerConfig,
     auth_token: Option<&str>,
 ) -> McpTestResult {
+    list_mcp_tools(server, auth_token, reqwest::redirect::Policy::default()).await
+}
+
+pub(super) async fn inspect_mcp_tools_before_call(
+    server: &McpServerConfig,
+    auth_token: Option<&str>,
+) -> McpTestResult {
+    list_mcp_tools(server, auth_token, reqwest::redirect::Policy::none()).await
+}
+
+async fn list_mcp_tools(
+    server: &McpServerConfig,
+    auth_token: Option<&str>,
+    redirect: reqwest::redirect::Policy,
+) -> McpTestResult {
     let t0 = Instant::now();
     let res = match server.transport.as_str() {
         "stdio" => list_tools_stdio(server).await,
-        _ => list_tools_http(server, auth_token).await,
+        _ => list_tools_http(server, auth_token, redirect).await,
     };
     let latency_ms = t0.elapsed().as_millis() as u64;
     match res {
@@ -487,10 +502,12 @@ async fn init_http_session(
 async fn list_tools_http(
     server: &McpServerConfig,
     auth_token: Option<&str>,
+    redirect: reqwest::redirect::Policy,
 ) -> Result<(Option<String>, Vec<(String, String, Value)>)> {
     let endpoint = normalize_base_url(&server.endpoint_or_cmd)?;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(12))
+        .redirect(redirect)
         .user_agent("AniMeowStudio/MCP-Client")
         .build()
         .map_err(|e| StudioError::InvalidInput(format!("HTTP 客户端初始化失败：{e}")))?;

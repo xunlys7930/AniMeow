@@ -1,5 +1,6 @@
 package com.animeow.app.data
 
+import com.animeow.app.data.local.dropWatchDateEditColumnsForLegacyFixture
 import android.app.Application
 import androidx.room.Room
 import androidx.room.RoomDatabase
@@ -74,6 +75,7 @@ class MediaSeriesRepositoryTest {
             val gameId = db.gameDao().insert(GameEntity(title = "游戏", tags = "标签", playMinutes = 123))
             val audioId = db.audioWorkDao().insert(AudioWork(title = "音声", originalTitle = "原名", listenedSeconds = 456))
             db.openHelper.writableDatabase.apply {
+                dropWatchDateEditColumnsForLegacyFixture()
                 execSQL("ALTER TABLE animes DROP COLUMN updatedAt")
                 execSQL("DROP TABLE media_series_members"); execSQL("DROP TABLE media_series"); execSQL("ALTER TABLE series DROP COLUMN linkedMediaJson"); execSQL("ALTER TABLE animes DROP COLUMN memo"); execSQL("ALTER TABLE animes DROP COLUMN seriesRole"); execSQL("ALTER TABLE animes DROP COLUMN bookReadVolumes"); execSQL("ALTER TABLE animes DROP COLUMN bookReadChapters"); execSQL("ALTER TABLE animes DROP COLUMN sourceRatingJson"); version = 19
             }

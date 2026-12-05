@@ -30,12 +30,13 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CharacterGroupEntity::class,
         CharacterGroupCharacterEntity::class,
         CharacterGroupWorkEntity::class,
-        DiagnosticLogEntity::class,
         BangumiPendingSyncEntity::class,
         com.animeow.app.data.reader.BookReadingStateEntity::class,
         com.animeow.app.data.reader.BookBookmarkEntity::class,
+        com.animeow.app.data.reader.NoveliaVolume::class,
+        com.animeow.app.data.reader.NoveliaBookmark::class,
     ],
-    version = 26,
+    version = 29,
     exportSchema = true,
 )
 abstract class AniMeowDatabase : RoomDatabase() {
@@ -44,6 +45,7 @@ abstract class AniMeowDatabase : RoomDatabase() {
     abstract fun libraryDao(): LibraryDao
     abstract fun gameDao(): com.animeow.app.data.games.GameDao
     abstract fun bookReadingDao(): com.animeow.app.data.reader.BookReadingDao
+    abstract fun noveliaDao(): com.animeow.app.data.reader.NoveliaDao
 
     companion object {
         internal val ALL_MIGRATIONS: Array<Migration>
@@ -73,6 +75,9 @@ abstract class AniMeowDatabase : RoomDatabase() {
                 MIGRATION_23_24,
                 MIGRATION_24_25,
                 MIGRATION_25_26,
+                MIGRATION_26_27,
+                MIGRATION_27_28,
+                MIGRATION_28_29,
             )
 
         @Volatile
@@ -108,6 +113,48 @@ abstract class AniMeowDatabase : RoomDatabase() {
                     },
                 ).build().also { instance = it }
             }
+
+        private val MIGRATION_28_29 = object : Migration(28, 29) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.query("PRAGMA secure_delete = ON").use { result ->
+                    check(result.moveToFirst() && result.getInt(0) == 1) { "Unable to enable secure deletion" }
+                }
+                db.execSQL("DROP TABLE IF EXISTS app_logs")
+            }
+        }
+
+        private val MIGRATION_27_28 = object : Migration(27, 28) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS novelia_volumes (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        novelId TEXT NOT NULL, remoteName TEXT NOT NULL,
+                        title TEXT NOT NULL, translator TEXT NOT NULL, chapterIndex INTEGER NOT NULL,
+                        chapterTitle TEXT, blockIndex INTEGER NOT NULL, charOffset INTEGER NOT NULL,
+                        progressPermille INTEGER NOT NULL, lastReadAt TEXT
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_novelia_volumes_novelId_remoteName_translator ON novelia_volumes(novelId, remoteName, translator)")
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS novelia_bookmarks (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, volumeId INTEGER NOT NULL,
+                        chapterIndex INTEGER NOT NULL, chapterTitle TEXT NOT NULL,
+                        blockIndex INTEGER NOT NULL, charOffset INTEGER NOT NULL,
+                        snippet TEXT NOT NULL, note TEXT, createdAt TEXT NOT NULL,
+                        FOREIGN KEY(volumeId) REFERENCES novelia_volumes(id) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_novelia_bookmarks_volumeId ON novelia_bookmarks(volumeId)")
+            }
+        }
+
+        internal val MIGRATION_26_27 = object : Migration(26, 27) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE watch_records ADD COLUMN recordSyncId TEXT")
+                db.execSQL("ALTER TABLE watch_records ADD COLUMN originalRecordDate TEXT")
+                db.execSQL("ALTER TABLE watch_records ADD COLUMN recordDateEditedAt INTEGER")
+            }
+        }
 
         internal val MIGRATION_25_26 = object : Migration(25, 26) {
             override fun migrate(db: SupportSQLiteDatabase) {
