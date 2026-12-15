@@ -187,7 +187,7 @@ internal class MetadataLookup(context: Context) {
                         MetadataLookupStep.SERVER -> {
                             val exact = if (id != null && source in listOf("bangumi", "bgm", "anilist", "kitsu", "tvmaze"))
                                 runCatchingCancellable { server.lookup(if (source == "bgm") "bangumi" else source!!, id.toString()) }.getOrNull() else null
-                            if (exact != null) listOf(exact) else server.metadataSearch(query, type)
+                            if (exact != null && normalizeSubjectType(exact.subjectType) == type) listOf(exact) else server.metadataSearch(query, type)
                         }
                         MetadataLookupStep.BANGUMI -> bgm(bangumiOfficial)
                         MetadataLookupStep.ANILIST -> ani(aniListOfficial)
@@ -209,7 +209,7 @@ internal class MetadataLookup(context: Context) {
                             found
                         }
                     }
-                    marked(response, step).also { items ->
+                    marked(response.filter { normalizeSubjectType(it.subjectType) == type }, step).also { items ->
                         synchronized(cache) {
                             if (cache.size >= 80) cache.remove(cache.keys.first())
                             cache[key] = System.currentTimeMillis() to items

@@ -17,6 +17,22 @@ static SHARED_BGM_SEARCH_CLIENT: std::sync::LazyLock<std::result::Result<reqwest
             .map_err(|e| format!("HTTP 客户端初始化失败：{e}"))
     });
 
+pub(crate) fn live_action_tags(subject: &Value, subject_type: i64) -> Vec<String> {
+    if subject_type != 6 {
+        return Vec::new();
+    }
+    subject["tags"].as_array().into_iter().flatten()
+        .filter_map(|tag| tag["name"].as_str())
+        .map(|name| match name.trim() {
+            "特撮" | "特攝" => "特摄",
+            trimmed => trimmed,
+        })
+        .filter(|name| !name.is_empty())
+        .take(20)
+        .map(str::to_owned)
+        .collect()
+}
+
 /// 通过官方 HTTPS 线路（超时自动回退 `api-bgm.xunlys.top` 镜像）检索 Bangumi 四类条目，供 `Ctrl+K` 极速入库使用
 pub async fn search_bangumi_subjects(keyword: &str, kind: &str) -> Result<Vec<RemoteCatalogHit>> {
     let q = keyword.trim();
@@ -27,12 +43,14 @@ pub async fn search_bangumi_subjects(keyword: &str, kind: &str) -> Result<Vec<Re
         "book" => 1,
         "audio" => 3,
         "game" => 4,
+        "live_action" => 6,
         _ => 2,
     };
     let normalized_kind = match bgm_type {
         1 => "book",
         3 => "audio",
         4 => "game",
+        6 => "live_action",
         _ => "anime",
     };
 
@@ -111,6 +129,7 @@ pub async fn search_bangumi_subjects(keyword: &str, kind: &str) -> Result<Vec<Re
                 .to_string();
 
             hits.push(RemoteCatalogHit {
+                tags: live_action_tags(item, bgm_type),
                 kind: normalized_kind.to_string(),
                 external_source: "bangumi".into(),
                 external_id: id_num.to_string(),
@@ -247,6 +266,7 @@ pub(crate) fn parse_bgm_legacy_search_list(
             .unwrap_or("")
             .to_string();
         hits.push(RemoteCatalogHit {
+            tags: Vec::new(),
             kind: normalized_kind.to_string(),
             external_source: "bangumi".into(),
             external_id: id_num.to_string(),
@@ -342,6 +362,7 @@ mod tests {
 
     fn mk_hit(id: &str, kind: &str, title: &str, original: &str) -> RemoteCatalogHit {
         RemoteCatalogHit {
+            tags: Vec::new(),
             kind: kind.to_string(),
             external_source: "bangumi".to_string(),
             external_id: id.to_string(),

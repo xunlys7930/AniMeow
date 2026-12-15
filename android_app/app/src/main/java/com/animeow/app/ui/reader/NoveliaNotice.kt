@@ -64,7 +64,7 @@ internal fun NoveliaNoticeDialog(onDecline: () -> Unit, onAccept: (Boolean) -> U
         title = { Text("下载与版权说明") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("AniMeow 不制作、托管或提供小说资源。搜索结果和下载来自第三方文库 Novelia。")
+                Text("AniMeow 不制作、托管或提供小说资源。搜索结果和下载来自 Novelia 或 Mojimoon。")
                 Text("请尊重作者和权利人，支持正版，并在授权范围内获取和使用作品。下载的临时试读文件请于 24 小时内自行删除。")
                 Row(
                     modifier = Modifier.fillMaxWidth().sizeIn(minHeight = 48.dp).toggleable(

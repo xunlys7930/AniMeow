@@ -1,3 +1,6 @@
+import { columns as renderColumns, useColumns } from '../layout/Columns'
+import { BatchTools } from './BatchTools'
+import { CarrierBadge, ScreenIcon } from './CarrierBadge'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   classifyStatusLane,
@@ -42,8 +45,11 @@ type SortField =
   | 'releaseDate'
 
 interface CuratorSheetProps {
+  allWorks:CuratorItem[]
+  refreshWorks:()=>Promise<void>
   items: CuratorItem[]
   totalLibraryCount: number
+  liveAction: boolean
   bootLoaded: boolean
   theme: StudioThemeId
   themes: WelcomeThemeOption[]
@@ -59,8 +65,6 @@ interface CuratorSheetProps {
   searchQuery: string
   onSearchQueryChange: (q: string) => void
   statusFilter: string
-  onStatusFilterChange: (v: string) => void
-  availableStatuses: [string, number][]
   watchStatuses?: WatchStatusItem[]
   tagFilter: string
   onTagFilterChange: (v: string) => void
@@ -93,6 +97,7 @@ interface CuratorSheetProps {
 export function formatProgressText(item: CuratorItem): string {
   switch (item.kind) {
     case 'anime':
+    case 'live_action':
       return item.progressTotal > 0
         ? `${item.progressPrimary} / ${item.progressTotal} 集`
         : `${item.progressPrimary} 集`
@@ -132,7 +137,7 @@ function defaultStatusForColumn(kind: MediaCarrier, colKey: string): string {
 }
 
 function calcProgressRatio(item: CuratorItem): number | null {
-  if ((item.kind === 'anime' || item.kind === 'book' || item.kind === 'audio') && item.progressTotal > 0) {
+  if ((item.kind === 'anime' || item.kind === 'book' || item.kind === 'live_action' || item.kind === 'audio') && item.progressTotal > 0) {
     const value = item.kind === 'book' ? resolveEffectiveProgress(item).value : item.progressPrimary
     return Math.min(1, Math.max(0, value / item.progressTotal))
   }
@@ -149,11 +154,12 @@ function rowHeightForFontScale(scale: DesktopSettings['fontScale']): number {
 const TABLE_HEADER_HEIGHT = 31
 const TABLE_OVERSCAN = 12
 const CARD_VIEW_PAGE_STEP = 60
-const KANBAN_LANE_INITIAL_LIMIT = 24
+const KANBAN_LANE_INITIAL_LIMIT = 8
 
 export const CuratorSheet = memo(function CuratorSheet({
   items,
   totalLibraryCount,
+  liveAction,
   bootLoaded,
   theme,
   themes,
@@ -169,8 +175,6 @@ export const CuratorSheet = memo(function CuratorSheet({
   searchQuery,
   onSearchQueryChange,
   statusFilter,
-  onStatusFilterChange,
-  availableStatuses,
   watchStatuses = [],
   tagFilter,
   onTagFilterChange,
@@ -191,6 +195,7 @@ export const CuratorSheet = memo(function CuratorSheet({
   onOpenCommandPalette,
   onStepProgressWithUndo,
   onUpdateCell,
+  allWorks,refreshWorks,
   onBatchStatus,
   onBatchSeries,
   onSoftDeleteItem
@@ -206,13 +211,13 @@ export const CuratorSheet = memo(function CuratorSheet({
   const subViewIndicator = useSlidingIndicator(
     subViewSegRef,
     '.segmented-btn.active',
-    [subView],
+    [subView, bootLoaded, totalLibraryCount === 0],
     { axis: 'x', stretchOnMove: true }
   )
   const kanbanModeIndicator = useSlidingIndicator(
     kanbanModeSegRef,
     '.segmented-btn.active',
-    [subView, kanbanMode],
+    [subView, kanbanMode, bootLoaded, totalLibraryCount === 0],
     { axis: 'x', stretchOnMove: true }
   )
   const [checkedKeys, setCheckedKeys] = useState<Set<string>>(new Set())
@@ -268,7 +273,16 @@ export const CuratorSheet = memo(function CuratorSheet({
   const rafScrollRef = useRef<number | null>(null)
   const [scrollTop, setScrollTop] = useState<number>(0)
   const [viewportHeight, setViewportHeight] = useState<number>(640)
-  const [cardDisplayLimit, setCardDisplayLimit] = useState<number>(CARD_VIEW_PAGE_STEP)
+  const pageKey = JSON.stringify([subView, searchQuery, sortField, sortAsc])
+  const [paging, setPaging] = useState({ key: pageKey, extra: 0 })
+  const columnsInWindow = Math.ceil((typeof window === 'undefined' ? 1200 : window.innerWidth) / 180)
+  const initialCards = subView === 'kanban' ? KANBAN_LANE_INITIAL_LIMIT :
+    Math.min(CARD_VIEW_PAGE_STEP, Math.max(12, columnsInWindow * Math.ceil(viewportHeight / 270)))
+  const cardDisplayLimit = initialCards + (paging.key === pageKey ? paging.extra : 0)
+  const loadMore = () => setPaging(prev => ({
+    key: pageKey,
+    extra: (prev.key === pageKey ? prev.extra : 0) + CARD_VIEW_PAGE_STEP
+  }))
 
   useEffect(() => {
     const el = sheetScrollRef.current
@@ -281,8 +295,8 @@ export const CuratorSheet = memo(function CuratorSheet({
   }, [])
 
   useEffect(() => {
-    setCardDisplayLimit(subView === 'kanban' ? KANBAN_LANE_INITIAL_LIMIT : CARD_VIEW_PAGE_STEP)
-  }, [subView, searchQuery, sortField, sortAsc])
+    setPaging(prev => prev.key === pageKey ? prev : { key: pageKey, extra: 0 })
+  }, [pageKey])
 
   useEffect(() => {
     return () => {
@@ -292,13 +306,17 @@ export const CuratorSheet = memo(function CuratorSheet({
     }
   }, [])
 
+  const switchView = (next: CuratorSubView) => {
+    if (subView === next) return
+    onSubViewChange(next)
+  }
   const handleSheetScroll = (e: React.UIEvent<HTMLDivElement>) => {
     if (subView !== 'table') return
-    const nextTop = e.currentTarget.scrollTop
+    const scroller = e.currentTarget
     if (rafScrollRef.current != null) return
     rafScrollRef.current = window.requestAnimationFrame(() => {
       rafScrollRef.current = null
-      setScrollTop(nextTop)
+      setScrollTop(scroller.scrollTop)
     })
   }
 
@@ -381,14 +399,14 @@ export const CuratorSheet = memo(function CuratorSheet({
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
-          setCardDisplayLimit((v) => v + CARD_VIEW_PAGE_STEP)
+          loadMore()
         }
       },
       { root, rootMargin: '400px 0px' }
     )
     observer.observe(target)
     return () => observer.disconnect()
-  }, [subView, sortedItems.length, cardDisplayLimit])
+  }, [pageKey, subView, sortedItems.length, cardDisplayLimit])
 
   const toggleSort = (field: SortField) => {
     if (sortField === field) {
@@ -482,7 +500,8 @@ export const CuratorSheet = memo(function CuratorSheet({
   const allVisibleChecked =
     sortedItems.length > 0 && sortedItems.every((item) => checkedKeys.has(rowKey(item)))
 
-  const [tableRowHeight, setTableRowHeight] = useState<number>(() =>
+  const columnLayout=useColumns()
+  const [defaultRowHeight, setTableRowHeight] = useState<number>(() =>
     rowHeightForFontScale(loadLocalDesktopSettings().fontScale)
   )
 
@@ -498,6 +517,7 @@ export const CuratorSheet = memo(function CuratorSheet({
   }, [])
 
   // 视口虚拟滚动窗口计算（仅挂载可见行 ± OVERSCAN，万行大库保持 60fps）
+  const tableRowHeight=Math.max(30,Math.min(180, Number(columnLayout.row?.height??defaultRowHeight)))
   const virtualWindow = useMemo(() => {
     const total = sortedItems.length
     const effectiveScroll = Math.max(0, scrollTop - TABLE_HEADER_HEIGHT)
@@ -532,6 +552,7 @@ export const CuratorSheet = memo(function CuratorSheet({
   }, [selectedKey, subView, sortedItems, tableRowHeight])
 
   const kanbanColumns = useMemo(() => {
+    if (subView !== 'kanban') return []
     if (kanbanMode === 'status') {
       const grouped = new Map<string, CuratorItem[]>()
       for (const it of sortedItems) {
@@ -600,7 +621,7 @@ export const CuratorSheet = memo(function CuratorSheet({
       })
     }
     return cols
-  }, [sortedItems, kanbanMode, watchStatuses, watchStatusColorMap])
+  }, [subView, sortedItems, kanbanMode, watchStatuses, watchStatusColorMap])
 
   useEffect(() => {
     if (!kanbanDrag) return
@@ -665,7 +686,8 @@ export const CuratorSheet = memo(function CuratorSheet({
     }
   }, [kanbanDrag, onUpdateCell, watchStatuses])
 
-  const isLibraryEmpty = bootLoaded && totalLibraryCount === 0
+  const isLibraryEmpty = bootLoaded && totalLibraryCount === 0 && !liveAction
+  const emptyLiveCollection = liveAction && !hasExtraFilters && !activeSeriesFilter
   const isInitialBooting = !bootLoaded && totalLibraryCount === 0
   const activeFilterCount =
     (statusFilter !== 'all' ? 1 : 0) +
@@ -697,21 +719,21 @@ export const CuratorSheet = memo(function CuratorSheet({
           )}
           <button
             className={`segmented-btn ${subView === 'shelf' ? 'active' : ''}`}
-            onClick={() => onSubViewChange('shelf')}
+            onClick={() => switchView('shelf')}
             title="画册视图"
           >
             画册
           </button>
           <button
             className={`segmented-btn ${subView === 'kanban' ? 'active' : ''}`}
-            onClick={() => onSubViewChange('kanban')}
+            onClick={() => switchView('kanban')}
             title="状态看板"
           >
             看板
           </button>
           <button
             className={`segmented-btn ${subView === 'table' ? 'active' : ''}`}
-            onClick={() => onSubViewChange('table')}
+            onClick={() => switchView('table')}
             title="列表视图"
           >
             列表
@@ -721,7 +743,7 @@ export const CuratorSheet = memo(function CuratorSheet({
         {subView === 'kanban' && (
           <div
             ref={kanbanModeSegRef}
-            className={`segmented-group ${kanbanModeIndicator.box ? 'has-sliding-pill' : ''}`}
+            className={`segmented-group kanban-mode-switch ${kanbanModeIndicator.box ? 'has-sliding-pill' : ''}`}
             style={{ flexShrink: 0 }}
           >
             {kanbanModeIndicator.box && (
@@ -758,7 +780,7 @@ export const CuratorSheet = memo(function CuratorSheet({
           <input
             value={searchQuery}
             onChange={(e) => onSearchQueryChange(e.target.value)}
-            placeholder="搜标题 / 标签 / 备注..."
+            placeholder={liveAction ? '搜索真人影视、标签或备注' : '搜标题 / 标签 / 备注...'}
           />
           {searchQuery && (
             <button className="btn btn-ghost" onClick={() => onSearchQueryChange('')}>
@@ -795,6 +817,7 @@ export const CuratorSheet = memo(function CuratorSheet({
           >
             + 新增
           </button>
+          <BatchTools items={allWorks} selected={items.filter(it=>checkedKeys.has(rowKey(it)))} refresh={refreshWorks} invert={()=>setCheckedKeys(new Set(items.filter(it=>!checkedKeys.has(rowKey(it))).map(rowKey)))}/>
           <div className="sheet-more-wrap" ref={moreMenuRef}>
             <button
               className={`btn sheet-more-btn ${moreMenuOpen ? 'is-soft-active' : ''}`}
@@ -874,24 +897,6 @@ export const CuratorSheet = memo(function CuratorSheet({
               {sortAsc ? '↑ 升序' : '↓ 降序'}
             </button>
           </div>
-
-          <StudioSelect
-            className="studio-select-inline"
-            value={statusFilter}
-            onChange={(val) => onStatusFilterChange(val)}
-            title="按观看/阅读/游玩状态筛选"
-            ariaLabel="按状态筛选"
-            minMenuWidth={136}
-            maxMenuWidth={200}
-            options={[
-              { value: 'all', label: '全部状态' },
-              ...availableStatuses.map(([st, cnt]) => ({
-                value: st,
-                label: `${st} (${cnt})`,
-                dotColor: argbIntToHex(watchStatusColorMap.get(st)) ?? undefined
-              }))
-            ]}
-          />
 
           <StudioSelect
             className="studio-select-inline studio-select-tag-cap"
@@ -1076,11 +1081,20 @@ export const CuratorSheet = memo(function CuratorSheet({
           />
         ) : sortedItems.length === 0 ? (
           <div style={{ padding: 52, textAlign: 'center', color: 'var(--text-secondary)' }}>
+            {liveAction && (
+              <div style={{ display: 'inline-grid', placeItems: 'center', width: 68, height: 68, borderRadius: '50%', background: 'var(--accent-soft)', color: 'var(--accent)', marginBottom: 14 }}>
+                <ScreenIcon size={34} />
+              </div>
+            )}
             <div className="heading-font" style={{ fontSize: '1.2308rem', fontWeight: 700, marginBottom: 8 }}>
-              当前筛选条件下暂无匹配作品
+              {emptyLiveCollection ? '还没有收藏真人影视' : '当前筛选条件下暂无匹配作品'}
             </div>
             <div style={{ maxWidth: 460, margin: '0 auto 16px' }}>
-              可清空当前筛选条件查看全部藏品，或直接从 Bangumi / VNDB / DLsite 搜索添加新作品。
+              {liveAction
+                ? emptyLiveCollection
+                  ? '搜一部喜欢的剧集、电影或特摄，在「真人影视」结果中添加收藏。'
+                  : '试试其他关键词，或清空筛选查看收藏的真人影视。'
+                : '可清空当前筛选条件查看全部藏品，或直接从 Bangumi / VNDB / DLsite 搜索添加新作品。'}
             </div>
             <div style={{ display: 'inline-flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
               {(hasExtraFilters || Boolean(activeSeriesFilter)) && (
@@ -1092,7 +1106,7 @@ export const CuratorSheet = memo(function CuratorSheet({
                 className={hasExtraFilters || Boolean(activeSeriesFilter) ? 'btn' : 'btn btn-primary'}
                 onClick={() => onOpenCommandPalette('bangumi')}
               >
-                从 Bangumi 检索入库
+                {liveAction ? '搜索真人影视' : '从 Bangumi 检索入库'}
               </button>
               <button className="btn" onClick={() => onOpenCommandPalette('manual')}>
                 手动离线建档
@@ -1100,9 +1114,10 @@ export const CuratorSheet = memo(function CuratorSheet({
             </div>
           </div>
         ) : subView === 'table' ? (
-          <table className="curator-table">
+          <table className="curator-table sheet-layout-table">
             <thead>
               <tr>
+                {renderColumns([
                 <th style={{ width: 34, minWidth: 34, cursor: 'default' }}>
                   <input
                     type="checkbox"
@@ -1110,38 +1125,39 @@ export const CuratorSheet = memo(function CuratorSheet({
                     onChange={toggleCheckAllVisible}
                     title="全选/取消当前视图"
                   />
-                </th>
+                </th>,
                 <th style={{ width: 280, minWidth: 240 }} onClick={() => toggleSort('title')}>
                   作品标题 / 跨媒体企划{sortIndicator('title')}
-                </th>
+                </th>,
                 <th style={{ width: 92, minWidth: 92 }} onClick={() => toggleSort('status')}>
                   状态{sortIndicator('status')}
-                </th>
+                </th>,
                 <th style={{ width: 156, minWidth: 156 }} onClick={() => toggleSort('progress')}>
                   进度与快捷步进{sortIndicator('progress')}
-                </th>
-                <th style={{ width: 64, minWidth: 64 }} onClick={() => toggleSort('kind')}>
+                </th>,
+                <th style={{ width: '8rem' }} onClick={() => toggleSort('kind')}>
                   载体{sortIndicator('kind')}
-                </th>
+                </th>,
                 <th style={{ width: 72, minWidth: 72 }} onClick={() => toggleSort('personalScore')}>
                   个人分{sortIndicator('personalScore')}
-                </th>
+                </th>,
                 <th style={{ width: 66, minWidth: 66 }} onClick={() => toggleSort('publicScore')}>
                   均分{sortIndicator('publicScore')}
-                </th>
+                </th>,
                 <th style={{ width: 68, minWidth: 68 }} onClick={() => toggleSort('scoreDelta')}>
                   分差{sortIndicator('scoreDelta')}
-                </th>
+                </th>,
                 <th style={{ width: 92, minWidth: 92 }} onClick={() => toggleSort('localFileCount')}>
                   本机媒体{sortIndicator('localFileCount')}
-                </th>
-                <th style={{ width: 132, minWidth: 120 }}>制作 / 社团</th>
+                </th>,
+                <th style={{ width: 132, minWidth: 120 }}>制作 / 社团</th>,
                 <th style={{ width: 96, minWidth: 96 }} onClick={() => toggleSort('releaseDate')}>
                   放送/发售{sortIndicator('releaseDate')}
-                </th>
+                </th>,
                 <th style={{ width: 88, minWidth: 88 }} onClick={() => toggleSort('code')}>
                   编号{sortIndicator('code')}
                 </th>
+                ],columnLayout)}
               </tr>
             </thead>
             <tbody>
@@ -1170,6 +1186,7 @@ export const CuratorSheet = memo(function CuratorSheet({
                     }}
                     onContextMenu={(e) => openItemContextMenu(e, item)}
                   >
+                    {renderColumns([
                     <td onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
                       <input
                         type="checkbox"
@@ -1178,7 +1195,7 @@ export const CuratorSheet = memo(function CuratorSheet({
                         onClick={(e) => handleCheckboxClick(rowIdx, key, e.shiftKey)}
                         title="按住 Shift 点击可连选区间"
                       />
-                    </td>
+                    </td>,
                     <td
                       className="curator-title-cell"
                       title={item.originalTitle ? `${item.title} (${item.originalTitle})` : item.title}
@@ -1204,7 +1221,7 @@ export const CuratorSheet = memo(function CuratorSheet({
                           [备注]
                         </span>
                       )}
-                    </td>
+                    </td>,
                     <td onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
                       <StudioSelect
                         className="studio-select-inline"
@@ -1219,12 +1236,12 @@ export const CuratorSheet = memo(function CuratorSheet({
                           value: st,
                           label: st,
                           dotColor:
-                            item.kind === 'anime' || item.kind === 'book'
+                            item.kind === 'anime' || item.kind === 'book' || item.kind === 'live_action'
                               ? argbIntToHex(watchStatusColorMap.get(st)) ?? undefined
                               : undefined
                         }))}
                       />
-                    </td>
+                    </td>,
                     <td className="mono" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
                       <div className="inline-step">
                         <button
@@ -1247,16 +1264,16 @@ export const CuratorSheet = memo(function CuratorSheet({
                           +
                         </button>
                       </div>
-                    </td>
+                    </td>,
                     <td>
-                      <span className="badge">{formatItemCarrierLabel(item)}</span>
-                    </td>
+                      <CarrierBadge item={item} />
+                    </td>,
                     <td className="mono" style={{ fontWeight: 700 }}>
                       {item.personalScore != null ? item.personalScore.toFixed(1) : '—'}
-                    </td>
+                    </td>,
                     <td className="mono" style={{ color: 'var(--text-secondary)' }}>
                       {item.publicScore != null ? item.publicScore.toFixed(1) : '—'}
-                    </td>
+                    </td>,
                     <td className="mono">
                       {item.scoreDelta != null ? (
                         <span
@@ -1275,23 +1292,24 @@ export const CuratorSheet = memo(function CuratorSheet({
                       ) : (
                         <span style={{ color: 'var(--text-muted)' }}>—</span>
                       )}
-                    </td>
+                    </td>,
                     <td>
                       {item.localFileCount > 0 ? (
                         <span className="badge badge-vault mono">本机 {item.localFileCount}</span>
                       ) : (
                         <span style={{ color: 'var(--text-muted)', fontSize: '0.8846rem' }}>未绑定</span>
                       )}
-                    </td>
+                    </td>,
                     <td style={{ color: 'var(--text-secondary)' }} title={item.studioOrCircle}>
                       {item.studioOrCircle || '—'}
-                    </td>
+                    </td>,
                     <td className="mono" style={{ color: 'var(--text-secondary)' }}>
                       {item.releaseDate || '—'}
-                    </td>
+                    </td>,
                     <td className="mono" style={{ color: 'var(--text-muted)', fontSize: '0.8846rem' }}>
                       {formatArchiveCode(item)}
                     </td>
+                    ],columnLayout)}
                   </tr>
                 )
               })}
@@ -1380,13 +1398,13 @@ export const CuratorSheet = memo(function CuratorSheet({
                           }}
                         >
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 6 }}>
-                            <span className="badge">{formatItemCarrierLabel(it)}</span>
+                            <CarrierBadge item={it} />
                             <span
                               className="badge mono"
                               style={{
                                 fontSize: '0.8077rem',
                                 ...(buildColorPillStyle(
-                                  it.kind === 'anime' || it.kind === 'book'
+                                  it.kind === 'anime' || it.kind === 'book' || it.kind === 'live_action'
                                     ? watchStatusColorMap.get(it.status)
                                     : undefined
                                 ) ?? {})
@@ -1434,7 +1452,7 @@ export const CuratorSheet = memo(function CuratorSheet({
                     {col.list.length > cardDisplayLimit && (
                       <button
                         className="btn"
-                        onClick={() => setCardDisplayLimit((v) => v + CARD_VIEW_PAGE_STEP)}
+                        onClick={loadMore}
                       >
                         展开更多（剩余 {col.list.length - cardDisplayLimit} 项）
                       </button>
@@ -1456,7 +1474,7 @@ export const CuratorSheet = memo(function CuratorSheet({
                   mediaBaseUrl={mediaBaseUrl}
                   isSelected={selectedKey === key}
                   statusColor={
-                    it.kind === 'anime' || it.kind === 'book'
+                    it.kind === 'anime' || it.kind === 'book' || it.kind === 'live_action'
                       ? watchStatusColorMap.get(it.status)
                       : undefined
                   }
@@ -1474,7 +1492,7 @@ export const CuratorSheet = memo(function CuratorSheet({
               <div ref={shelfLoadMoreRef} style={{ gridColumn: '1 / -1', textAlign: 'center', padding: 14 }}>
                 <button
                   className="btn btn-primary"
-                  onClick={() => setCardDisplayLimit((v) => v + CARD_VIEW_PAGE_STEP)}
+                  onClick={loadMore}
                 >
                   展开更多画册卡片（已展示 {cardDisplayLimit} / 共 {sortedItems.length} 项）
                 </button>
@@ -1579,7 +1597,7 @@ export const CuratorSheet = memo(function CuratorSheet({
                 {statuses.map((st) => {
                   const active = ctxMenu.item.status === st
                   const pillStyle =
-                    !active && (ctxMenu.item.kind === 'anime' || ctxMenu.item.kind === 'book')
+                    !active && (ctxMenu.item.kind === 'anime' || ctxMenu.item.kind === 'book' || ctxMenu.item.kind === 'live_action')
                       ? buildColorPillStyle(watchStatusColorMap.get(st))
                       : undefined
                   return (
@@ -1638,7 +1656,7 @@ export const CuratorSheet = memo(function CuratorSheet({
             >
               写长评与笔记
             </button>
-            {ctxMenu.item.kind === 'anime' && onWatchAnimeOnline && (
+            {(ctxMenu.item.kind === 'anime' || ctxMenu.item.kind === 'live_action') && onWatchAnimeOnline && (
               <button
                 className="btn btn-ghost"
                 style={{ justifyContent: 'flex-start' }}

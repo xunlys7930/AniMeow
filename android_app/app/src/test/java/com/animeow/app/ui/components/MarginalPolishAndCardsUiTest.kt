@@ -361,6 +361,39 @@ class MarginalPolishAndCardsUiTest {
     }
 
     @Test
+    fun profileDensityChangesRealShortcutPositionAndRestoresDefault() {
+        val target = mutableStateOf(com.animeow.app.ui.theme.ContentDensity.COMFORTABLE)
+        Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
+            controller.get().setContent {
+                MaterialTheme {
+                    CompositionLocalProvider(com.animeow.app.ui.theme.LocalContentDensity provides target.value) {
+                        PersonalCenterContent(
+                            state = PersonalCenterUiState(), statistics = StatisticsUiState(),
+                            showVersion = false, showCommunityActivity = false, onTabSelected = {},
+                            onRefresh = {}, onLoadMore = {}, onLogin = {}, onEditProfile = {}, onCommunity = {},
+                            onCreatePost = {}, onPostClick = {}, onTools = {}, onStatistics = {},
+                            onReminders = {}, onCustomization = {},
+                        )
+                    }
+                }
+            }
+            controller.visible()
+            fun top(): Float {
+                compose.waitForIdle()
+                return compose.onNodeWithText("全部工具").fetchSemanticsNode().boundsInRoot.top
+            }
+            val initial = top()
+            compose.runOnIdle { target.value = com.animeow.app.ui.theme.ContentDensity.COMPACT }
+            val compact = top()
+            compose.runOnIdle { target.value = com.animeow.app.ui.theme.ContentDensity.SPACIOUS }
+            val spacious = top()
+            assertTrue("compact=$compact default=$initial spacious=$spacious", compact < initial && initial < spacious)
+            compose.runOnIdle { target.value = com.animeow.app.ui.theme.ContentDensity.COMFORTABLE }
+            assertEquals(initial, top(), 1f)
+        }
+    }
+
+    @Test
     fun personalCenterHidesCommunityTabsAndKeepsReadingTools() {
         val showActivity = mutableStateOf(AppearanceSettings().showCommunityActivityInProfile)
 
@@ -526,7 +559,6 @@ class MarginalPolishAndCardsUiTest {
                         settings = AppearanceSettings(showDiscovery = true),
                         initialSection = "navigation",
                         onThemeModeSelected = {},
-                        onFrontendModeSelected = {},
                         onPredictiveBackEnabledChanged = {},
                         onExitBehaviorChanged = {},
                         onShowDiscoveryChanged = { discoveryToggled = it },
@@ -559,7 +591,6 @@ class MarginalPolishAndCardsUiTest {
                         settings = AppearanceSettings(),
                         initialSection = "behavior",
                         onThemeModeSelected = {},
-                        onFrontendModeSelected = {},
                         onPredictiveBackEnabledChanged = {},
                         onExitBehaviorChanged = {},
                         onShowDiscoveryChanged = {},

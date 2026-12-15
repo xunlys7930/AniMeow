@@ -28,6 +28,43 @@ class DiagnosticLogServiceTest {
     private val context get() = RuntimeEnvironment.getApplication()
 
     @Test
+    fun retentionPrunesOnReadAfterIdleAndKeepsNewestFiveHundredEvenForTies() {
+        var clock = Instant.parse("2026-06-15T00:00:00Z")
+        val disk = LocalDiagnosticLogStore(context) { clock }
+        try {
+            val entries = (1..502).map { DiagnosticLogEntry("id-$it", "info", "sample", null, clock.toEpochMilli()) }
+            disk.append(entries)
+            assertEquals(entries.takeLast(500).reversed(), disk.read())
+            clock = clock.plusSeconds(14 * 86400L)
+            assertEquals(500, disk.read().size)
+            clock = clock.plusMillis(1)
+            assertTrue(disk.read().isEmpty())
+            clock = clock.minusSeconds(86400)
+            assertTrue("expired records should not reappear after clock rollback", disk.read().isEmpty())
+        } finally {
+            disk.close()
+        }
+    }
+
+    @Test
+    fun redactionHandlesAdjacentChineseAndIncompleteQuotedSecrets() {
+        val input = "邮箱地址是sample@example.org请勿分享\n私人笔记：不可显示\n令牌：带 空格\npassword=\"unfinished private text\nuser_id=222222"
+        val output = sanitizeDiagnosticText(input, 1200)
+        listOf("sample", "example.org", "不可显示", "空格", "unfinished", "private text", "222222").forEach {
+            assertFalse(it, output.contains(it))
+        }
+    }
+
+    @Test
+    fun privateFieldsAndMultilingualAccountsAreRemovedFromExport() {
+        val input = "账号：test-user\n备注=合成 私人内容 加空格\nemail test@example.org\napiKey=synthetic-value"
+        val output = formatDiagnosticLogs(listOf(DiagnosticLogEntry("a", "INFO", input, input, 0)), true)
+        listOf("test-user", "私人内容", "加空格", "test@example.org", "synthetic-value").forEach {
+            assertFalse(it, output.contains(it))
+        }
+    }
+
+    @Test
     fun defaultOffAndFailedWriteCanBeRetriedWithoutDuplication() = runBlocking {
         context.getSharedPreferences("diagnostic_preferences", Context.MODE_PRIVATE)
             .edit().putBoolean("operation_log_enabled", true).commit()

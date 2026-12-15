@@ -107,6 +107,7 @@ internal fun PlaybackDownloadPanel(state: PlaybackUiState, model: PlaybackViewMo
     var selected by remember { mutableStateOf(emptySet<String>()) }
     var showResults by remember { mutableStateOf(false) }
     var group by rememberSaveable { mutableStateOf<String?>(null) }
+    var repair by remember { mutableStateOf<PlaybackDownloadRow?>(null) }
     var deleting by remember { mutableStateOf<List<PlaybackDownloadRow>?>(null) }
     var settings by remember { mutableStateOf(false) }
     var mobileNetwork by remember { mutableStateOf(false) }
@@ -138,10 +139,10 @@ internal fun PlaybackDownloadPanel(state: PlaybackUiState, model: PlaybackViewMo
             if (!completed && visible.isNotEmpty()) FlowRow {
                 val running = visible.filter { it.state in listOf(Download.STATE_QUEUED, Download.STATE_DOWNLOADING) }
                 val paused = visible.filter { it.state == Download.STATE_STOPPED }
-                if (running.isNotEmpty()) TextButton(onClick = { running.forEach(model::pauseDownload) }) { Text("全部暂停") }
-                if (paused.isNotEmpty()) TextButton(onClick = { paused.forEach(model::resumeDownload) }) { Text("继续已暂停任务") }
+                if (running.isNotEmpty()) TextButton(onClick = { running.forEach(model::pauseDownload) }) { Text("暂停当前范围 ${running.size} 项") }
+                if (paused.isNotEmpty()) TextButton(onClick = { paused.forEach(model::resumeDownload) }) { Text("继续当前范围 ${paused.size} 项") }
                 val failed = visible.filter { it.state == Download.STATE_FAILED }
-                if (failed.isNotEmpty()) TextButton(onClick = { model.retryDownloads(failed) }, enabled = !state.downloadBusy) { Text("重试全部失败（${failed.size}）") }
+                if (failed.isNotEmpty()) TextButton(onClick = { model.retryDownloads(failed) }, enabled = !state.downloadBusy) { Text("重试当前范围失败项（${failed.size}）") }
             }
             if (completed && visible.isNotEmpty()) {
                 TextButton(onClick = { cleanup = !cleanup }) { Text(if (cleanup) "退出空间清理" else "按大小清理下载") }
@@ -196,7 +197,7 @@ internal fun PlaybackDownloadPanel(state: PlaybackUiState, model: PlaybackViewMo
                             Checkbox(row.id in selected, null)
                             Text(row.info.title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
                         }
-                        Text("${row.info.episode.label} · ${row.info.lineName}", style = MaterialTheme.typography.titleMedium)
+                        Text("${row.info.title} · ${row.info.episode.label} · ${row.info.lineName}", style = MaterialTheme.typography.titleMedium)
                         Text(if (row.state == Download.STATE_COMPLETED) "已下载" else row.status, color = if (row.state == Download.STATE_FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                         Text("${playbackSize(row.bytes)}${if (row.total > 0) " / ${playbackSize(row.total)}" else " · 总大小未知"}${if (row.bytesPerSecond > 0 && row.state == Download.STATE_DOWNLOADING) " · ${playbackSize(row.bytesPerSecond)}/s" else ""}", style = MaterialTheme.typography.bodySmall)
                         if (row.percent >= 0 && row.state == Download.STATE_DOWNLOADING && row.total > 0) LinearProgressIndicator(progress = { (row.percent / 100).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
@@ -209,6 +210,11 @@ internal fun PlaybackDownloadPanel(state: PlaybackUiState, model: PlaybackViewMo
                                 Download.STATE_FAILED -> TextButton(onClick = { model.retryDownload(row) }, enabled = !state.downloadBusy) { Text("重新解析并重试") }
                                 Download.STATE_QUEUED, Download.STATE_DOWNLOADING -> TextButton(onClick = { model.pauseDownload(row) }) { Text("暂停") }
                             }
+                            if (row.state == Download.STATE_COMPLETED) {
+                                TextButton(onClick = { repair = row }, enabled = !state.downloadBusy && state.session?.downloadId != row.id) {
+                                    Text(if (state.session?.downloadId == row.id) "停止播放后可修复" else "修复下载")
+                                }
+                            }
                             TextButton(onClick = { deleting = listOf(row) }, enabled = !state.downloadBusy && row.state != Download.STATE_REMOVING) { Text(if (row.state == Download.STATE_COMPLETED) "删除下载" else "取消任务") }
                         }
                     }
@@ -216,12 +222,23 @@ internal fun PlaybackDownloadPanel(state: PlaybackUiState, model: PlaybackViewMo
             }
         }
     }
+    repair?.let { row ->
+        AlertDialog(
+            onDismissRequest = { repair = null },
+            title = { Text("重新下载这一集？") },
+            text = { Text("《${row.info.title}》${row.info.episode.label} · ${row.info.lineName}\n解析成功后会先删除本地副本（${playbackSize(row.bytes)}），再重新下载。下载完成前无法离线播放，观看记录保留。") },
+            confirmButton = { TextButton(onClick = { model.repairDownload(row); repair = null }) { Text("重新下载") } },
+            dismissButton = { TextButton(onClick = { repair = null }) { Text("取消") } },
+        )
+    }
     deleting?.takeIf { it.isNotEmpty() }?.let { rows ->
         val complete = rows.all { it.state == Download.STATE_COMPLETED }
         val active = rows.any { it.id == state.session?.downloadId }
         AlertDialog(onDismissRequest = { deleting = null }, title = { Text(if (complete) "删除 ${rows.size} 集下载？" else "取消 ${rows.size} 个下载任务？") },
             text = { Text((if (active) "删除将停止本地播放。\n" else "") +
-                (if (complete) "将移除所选集数的本地视频。" else "将停止所选任务并移除其已下载部分。") + "占用空间 ${playbackSize(rows.sumOf { it.bytes })}。收藏、已看进度、评分和播放历史保留。", Modifier.verticalScroll(rememberScrollState())) },
+                (if (complete) "将移除所选集数的本地视频。" else "将停止所选任务并移除其已下载部分。") +
+                "预计释放 ${playbackSize(rows.sumOf { it.bytes })}。仅移除下载，播放缓冲、收藏、已看进度、评分和播放历史保留。\n" +
+                rows.joinToString("\n") { "《${it.info.title}》${it.info.episode.label} · ${it.info.lineName} · ${playbackSize(it.bytes)}" }, Modifier.verticalScroll(rememberScrollState())) },
             confirmButton = { TextButton(onClick = { rows.forEach(model::removeDownload); deleting = null }, enabled = !state.downloadBusy) { Text(if (complete) "删除 ${rows.size} 集" else "取消任务") } },
             dismissButton = { TextButton(onClick = { deleting = null }) { Text("保留") } })
     }

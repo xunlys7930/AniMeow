@@ -4,6 +4,7 @@ import com.animeow.app.data.local.AnimeEntity
 import com.animeow.app.data.local.WatchRecordEntity
 import com.animeow.app.data.remote.RemoteAnime
 import com.animeow.app.data.remote.RemoteCatalogSource
+import com.animeow.app.ui.screens.calendarAgendaPosition
 import java.time.LocalDate
 import java.time.YearMonth
 import org.junit.Assert.assertEquals
@@ -11,6 +12,28 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CalendarEventsTest {
+    @Test fun dateChangesReuseTheIndexAndEmptyAgendaDatesUseTheNextAvailableHeading() {
+        val day = LocalDate.of(2026, 12, 10)
+        val events = List(1_000) { index ->
+            CalendarEvent("check-$index", 1, day, "作品", "", CalendarEventType.WATCH_RECORD)
+        } + listOf(
+            CalendarEvent("earlier", 1, day.minusYears(1), "作品", "", CalendarEventType.WATCH_RECORD),
+            CalendarEvent("repeat", 1, day.minusYears(2), "作品", "", CalendarEventType.REMINDER),
+            CalendarEvent("next", 1, day.plusDays(4), "作品", "", CalendarEventType.WATCH_RECORD),
+        )
+        val state = CalendarUiState(selectedDate = day, visibleMonth = YearMonth.from(day), index = CalendarEventIndex(events))
+        assertEquals(1000, state.selectedEvents.size)
+        assertEquals(listOf("earlier"), state.historyEvents.map { it.id })
+        val next = state.copy(selectedDate = day.plusDays(4))
+        org.junit.Assert.assertSame(state.eventsByDate, next.eventsByDate)
+        assertEquals(listOf("next"), next.selectedEvents.map { it.id })
+        val groups = state.index.agenda(state.visibleMonth)
+        assertEquals(0, calendarAgendaPosition(groups, day.minusDays(2)))
+        assertEquals(1001, calendarAgendaPosition(groups, day.plusDays(1)))
+        assertEquals(1001, calendarAgendaPosition(groups, day.plusDays(9)))
+        org.junit.Assert.assertNull(calendarAgendaPosition(emptyMap(), day))
+    }
+
     @Test
     fun importedBroadcastsStartAtPremiereAndRemainSeparateFromReminders() {
         val anime = AnimeEntity(id = 1, title = "新番", broadcastDay = 1, airDate = "2026-09-09")

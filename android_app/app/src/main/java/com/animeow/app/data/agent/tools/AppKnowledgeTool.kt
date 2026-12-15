@@ -1,7 +1,6 @@
 package com.animeow.app.data.agent.tools
 
 import com.animeow.app.ui.manual.manualSections
-import com.animeow.app.ui.manual.version218GuideEntries
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -59,8 +58,8 @@ internal val MOBILE_SETTINGS_REGISTRY: List<MobileSettingMeta> = listOf(
         key = "motionLevel",
         label = "界面动效强度",
         sectionLabel = "视觉与动效",
-        allowedValues = "full（完整动效）、reduced（精简动效）、none（关闭装饰动效）",
-        description = "调整页面转场和装饰动画强度，觉得晃动或想省电可调为 reduced 或 none。",
+        allowedValues = "full（强化动效）、reduced（弱化动效）",
+        description = "调整页面转场和装饰动画强度，觉得晃动或想省电可调为 reduced。",
         keywords = listOf("动效", "动画", "流畅", "省电", "卡顿", "motion"),
     ),
     MobileSettingMeta(
@@ -83,7 +82,7 @@ internal val MOBILE_SETTINGS_REGISTRY: List<MobileSettingMeta> = listOf(
         key = "navigationBarStyle",
         label = "底部导航栏样式",
         sectionLabel = "导航与启动",
-        allowedValues = "floating（悬浮胶囊）、liquid_glass（液态玻璃）、minimal（极简线条）、default（经典底栏）",
+        allowedValues = "floating（悬浮胶囊）、liquid_glass（液态玻璃）、minimal（极简线条）、default（贴边底栏）",
         description = "切换底部导航栏外形风格。",
         keywords = listOf("底栏", "导航", "胶囊", "玻璃", "样式", "navigation"),
     ),
@@ -402,7 +401,7 @@ internal class QueryAppKnowledgeTool : AgentTool {
 
         val allManualEntries = manualSections().flatMap { sec ->
             sec.entries.map { sec.title to it }
-        } + version218GuideEntries().map { "2.1.8+ 功能导览" to it }
+        }
 
         val matchedGuides = JSONArray()
         for ((sectionTitle, entry) in allManualEntries) {

@@ -39,6 +39,8 @@ class CloudSyncWorker(
             Result.success()
         } catch (error: CancellationException) {
             throw error
+        } catch (_: CloudAccountChangedException) {
+            Result.success()
         } catch (_: CloudSyncDeferredException) {
             Result.retry()
         } catch (error: Throwable) {

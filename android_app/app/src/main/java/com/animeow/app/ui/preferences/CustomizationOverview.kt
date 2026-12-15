@@ -51,11 +51,9 @@ internal fun CustomizationQuickSettings(
     viewModel: CustomizationViewModel,
 ) {
     var fontDraft by remember(settings.fontScale) { mutableFloatStateOf(settings.fontScale) }
-    SettingSection("常用", "先调阅读与颜色；页面布局和细节按对象查找") {
+    SettingSection("常用", "明暗与文字大小") {
         QuickLabel("外观模式")
         ChoiceFlow(ThemeMode.entries, settings.themeMode, { it.displayName }, viewModel::setThemeMode)
-        HorizontalDivider()
-        AccentPalettePresets(settings, viewModel::applyAccentPreset)
         HorizontalDivider()
         QuickLabel("文字大小 ${(fontDraft * 100).roundToInt()}%")
         Slider(
@@ -84,10 +82,10 @@ internal fun AdvancedCustomizationEntries(
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 4.dp, top = 4.dp)) {
             Icon(AppIcons.SettingsDepth, contentDescription = null, modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
             Spacer(Modifier.width(8.dp))
-            Text("按对象细调", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text("更多设置", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
         }
         Text(
-            "视觉与操作分开；调整可预览和撤销。文件导入的即时保存范围会单独说明。",
+            "点开分类即可预览修改，返回前可撤销。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(start = 4.dp, bottom = 2.dp),

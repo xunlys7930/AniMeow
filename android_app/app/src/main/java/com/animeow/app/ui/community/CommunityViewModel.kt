@@ -395,6 +395,11 @@ class CommunityViewModel @JvmOverloads constructor(
 
     fun refresh() = loadInitial(force = true)
 
+    fun showLatestFeed() {
+        _state.value = _state.value.latestFeed()
+        loadInitial(force = true)
+    }
+
     fun setFeedSort(sort: String, featuredOnly: Boolean) {
         _state.value = _state.value.copy(feedSort = sort, feedFeaturedOnly = featuredOnly)
         loadInitial(force = true)
@@ -817,4 +822,9 @@ internal fun applyProfileUpdateToCommunityState(
     selectedProfile = if (state.selectedProfile?.userId == updated.userId) updated else state.selectedProfile,
     profileSaved = if (markSaved) true else state.profileSaved,
     profileSaveError = if (markSaved) null else state.profileSaveError,
+)
+
+internal fun CommunityUiState.latestFeed() = copy(
+    feedSort = "newest", feedFeaturedOnly = false, feedTag = null, feedFilterUnsupported = false,
+    feedError = null, nextBeforeId = null, nextOffset = null,
 )

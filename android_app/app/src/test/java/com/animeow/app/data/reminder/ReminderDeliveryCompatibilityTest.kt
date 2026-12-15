@@ -52,6 +52,48 @@ class ReminderDeliveryCompatibilityTest {
         AniMeowDatabase::class.java.getDeclaredField("instance").apply { isAccessible = true }.set(null, null)
     }
 
+    @Test fun startupProjectionMatchesLegacyFilterAndPreservesPausedLimits() = runBlocking(Dispatchers.IO) {
+        val dao = database.libraryDao()
+        val reference = AnimeEntity(id = 2001, title = "合成提醒", status = "在看", reminderDay = 7, reminderTime = "23:58")
+        val works = (1L..2000L).map { AnimeEntity(id = it, title = "普通作品$it", synopsis = "简介".repeat(200)) } + listOf(
+            reference, reference.copy(id = 2002, status = "看完", reminderTime = "00:01:05"),
+            reference.copy(id = 2003, deletedAt = "now"), reference.copy(id = 2004, reminderDay = 0),
+            reference.copy(id = 2005, reminderTime = "25:61"), reference.copy(id = 2006, reminderTime = null),
+            reference.copy(id = 2007, reminderDay = 8), reference.copy(id = 2008, reminderDay = null),
+            reference.copy(id = 2009, reminderTime = "10:10:00.125", reminderDay = 1),
+        )
+        dao.insertAnimes(works)
+        val expected = works.filter { it.deletedAt == null && it.reminderDay in 1..7 &&
+            it.reminderTime?.let { time -> runCatching { LocalTime.parse(time) }.isSuccess } == true }
+        val candidates = dao.getReminderCandidates()
+        assertEquals(4, candidates.size)
+        assertEquals(expected.mapNotNull { it.reminderPlanOrNull() }.toSet(), candidates.mapNotNull { it.planOrNull() }.toSet())
+        assertEquals(listOf(2001L, 2002L, 2009L), expected.map { it.id })
+        val state = context.getSharedPreferences("reminder_occurrences_v2", Context.MODE_PRIVATE)
+        val prefs = ReminderPreferences(context)
+        val until = LocalDate.now().plusDays(30).toString()
+        scheduler.setReminderLimit(2001, 2, until)
+        assertEquals(3, scheduler.syncAll(database).configuredCount)
+        assertTrue(state.contains("due_2001"))
+        assertFalse(state.contains("due_2002"))
+        assertTrue(state.contains("due_2009"))
+        val due = state.getLong("due_2001", -1L)
+        scheduler.syncAll(database)
+        assertEquals(due, state.getLong("due_2001", -2L))
+        prefs.save(ReminderSettings(paused = true))
+        scheduler.syncAll(database)
+        assertFalse(state.contains("due_2001"))
+        assertEquals(2 to until, scheduler.getReminderLimit(2001))
+        prefs.save(ReminderSettings(autoStopWhenCompleted = false))
+        scheduler.syncAll(database)
+        assertTrue(state.contains("due_2001"))
+        assertTrue(state.contains("due_2002"))
+        assertEquals(2 to until, scheduler.getReminderLimit(2001))
+        dao.updateAnime(reference.copy(deletedAt = "now"))
+        scheduler.syncAll(database)
+        assertFalse(state.contains("due_2001"))
+    }
+
     @Test fun exhaustedCountRejectsAnAlreadyQueuedOccurrence() = checkStopped(remaining = 0)
     @Test fun expiredDeadlineRejectsAnAlreadyQueuedOccurrence() = checkStopped(until = LocalDate.now().minusDays(1).toString())
     @Test fun completedWorkRejectsAnAlreadyQueuedOccurrence() = checkStopped(status = "看完")

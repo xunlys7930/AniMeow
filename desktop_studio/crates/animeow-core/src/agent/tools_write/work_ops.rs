@@ -961,6 +961,7 @@ pub(super) fn commit_work_mutations(
                         let kind_str = op.get("kind").and_then(|v| v.as_str()).unwrap_or("anime");
                         let resolved_mf = resolve_op_media_format(op, kind_str)?;
                         let input = NewCuratorItemInput {
+                            tags: Vec::new(),
                             kind: kind_str.into(),
                             title: op.get("title").and_then(|v| v.as_str()).unwrap_or("").into(),
                             original_title: op.get("original_title").and_then(|v| v.as_str()).map(str::to_string),

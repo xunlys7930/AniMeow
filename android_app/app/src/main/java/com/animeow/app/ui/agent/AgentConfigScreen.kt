@@ -169,10 +169,11 @@ private fun AgentConfigContent(
     }
 
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = agentPageColors().background,
         snackbarHost = { SnackbarHost(snackbarHost) },
         topBar = {
             TopAppBar(
+                colors = androidx.compose.material3.TopAppBarDefaults.topAppBarColors(containerColor = agentPageColors().topBar),
                 title = { Text("模型与助手设置", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
                     IconButton(onClick = onBack) { Icon(AppIcons.Back, contentDescription = "返回") }

@@ -85,11 +85,22 @@ fun rememberProgressOverlayLauncher(animeId: Long, onStarted: () -> Unit = {}): 
 @Composable
 fun ProgressOverlayEntry(animeId: Long, onStarted: () -> Unit = {}) {
     val launchOverlay = rememberProgressOverlayLauncher(animeId, onStarted)
+    val context = LocalContext.current
+    val running by ProgressOverlayService.activeId.collectAsState()
+    val thisWork = running == animeId
     ListItem(
-        headlineContent = { Text("开启桌面悬浮打卡") },
-        supportingContent = { Text("在其他应用上层显示快捷 +1 与撤销按钮") },
+        headlineContent = { Text(if (thisWork) "关闭桌面悬浮打卡" else "开启桌面悬浮打卡") },
+        supportingContent = { Text(when {
+            thisWork -> "当前作品已开启，也可从系统通知关闭"
+            running != null -> "开启后将从其他作品切换至当前作品"
+            else -> "在其他应用上层显示快捷 +1 与撤销按钮"
+        }) },
         leadingContent = { Icon(AppIcons.Widgets, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
-        modifier = Modifier.fillMaxWidth().clickable(onClick = launchOverlay),
+        modifier = Modifier.fillMaxWidth().clickable {
+            if (thisWork && ProgressOverlayService.activeId.value == animeId) {
+                context.stopService(Intent(context, ProgressOverlayService::class.java))
+            } else if (!thisWork) launchOverlay()
+        },
     )
 }
 
@@ -100,7 +111,13 @@ fun ProgressOverlayIconButton(
     onStarted: () -> Unit = {},
 ) {
     val launchOverlay = rememberProgressOverlayLauncher(animeId, onStarted)
-    IconButton(onClick = launchOverlay, modifier = modifier) {
-        Icon(AppIcons.Widgets, contentDescription = "桌面悬浮打卡")
+    val context = LocalContext.current
+    val running by ProgressOverlayService.activeId.collectAsState()
+    TextButton(onClick = {
+        if (ProgressOverlayService.activeId.value == animeId) {
+            context.stopService(Intent(context, ProgressOverlayService::class.java))
+        } else launchOverlay()
+    }, modifier = modifier) {
+        Text(if (running == animeId) "关闭悬浮" else "悬浮打卡", maxLines = 1)
     }
 }

@@ -90,6 +90,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal const val NATIVE_BACKUP_FORMAT_VERSION = 11
+
 data class NativeBackupSummary(
     val animeCount: Int,
     val tagCount: Int,
@@ -303,7 +305,7 @@ class NativeBackupService(
                 throw NativeBackupFormatException("备份清单无法读取，文件可能来自旧版本或已经损坏", error)
             }
             require(manifest.optString("type") == FORMAT_TYPE) { "不是 AniMeow 原生备份" }
-            require(manifest.optInt("version") in 1..FORMAT_VERSION) { "备份版本暂不支持" }
+            require(manifest.optInt("version") in 1..NATIVE_BACKUP_FORMAT_VERSION) { "备份版本暂不支持" }
             val databaseFile = File(staging, DATABASE_ENTRY)
             if (!databaseFile.isFile) {
                 throw NativeBackupFormatException("备份缺少资料库内容，可能来自旧版本")
@@ -494,6 +496,15 @@ class NativeBackupService(
                                 addAll(CORE_BACKUP_TABLES)
                                 // Older snapshots must not erase this device's game library or book reading states.
                                 val incomingTables = countBackupTableRows(prepared.databaseFile)
+                                if (strategy == NativeRestoreStrategy.REPLACE && "rewatch_events" !in incomingTables) {
+                                    // Deleting animes cascades to rewatch_events even if we omit the child table.
+                                    // An explicit empty array, unlike an absent table, is a valid replacement.
+                                    val hasLocalRounds = database.openHelper.writableDatabase
+                                        .query("SELECT 1 FROM rewatch_events LIMIT 1").use { it.moveToFirst() }
+                                    check(!hasLocalRounds) {
+                                        "这份旧备份不含重看记录，覆盖会删除本机重看轮次。请取消勾选资料库，或选择含重看记录的新版备份。"
+                                    }
+                                }
                                 if (!incomingTables.containsKey("games")) remove("games")
                                 if (!incomingTables.containsKey("audio_works")) remove("audio_works")
                                 if (!incomingTables.containsKey("book_reading_states")) remove("book_reading_states")
@@ -531,6 +542,8 @@ class NativeBackupService(
                                 replaceDatabase(merged, destinationRoot, selectedTables)
                             } else {
                                 streamReplaceDatabase(prepared.databaseFile, destinationRoot, selectedTables)
+                                // Import undo belongs to the previous library, even if row IDs and values match.
+                                if (selection.libraryAndCharacters) database.libraryDao().clearFollowReceipts()
                             }
                         }
                         restoreCheckpoint(NativeRestoreStage.DATABASE_REPLACED)
@@ -886,7 +899,7 @@ class NativeBackupService(
                     zip.closeEntry()
                 }
                 zip.writeTextEntry(MANIFEST_ENTRY, JSONObject()
-                    .put("type", FORMAT_TYPE).put("version", FORMAT_VERSION).put("createdAt", summary.createdAt)
+                    .put("type", FORMAT_TYPE).put("version", NATIVE_BACKUP_FORMAT_VERSION).put("createdAt", summary.createdAt)
                     .put("animeCount", summary.animeCount).put("gameCount", summary.gameCount)
                     .put("audioCount", summary.audioCount).put("coverCount", summary.coverCount)
                     .put("dataFingerprint", summary.dataFingerprint).put("fontsIncluded", includeFonts).toString())
@@ -1555,7 +1568,6 @@ class NativeBackupService(
 
     private companion object {
         const val FORMAT_TYPE = "animeow-native"
-        const val FORMAT_VERSION = 11
         const val MANIFEST_ENTRY = "manifest.json"
         const val DATABASE_ENTRY = "database.json"
         const val SETTINGS_ENTRY = "settings.json"
@@ -1574,7 +1586,7 @@ class NativeBackupService(
         const val TAG = "NativeBackupService"
 
         val BACKUP_TABLES = listOf(
-            "media_series", "media_series_members", "audio_works", "games", "watch_statuses", "series", "animes", "tags", "anime_tags", "watch_records",
+            "media_series", "media_series_members", "audio_works", "games", "watch_statuses", "series", "animes", "tags", "anime_tags", "watch_records", "rewatch_events",
             "episode_details", "book_reading_states", "book_bookmarks",
             "anime_analysis_records", "characters", "anime_characters", "character_relations",
             "character_tags", "character_tag_links", "character_groups",
@@ -1586,7 +1598,7 @@ class NativeBackupService(
             "media_series_members", "media_series",
             "character_group_works", "character_group_characters", "character_groups",
             "character_tag_links", "character_tags", "character_relations", "anime_characters",
-            "characters", "anime_analysis_records", "watch_records", "book_bookmarks", "book_reading_states", "episode_details", "anime_tags", "tags",
+            "characters", "anime_analysis_records", "rewatch_events", "watch_records", "book_bookmarks", "book_reading_states", "episode_details", "anime_tags", "tags",
             "audio_works", "games", "animes", "series", "watch_statuses",
         )
         val INSERT_ORDER = BACKUP_TABLES
@@ -1681,6 +1693,7 @@ private fun calendarSettingsToJson(settings: CalendarDisplaySettings): JSONObjec
     .put("markerStyle", settings.markerStyle.storageKey)
     .put("density", settings.density.storageKey)
     .put("showCovers", settings.showCovers)
+    .put("showDateCovers", settings.showDateCovers)
     .put("showLegend", settings.showLegend)
     .put("moduleOrder", JSONArray(settings.moduleOrder.map(CalendarModule::storageKey)))
     .put("hiddenModules", JSONArray(settings.hiddenModules.map(CalendarModule::storageKey)))
@@ -1700,6 +1713,7 @@ private fun calendarSettingsFromJson(json: JSONObject): CalendarDisplaySettings 
         preset = CalendarPagePreset.fromStorage(json.optString("preset")),
         markerStyle = CalendarMarkerStyle.fromStorage(json.optString("markerStyle")),
         density = CalendarContentDensity.fromStorage(json.optString("density")),
+        showDateCovers = json.optBoolean("showDateCovers", false),
         showCovers = json.optBoolean("showCovers", true),
         showLegend = json.optBoolean("showLegend", true),
         moduleOrder = order.ifEmpty { CalendarModule.entries },

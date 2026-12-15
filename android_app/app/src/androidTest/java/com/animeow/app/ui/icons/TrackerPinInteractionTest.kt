@@ -35,7 +35,7 @@ class TrackerPinInteractionTest {
         val store = ViewModelStore()
         val title = "置顶验证·星野放映室"
         val cover = File(app.cacheDir, "pin-test-cover.png")
-        val art = requireNotNull(app.getDrawable(R.drawable.brand_mint_preview))
+        val art = requireNotNull(app.getDrawable(R.drawable.app_icon_original))
         val bitmap = Bitmap.createBitmap(432, 576, Bitmap.Config.ARGB_8888)
         art.setBounds(0, 72, 432, 504)
         Canvas(bitmap).apply { drawColor(0xFFE1EFE9.toInt()); art.draw(this) }
@@ -55,7 +55,7 @@ class TrackerPinInteractionTest {
                 AniMeowTheme(appearance) {
                     TrackerScreen(settings = appearance, viewModel = tracker,
                         onAnimeClick = {}, onSeriesClick = {}, onHomeLayoutSelected = {}, onDetailLayoutSelected = {},
-                        onContentDensitySelected = {}, onMotionLevelSelected = {}, onFontScaleChanged = {}, onCornerScaleChanged = {},
+                        onContentDensitySelected = {}, onFontScaleChanged = {}, onCornerScaleChanged = {},
                         onGridColumnsChanged = {}, onCoverAspectRatioSelected = {}, onCoverTitlePositionSelected = {},
                         onShowTitleChanged = {}, onShowStatusChanged = {}, onShowRatingChanged = {}, onShowProgressChanged = {},
                         onRatingBadgeColorStyleSelected = {}, onRatingBadgeCustomColorSelected = {},

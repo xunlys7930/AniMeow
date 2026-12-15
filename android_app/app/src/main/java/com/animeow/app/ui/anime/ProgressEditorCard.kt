@@ -24,6 +24,7 @@ internal fun ProgressEditorCard(
     onStatusSelected: (String) -> Unit,
     modifier: Modifier = Modifier,
     spacingScale: Float = 1f,
+    readingLabels: Map<String, String> = emptyMap(),
 ) {
     val watched = if (watchedEpisodes.isBlank()) 0 else watchedEpisodes.toIntOrNull()
     val total = if (totalEpisodes.isBlank()) 0 else totalEpisodes.toIntOrNull()
@@ -70,7 +71,7 @@ internal fun ProgressEditorCard(
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 (statuses.ifEmpty { listOf("想看", "在看", "看完", "搁置", "弃坑") } + status)
                     .distinct().filter(String::isNotBlank).forEach { label ->
-                    FilterChip(selected = status == label, onClick = { onStatusSelected(label) }, label = { Text(label) })
+                    FilterChip(selected = status == label, onClick = { onStatusSelected(label) }, label = { Text(readingLabels[label] ?: label) })
                 }
             }
             Text("点击「保存」更新观看进度。", style = MaterialTheme.typography.bodySmall,

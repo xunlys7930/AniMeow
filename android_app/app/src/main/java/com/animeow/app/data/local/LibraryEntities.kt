@@ -295,3 +295,11 @@ data class EpisodeDetailEntity(
 )
 
 data class EpisodeSearchTitle(val animeId: Long, val episode: Int, val title: String)
+
+/** Local undo metadata only. No source payload, user ID or credentials. */
+@Entity(tableName = "follow_import_receipts")
+data class FollowImportReceipt(
+    @PrimaryKey val animeId: Long,
+    val importedAt: Long,
+    val fingerprint: String,
+)

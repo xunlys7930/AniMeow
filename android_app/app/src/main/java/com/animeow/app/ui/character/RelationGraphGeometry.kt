@@ -48,11 +48,17 @@ internal data class RelationGraphPage(
 
 /** All direct relationships are reachable, including after a relationship is deleted. */
 internal fun relationGraphPage(ids: List<Long>, requestedPage: Int): RelationGraphPage {
-    val ordered = ids.distinct().sorted()
+    return orderedGraphPage(ids.distinct().sorted(), requestedPage, null)
+}
+
+// The scene already has unique sorted IDs. After an insertion or deletion, follow the
+// selected character across page boundaries rather than silently switching to the center.
+internal fun orderedGraphPage(ordered: List<Long>, requestedPage: Int, selectedId: Long?): RelationGraphPage {
     val count = maxOf(1, (ordered.size + RELATION_GRAPH_PAGE_SIZE - 1) / RELATION_GRAPH_PAGE_SIZE)
-    val index = requestedPage.coerceIn(0, count - 1)
+    val selectedIndex = selectedId?.let { ordered.binarySearch(it) } ?: -1
+    val index = if (selectedIndex >= 0) selectedIndex / RELATION_GRAPH_PAGE_SIZE else requestedPage.coerceIn(0, count - 1)
     val start = index * RELATION_GRAPH_PAGE_SIZE
-    val visible = ordered.drop(start).take(RELATION_GRAPH_PAGE_SIZE)
+    val visible = ordered.subList(start, minOf(start + RELATION_GRAPH_PAGE_SIZE, ordered.size))
     return RelationGraphPage(visible, index, count, ordered.size, if (visible.isEmpty()) 0 else start + 1, start + visible.size)
 }
 
@@ -100,6 +106,25 @@ internal fun projectRelationGraphPoint(
         depth = z,
         scale = perspective.coerceIn(0.8f, 1.3f),
     )
+}
+
+/** Reveal an off-screen list selection without resetting the chosen angle or magnification. */
+internal fun revealGraphPoint(
+    point: RelationGraphPoint,
+    camera: RelationGraphCamera,
+    width: Float,
+    height: Float,
+    inset: Float,
+    spatial: Boolean,
+): RelationGraphCamera {
+    val current = camera.normalized()
+    if (width <= 0f || height <= 0f) return current
+    val p = projectRelationGraphPoint(point, current, width, height, inset, spatial)
+    if (p.x in inset..(width - inset) && p.y in inset..(height - inset)) return current
+    return current.copy(
+        panX = current.panX + (width / 2f - p.x) / width,
+        panY = current.panY + (height / 2f - p.y) / height,
+    ).normalized()
 }
 
 /** Single-finger rotation is distinct from two-finger pan/zoom. Flat mode never rotates. */

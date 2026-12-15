@@ -19,6 +19,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filter
 import com.animeow.app.ui.theme.LocalMotionLevel
 import com.animeow.app.ui.theme.MotionLevel
 
@@ -45,38 +47,25 @@ fun Modifier.animatedPressClick(
         val holder = remember { LazyPressScaleHolder() }
         val pressedScale = if (motionLevel == MotionLevel.FULL) 0.974f else 0.99f
         LaunchedEffect(interactionSource, enabled, motionLevel) {
-            if (!enabled) {
-                holder.anim?.snapTo(1f)
-                return@LaunchedEffect
-            }
-            interactionSource.interactions.collect { interaction ->
-                when (interaction) {
-                    is PressInteraction.Press -> {
-                        val anim = holder.anim ?: Animatable(1f).also { holder.anim = it }
-                        val spec = if (motionLevel == MotionLevel.FULL) {
-                            spring<Float>(dampingRatio = 0.72f, stiffness = 700f)
-                        } else {
-                            tween<Float>(
-                                durationMillis = scaledMotionDurationMillis(120, motionLevel),
-                                easing = AniMeowStandardEasing,
-                            )
-                        }
-                        anim.animateTo(pressedScale, spec)
+            holder.anim?.snapTo(1f)
+            if (!enabled) return@LaunchedEffect
+            interactionSource.interactions
+                .filter { it is PressInteraction.Press || it is PressInteraction.Release || it is PressInteraction.Cancel }
+                .collectLatest { interaction ->
+                    val anim = holder.anim ?: Animatable(1f).also { holder.anim = it }
+                    val down = interaction is PressInteraction.Press
+                    // A fast tap may deliver both events before the first frame. Give it
+                    // a small rebound, but don't flash on a cancelled scroll gesture.
+                    if (interaction is PressInteraction.Release && anim.value > (1f + pressedScale) / 2f) {
+                        anim.snapTo((1f + pressedScale) / 2f)
                     }
-                    is PressInteraction.Release, is PressInteraction.Cancel -> {
-                        val anim = holder.anim ?: return@collect
-                        val spec = if (motionLevel == MotionLevel.FULL) {
-                            spring<Float>(dampingRatio = 0.72f, stiffness = 700f)
-                        } else {
-                            tween<Float>(
-                                durationMillis = scaledMotionDurationMillis(120, motionLevel),
-                                easing = AniMeowStandardEasing,
-                            )
-                        }
-                        anim.animateTo(1f, spec)
+                    val spec = if (!down && motionLevel == MotionLevel.FULL) {
+                        spring<Float>(dampingRatio = 0.82f, stiffness = 800f)
+                    } else {
+                        tween<Float>(scaledMotionDurationMillis(if (down) 90 else 120, motionLevel), easing = AniMeowStandardEasing)
                     }
+                    anim.animateTo(if (down) pressedScale else 1f, spec)
                 }
-            }
         }
         graphicsLayer {
             val s = holder.anim?.value ?: 1f

@@ -7,8 +7,7 @@ enum class FrontendMode(
     val storageKey: String,
     val displayName: String,
 ) {
-    MODERN("modern", "新版"),
-    LEGACY("legacy", "经典版");
+    MODERN("modern", "统一界面");
 
     companion object {
         fun fromStorage(value: String?): FrontendMode =
@@ -176,13 +175,17 @@ enum class MotionLevel(
     val displayName: String,
     val durationScale: Float,
 ) {
-    FULL("full", "完整动效", 1f),
-    REDUCED("reduced", "精简动效", 0.55f),
-    NONE("none", "关闭装饰动效", 0f);
+    FULL("full", "强化动效", 1f),
+    REDUCED("reduced", "弱化动效", 0.55f),
+    NONE("none", "系统动画已关闭", 0f);
 
     companion object {
-        fun fromStorage(value: String?): MotionLevel =
-            entries.firstOrNull { it.storageKey == value } ?: FULL
+        // NONE is a runtime override when Android disables animations.
+        val choices = listOf(FULL, REDUCED)
+        fun fromStorage(value: String?): MotionLevel = when (value) {
+            "reduced", "none" -> REDUCED
+            else -> FULL
+        }
     }
 }
 
@@ -193,22 +196,12 @@ enum class PageTransitionStyle(
 ) {
     REFINED_SLIDE(
         "refined_slide",
-        "紧致滑动",
+        "滑动",
         "整页连贯滑动，进入与返回使用相同节奏和轻微层级感",
-    ),
-    PARALLAX(
-        "parallax",
-        "层叠视差",
-        "前后页面使用不同距离滑动，空间层次更明显",
-    ),
-    CARD_STACK(
-        "card_stack",
-        "卡片推入",
-        "页面像卡片一样推入并轻微缩放，动感更强",
     ),
     SOFT_FADE(
         "soft_fade",
-        "柔和淡化",
+        "淡入淡出",
         "上一页淡出后，下一页柔和淡入",
     );
 
@@ -253,7 +246,7 @@ enum class RatingIconStyle(
 
     companion object {
         fun fromStorage(value: String?): RatingIconStyle =
-            entries.firstOrNull { it.storageKey == value } ?: PAW
+            entries.firstOrNull { it.storageKey == value } ?: NONE
     }
 }
 
@@ -500,7 +493,7 @@ enum class NavigationBarStyle(
     FLOATING("floating", "悬浮胶囊", "底部导航悬浮在内容之上，圆角胶囊造型更轻盈"),
     LIQUID_GLASS("liquid_glass", "液态玻璃", "支持滑动底栏切换页面，也可分别调整底色和模糊强度"),
     MINIMAL("minimal", "极简线条", "轻量图标与滑动下划线，适合偏爱通透、安静的界面"),
-    DEFAULT("default", "经典底栏", "贴近屏幕底部的传统导航栏，占用独立空间");
+    DEFAULT("default", "贴边底栏", "贴近屏幕底部的传统导航栏，占用独立空间");
 
     val isFloating: Boolean get() = this != DEFAULT
 
@@ -598,10 +591,11 @@ enum class StatisticsMetric(
     val displayName: String,
     val description: String,
 ) {
-    TOTAL("total", "总收录", "资料库中的全部作品数量"),
+    TOTAL("total", "总收录", "动画、书籍和真人影视合计，不含游戏和音声"),
     ANIME("anime", "动画", "动画类型作品数量"),
     BOOK("book", "书籍", "漫画、小说等书籍类型数量"),
-    WATCHED_EPISODES("watched_episodes", "已看集数", "全部作品累计观看集数"),
+    LIVE_ACTION("live_action", "真人影视", "真人影视作品数量，含特摄"),
+    WATCHED_EPISODES("watched_episodes", "已看集数", "动画累计观看集数"),
     WATCH_HOURS("watch_hours", "估算时长", "按每集约 24 分钟估算的观看时长"),
     STREAK("streak", "连续打卡", "根据观看记录日期计算，默认不展示"),
     AVERAGE_RATING("average_rating", "平均评分", "仅使用已经评分的作品计算平均值");
@@ -746,7 +740,7 @@ data class AppearanceSettings(
     val showSeriesEditButton: Boolean = true,
     val showPinBadges: Boolean = true,
     val coverBadgeStyle: CoverBadgeStyle = CoverBadgeStyle.FLOATING,
-    val ratingIconStyle: RatingIconStyle = RatingIconStyle.PAW,
+    val ratingIconStyle: RatingIconStyle = RatingIconStyle.NONE,
     val ratingBadgeColorStyle: RatingBadgeColorStyle = RatingBadgeColorStyle.ORANGE,
     val ratingBadgeCustomColor: Long = 0xFFFF9800,
     val coverTitlePosition: CoverTitlePosition = CoverTitlePosition.BELOW,
@@ -822,9 +816,9 @@ data class AppearanceSettings(
     val showCommunityActivityInProfile: Boolean = DEFAULT_SHOW_COMMUNITY_ACTIVITY_IN_PROFILE,
 ) {
     val activeCalendarLayoutPreset: CalendarLayoutPreset
-        get() = if (frontendMode == FrontendMode.LEGACY) legacyCalendarLayoutPreset else calendarLayoutPreset
+        get() = calendarLayoutPreset
     val activeNavigationBarStyle: NavigationBarStyle
-        get() = if (frontendMode == FrontendMode.LEGACY) legacyNavigationBarStyle else navigationBarStyle
+        get() = navigationBarStyle
 }
 
 val DEFAULT_NAVIGATION_ORDER = listOf("tracker", "discovery", "calendar", "community", "statistics", "assistant", "profile")

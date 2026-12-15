@@ -1,5 +1,7 @@
 package com.animeow.app.ui.playback
 
+import com.animeow.app.data.local.supportsPlayback
+
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -44,7 +46,7 @@ internal fun PlaybackHistoryScreen(back: () -> Unit) {
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { rows = history.entries() }
     LaunchedEffect(history) {
         val identities = PlaybackIdentities(context)
-        app.database.libraryDao().getActiveAnimes().filter { it.subjectType == "anime" }.forEach { anime ->
+        app.database.libraryDao().getActiveAnimes().filter { it.subjectType.supportsPlayback() }.forEach { anime ->
             val key = identities.key(anime)
             val checkpoint = history.read(key)
             val label = associations.read(key)?.lines?.flatMap { it.episodes }?.firstOrNull { it.id == checkpoint?.episodeId }?.label.orEmpty()
@@ -54,7 +56,7 @@ internal fun PlaybackHistoryScreen(back: () -> Unit) {
     }
     fun open(row: PlaybackHistoryEntry, fromStart: Boolean, details: Boolean = false, next: Boolean = false) { scope.launch {
         val anime = app.database.libraryDao().getAnime(row.animeId)
-        if (anime == null || anime.deletedAt != null || PlaybackIdentities(context).key(anime) != row.key) {
+        if (anime == null || anime.deletedAt != null || !anime.subjectType.supportsPlayback() || PlaybackIdentities(context).key(anime) != row.key) {
             error = "原作品已移除或记录已变化，可移除此条历史；下载仍可在下载管理中查看。"
         } else {
             if (details) {

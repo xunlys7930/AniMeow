@@ -13,11 +13,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.RadioButton
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.ui.semantics.Role
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -30,49 +26,49 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.animeow.app.BuildConfig
-import com.animeow.app.data.preferences.ManualDisplayMode
 import com.animeow.app.data.preferences.UserManualPreferences
-import java.util.Locale
-import kotlinx.coroutines.launch
+import com.animeow.app.ui.components.LocalAnimeSharedTransitionState
+import com.animeow.app.ui.playback.PlaybackActivity
+import com.animeow.app.ui.reader.RecentBookReadingSheet
+import com.animeow.app.ui.search.SearchTerms
+import com.animeow.app.ui.search.ToolNames
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun UserManualScreen(
     onBack: () -> Unit,
     initialQuery: String = "",
+    onNavigate: (String) -> Unit,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val preferences = remember { UserManualPreferences(context) }
-    val settings by preferences.settings.collectAsState(initial = com.animeow.app.data.preferences.UserManualSettings())
     var query by rememberSaveable(initialQuery) { mutableStateOf(initialQuery) }
     var category by rememberSaveable { mutableStateOf<String?>(null) }
     var showTips by rememberSaveable { mutableStateOf(false) }
     val allSections = remember {
-        manualSections() + ManualSection("2.1.8 功能入口", version218GuideEntries())
+        manualSections()
     }
-    val normalized = query.trim().lowercase(Locale.ROOT)
-    val sections = remember(allSections, normalized, category) {
-        allSections.filter { category == null || it.title == category }.mapNotNull { section ->
-            val filtered = if (normalized.isBlank()) section.entries else section.entries.filter { entry ->
-                listOf(section.title, entry.title, entry.description, entry.location, entry.keywords)
-                    .any { it.lowercase(Locale.ROOT).contains(normalized) }
-            }
-            if (filtered.isEmpty()) null else section.copy(entries = filtered)
-        }
+    val sections = remember(allSections, query, category) { filterManualSections(allSections, query, category) }
+    var showRecentBooks by rememberSaveable { mutableStateOf(false) }
+    if (showRecentBooks) {
+        val shared = LocalAnimeSharedTransitionState.current
+        RecentBookReadingSheet(
+            onDismiss = { showRecentBooks = false },
+            onOpenAnimeDetail = { id ->
+                shared?.clearOrigin(id)
+                onNavigate("anime/$id")
+            },
+        )
     }
     val totalEntries = sections.sumOf { it.entries.size }
 
@@ -147,11 +143,15 @@ fun UserManualScreen(
             if (sections.isEmpty()) {
                 item {
                     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            "没有匹配的内容。试试换个关键词，如「备份」「角色」「社区」「主题」。",
-                            modifier = Modifier.padding(18.dp),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        Column(Modifier.padding(16.dp)) {
+                            Text(
+                                if (category != null) "「$category」中没有匹配的内容。" else "没有匹配的内容。试试「备份」「角色」「社区」或「主题」。",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (category != null) {
+                                TextButton(onClick = { category = null }) { Text("在全部分类中搜索") }
+                            }
+                        }
                     }
                 }
             } else {
@@ -166,34 +166,38 @@ fun UserManualScreen(
                         )
                     }
                     items(section.entries, key = { "${section.title}-${it.title}" }) { entry ->
-                        ManualEntryCard(entry)
+                        ManualEntryCard(entry, onNavigate) { showRecentBooks = true }
                     }
                 }
             }
         }
     }
-    if (showTips) AlertDialog(
-        onDismissRequest = { showTips = false },
-        title = { Text("每日提示") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("每天首次打开 App 时，显示一条功能小贴士。")
-                listOf(ManualDisplayMode.DAILY to "每日显示", ManualDisplayMode.SKIP_TODAY to "今日不显示", ManualDisplayMode.NEVER to "永不显示").forEach { (mode, label) ->
-                    Row(Modifier.fillMaxWidth().selectable(settings.displayMode == mode, role = Role.RadioButton,
-                        onClick = { scope.launch { preferences.setDisplayMode(mode) } }).padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(settings.displayMode == mode, onClick = null)
-                        Text(label, Modifier.padding(start = 12.dp))
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = { showTips = false }) { Text("完成") } },
-    )
+    if (showTips) ManualTipSettings(preferences) { showTips = false }
+}
+
+internal fun filterManualSections(sections: List<ManualSection>, query: String, category: String?): List<ManualSection> {
+    val text = query.trim()
+    val terms = SearchTerms(text)
+    val visible = sections.filter { section ->
+        if (category != null) section.title == category else text.isNotEmpty() || section.title != "更新与迁移记录"
+    }
+    if (text.isEmpty()) return visible
+    // Global search passes a topic title. Surface that article ahead of incidental mentions.
+    return visible.mapNotNull { section ->
+        val entries = section.entries.mapNotNull { entry ->
+            val score = if (terms.isEmpty) {
+                if (listOf(section.title, entry.title, entry.description, entry.location, entry.keywords)
+                        .any { it.contains(text, ignoreCase = true) }) 0 else null
+            } else terms.rank(entry.title, entry.keywords, entry.location, section.title, entry.description)
+            score?.let { it to entry }
+        }.sortedBy { it.first }
+        if (entries.isEmpty()) null else entries.first().first to section.copy(entries = entries.map { it.second })
+    }.sortedBy { it.first }.map { it.second }
 }
 
 @Composable
-private fun ManualEntryCard(entry: ManualEntry) {
+internal fun ManualEntryCard(entry: ManualEntry, onNavigate: (String) -> Unit, onRecentBooks: () -> Unit) {
+    val context = LocalContext.current
     ElevatedCard(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.elevatedCardColors(
@@ -207,18 +211,22 @@ private fun ManualEntryCard(entry: ManualEntry) {
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Row(verticalAlignment = Alignment.Top) {
-                Icon(
-                    AppIcons.Location,
-                    contentDescription = null,
-                    modifier = Modifier.padding(top = 2.dp),
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    "  ${entry.location}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                )
+            Text(
+                entry.location,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            when (entry.title) {
+                ToolNames.HISTORY -> TextButton(onClick = { context.startActivity(PlaybackActivity.history(context)) }) {
+                    Text("查看播放历史")
+                }
+                "动画离线缓存", "下载批量处理与清理" -> TextButton(onClick = { context.startActivity(PlaybackActivity.downloads(context)) }) {
+                    Text("打开下载管理")
+                }
+                "最近阅读" -> TextButton(onClick = onRecentBooks) { Text("查看最近阅读") }
+                else -> manualDestination(entry.title)?.let { (label, route) ->
+                    TextButton(onClick = { onNavigate(route) }) { Text(label) }
+                }
             }
         }
     }

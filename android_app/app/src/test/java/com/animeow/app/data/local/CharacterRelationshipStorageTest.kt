@@ -19,6 +19,89 @@ import org.robolectric.annotation.Config
 @Config(sdk = [36], application = Application::class)
 class CharacterRelationshipStorageTest {
     @Test
+    fun editingOneGroupPreservesRetainedRolesOtherGroupsAndUnrelatedEdges() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val dbName = "groups-${java.util.UUID.randomUUID()}.db"
+        fun open() = Room.databaseBuilder(context, AniMeowDatabase::class.java, dbName)
+            .allowMainThreadQueries().build()
+        val db = open()
+        try {
+            val dao = db.libraryDao()
+            val repository = CharacterRepository(db)
+            dao.insertCharacters((1L..3L).map { CharacterEntity(id = it, name = "角色$it") })
+            dao.insertAnimes(listOf(AnimeEntity(id = 11, title = "作品甲"), AnimeEntity(id = 12, title = "作品乙")))
+            repository.upsertRelation(1, 2, "师生", null, 3, "老师", "学生")
+            repository.upsertRelation(1, 3, "朋友", null, 4, "朋友", "朋友")
+            repository.upsertRelation(2, 3, "搭档", null, 5, "搭档", "搭档")
+            val a = repository.saveGroup(CharacterGroupEntity(name = "甲"), listOf(1, 2), listOf(11))
+            val b = repository.saveGroup(CharacterGroupEntity(name = "乙"), listOf(2, 3), listOf(12))
+            dao.insertCharacterGroupCharacter(CharacterGroupCharacterEntity(a, 2, "队长", 1))
+            dao.insertCharacterGroupCharacter(CharacterGroupCharacterEntity(b, 2, "顾问", 0))
+            suspend fun read(id: Long) = repository.observeGroupSnapshot(id).first()
+            val beforeB = read(b)
+            val groupA = requireNotNull(read(a).group)
+            repository.saveGroup(groupA.copy(name = "更新甲"), listOf(2, 3, 2), emptyList())
+            val afterA = read(a)
+            assertEquals(a, afterA.groupId)
+            assertEquals("更新甲", afterA.group?.name)
+            assertEquals(listOf(2L, 3L), afterA.members.map { it.character.id })
+            assertEquals(listOf("队长", null), afterA.members.map { it.roleName })
+            assertTrue(afterA.works.isEmpty())
+            assertNotNull(dao.getCharacter(1))
+            assertNotNull(dao.getAnime(11))
+            assertEquals(beforeB, read(b))
+            assertEquals("顾问", read(b).members.first().roleName)
+            assertNotNull(dao.getCharacterRelation(1, 2))
+            repository.deleteRelation(requireNotNull(dao.getCharacterRelation(1, 2)).id)
+            assertNull(dao.getCharacterRelation(1, 2))
+            assertNotNull(dao.getCharacterRelation(1, 3))
+            assertNotNull(dao.getCharacterRelation(2, 3))
+            assertEquals(afterA, read(a))
+            assertEquals(beforeB, read(b))
+            db.close()
+            val reopened = open()
+            try {
+                val persisted = CharacterRepository(reopened)
+                assertEquals(afterA, persisted.observeGroupSnapshot(a).first())
+                assertEquals(beforeB, persisted.observeGroupSnapshot(b).first())
+                assertNull(reopened.libraryDao().getCharacterRelation(1, 2))
+                assertNotNull(reopened.libraryDao().getCharacterRelation(1, 3))
+                assertNotNull(reopened.libraryDao().getCharacterRelation(2, 3))
+            } finally { reopened.close() }
+        } finally {
+            if (db.isOpen) db.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun staleEditorCannotWipeMembersOrRecreateLinksAfterGroupDeletion() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), AniMeowDatabase::class.java)
+            .allowMainThreadQueries().build()
+        try {
+            val dao = db.libraryDao()
+            val repository = CharacterRepository(db)
+            dao.insertCharacter(CharacterEntity(id = 1, name = "角色"))
+            val id = repository.saveGroup(CharacterGroupEntity(name = "原组"), listOf(1), emptyList())
+            val original = repository.observeGroupSnapshot(id).first()
+            val group = requireNotNull(original.group)
+            suspend fun rejected(characters: List<Long>, works: List<Long>) {
+                try {
+                    repository.saveGroup(group.copy(name = "不应写入"), characters, works)
+                    fail("Stale group links must be rejected")
+                } catch (_: IllegalArgumentException) { }
+            }
+            rejected(listOf(2), emptyList())
+            rejected(emptyList(), listOf(20))
+            assertEquals(original, repository.observeGroupSnapshot(id).first())
+            repository.deleteGroup(id)
+            rejected(listOf(1), emptyList())
+            assertNull(repository.observeGroupSnapshot(id).first().group)
+            assertTrue(dao.getCharacterGroupLinksForCharacter(1).isEmpty())
+        } finally { db.close() }
+    }
+
+    @Test
     fun migrationKeepsLegacyRelationsAndImages() {
         val helper = FrameworkSQLiteOpenHelperFactory().create(
             SupportSQLiteOpenHelper.Configuration.builder(RuntimeEnvironment.getApplication())

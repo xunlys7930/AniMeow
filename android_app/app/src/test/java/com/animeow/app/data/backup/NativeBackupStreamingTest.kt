@@ -8,6 +8,9 @@ import com.animeow.app.data.local.AnimeCharacterEntity
 import com.animeow.app.data.local.AniMeowDatabase
 import com.animeow.app.data.local.CharacterRelationEntity
 import com.animeow.app.data.local.CharacterEntity
+import com.animeow.app.data.local.FollowImportReceipt
+import com.animeow.app.data.local.RoundAction
+import com.animeow.app.data.local.rewatch
 import com.animeow.app.data.maintenance.OrphanCoverCleaner
 import com.animeow.app.data.playback.PlaybackCheckpoint
 import com.animeow.app.data.playback.PlaybackHistory
@@ -18,6 +21,7 @@ import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.async
 import org.json.JSONObject
@@ -140,6 +144,48 @@ class NativeBackupStreamingTest {
         assertEquals(55, restored.watchedEpisodes)
     }
 
+    @Test fun gameAndAudioWithSameTitleRestoreIntoIndependentDatabaseWithoutMixingTimeOrSeries() = runBlocking {
+        val source = fixture.database
+        val game = com.animeow.app.data.games.GameEntity(title = "星夜", originalTitle = "Star Game",
+            platforms = "PC", tags = "剧情", playMinutes = 123)
+        val audio = com.animeow.app.data.audio.AudioWork(title = "星夜", originalTitle = "Star Audio",
+            workCode = "RJ123456", tags = "广播剧", listenedSeconds = 91)
+        source.gameDao().insert(game)
+        val audioId = source.audioWorkDao().insert(audio)
+        for ((kind, work) in listOf(
+            com.animeow.app.data.MediaSeriesKind.GAME to com.animeow.app.data.MediaSeriesWork(game.syncId, game.title, game.updatedAt),
+            com.animeow.app.data.MediaSeriesKind.AUDIO to com.animeow.app.data.MediaSeriesWork(audio.syncId, audio.title, audio.updatedAt),
+        )) {
+            com.animeow.app.data.MediaSeriesRepository(source, kind).save(null,
+                com.animeow.app.data.mediaSeriesMembersVersion(emptyList()), listOf(work), kind.label + "系列", listOf(work.syncId))
+        }
+        val archive = File(fixture.workDir, "separate-media.zip")
+        fixture.service.export(archive, includeFonts = false, includeCovers = false)
+        val target = Room.inMemoryDatabaseBuilder(fixture.context, AniMeowDatabase::class.java).allowMainThreadQueries().build()
+        try {
+            val service = NativeBackupService(fixture.context, target)
+            val prepared = service.prepareRestore(archive)
+            try { service.restore(prepared, NativeRestoreSelection(true, false, false)) }
+            finally { service.discard(prepared) }
+            val restoredGame = target.gameDao().all().single()
+            val restoredAudio = requireNotNull(target.audioWorkDao().get(audioId))
+            assertEquals(game.originalTitle, restoredGame.originalTitle)
+            assertEquals(game.platforms, restoredGame.platforms)
+            assertEquals(game.tags, restoredGame.tags)
+            assertEquals(123L, restoredGame.playMinutes)
+            assertEquals(audio.originalTitle, restoredAudio.originalTitle)
+            assertEquals(audio.workCode, restoredAudio.workCode)
+            assertEquals(audio.tags, restoredAudio.tags)
+            assertEquals(91L, restoredAudio.listenedSeconds)
+            assertEquals(restoredGame.syncId, target.mediaSeriesDao().members("GAME").single().workSyncId)
+            assertEquals(restoredAudio.syncId, target.mediaSeriesDao().members("AUDIO").single().workSyncId)
+            val stats = com.animeow.app.ui.statistics.calculateStatistics(target.libraryDao().getActiveAnimes(),
+                emptyList(), emptyList(), emptyList())
+            assertEquals(0, stats.totalAnime)
+            assertEquals(0L, stats.watchMinutes)
+        } finally { target.close() }
+    }
+
     @Test fun mixedSeriesAndRolesSurviveNativeReplaceRestore() = runBlocking {
         val dao = fixture.database.libraryDao()
         dao.insertSeriesItem(
@@ -168,6 +214,50 @@ class NativeBackupStreamingTest {
             listOf(com.animeow.app.data.local.SeriesLinkedMediaItem(kind = "GAME", workSyncId = "vn-sync", role = "原作")),
             com.animeow.app.data.local.parseSeriesLinkedMedia(dao.getSeries(91)!!.linkedMediaJson),
         )
+    }
+
+    @Test fun allSevenRestoreSelectionsLeaveUnselectedGroupsUntouched() = runBlocking {
+        val dao = fixture.database.libraryDao()
+        val preferences = com.animeow.app.data.preferences.TrackerPreferences(fixture.context)
+        val original = preferences.snapshot()
+        val cover = File(fixture.context.filesDir, "covers/native/selection.jpg")
+        cover.parentFile!!.mkdirs()
+        cover.writeText("备份封面")
+        val saved = AnimeEntity(id = 77, title = "备份作品", watchedEpisodes = 7, coverUrl = cover.toUri().toString())
+        val record = com.animeow.app.data.local.AnimeAnalysisRecordEntity(id = 31, analysis = "备份分析")
+        try {
+            dao.insertAnime(saved)
+            val character = dao.insertCharacter(CharacterEntity(name = "样本角色"))
+            val link = AnimeCharacterEntity(saved.id, character, voiceActor = "备份声优")
+            dao.insertAnimeCharacter(link)
+            dao.insertAnimeAnalysisRecord(record)
+            preferences.save(original.copy(cardTitleSizeSp = 21))
+            val file = File(fixture.workDir, "selection-matrix.zip")
+            assertEquals(1, fixture.service.export(file, includeFonts = false, includeCovers = true).coverCount)
+            for (mask in 1..7) {
+                val selection = NativeRestoreSelection(mask and 1 != 0, mask and 2 != 0, mask and 4 != 0)
+                cover.writeText("本地封面$mask")
+                dao.insertAnimeCharacter(link.copy(voiceActor = "本地声优$mask"))
+                dao.updateAnime(saved.copy(title = "本地作品$mask", watchedEpisodes = 20 + mask))
+                dao.clearAnimeAnalysisRecords()
+                dao.insertAnimeAnalysisRecord(record.copy(analysis = "本地分析$mask"))
+                preferences.save(original.copy(cardTitleSizeSp = 10 + mask))
+                val prepared = fixture.service.prepareRestore(file)
+                try { fixture.service.restore(prepared, selection) }
+                finally { fixture.service.discard(prepared) }
+                val work = requireNotNull(dao.getAnime(saved.id))
+                assertEquals("title $mask", if (selection.libraryAndCharacters) saved.title else "本地作品$mask", work.title)
+                assertEquals("episodes $mask", if (selection.libraryAndCharacters) 7 else 20 + mask, work.watchedEpisodes)
+                assertEquals("role $mask", if (selection.libraryAndCharacters) "备份声优" else "本地声优$mask",
+                    dao.getCharacterWorkLinks(listOf(character)).single().voiceActor)
+                val restoredCover = File(requireNotNull(android.net.Uri.parse(work.coverUrl).path))
+                assertEquals("cover $mask", if (selection.libraryAndCharacters) "备份封面" else "本地封面$mask",
+                    restoredCover.readText())
+                assertEquals("analysis $mask", if (selection.analysisHistory) record.analysis else "本地分析$mask",
+                    dao.observeAnimeAnalysisRecords().first().single().analysis)
+                assertEquals("settings $mask", if (selection.appearanceSettings) 21 else 10 + mask, preferences.snapshot().cardTitleSizeSp)
+            }
+        } finally { preferences.save(original) }
     }
 
     @Test fun personalizationControlsSurviveSettingsOnlyRestore() = runBlocking {
@@ -608,6 +698,84 @@ class NativeBackupStreamingTest {
         } finally { fixture.service.discard(prepared) }
     }
 
+    private fun withoutTable(backup: File, table: String): File {
+        val legacy = File(fixture.workDir, "before_$table.zip")
+        val data = readZipJson(backup, "database.json").apply { remove(table) }.toString()
+        val settings = readZipText(backup, "settings.json")
+        val profiles = readZipText(backup, "configuration_profiles.json")
+        ZipOutputStream(legacy.outputStream()).use { zip ->
+            zip.writeTextEntry("database.json", data)
+            zip.writeTextEntry("settings.json", settings)
+            zip.writeTextEntry("configuration_profiles.json", profiles)
+            zip.writeTextEntry("manifest.json", readZipJson(backup, "manifest.json")
+                .put("dataFingerprint", legacyFingerprintText(data, settings, profiles)).toString())
+        }
+        return legacy
+    }
+
+    private suspend fun restoreSnapshot(
+        file: File,
+        selection: NativeRestoreSelection = NativeRestoreSelection(analysisHistory = false, appearanceSettings = false),
+        strategy: NativeRestoreStrategy = NativeRestoreStrategy.REPLACE,
+    ) {
+        val prepared = fixture.service.prepareRestore(file)
+        try { fixture.service.restore(prepared, selection, strategy) }
+        finally { fixture.service.discard(prepared) }
+    }
+
+    @Test
+    fun legacyReplacementBlocksOnlyWhenItWouldEraseLocalRounds() = runBlocking {
+        val dao = fixture.database.libraryDao()
+        val backup = File(fixture.workDir, "empty.zip")
+        fixture.service.export(backup)
+        val legacy = withoutTable(backup, "rewatch_events")
+        val work = AnimeEntity(id = 71, title = "本地作品", createdAt = "2026-12-01", totalEpisodes = 1, watchedEpisodes = 1)
+        dao.insertAnime(work)
+        restoreSnapshot(legacy)
+        assertEquals(null, dao.getAnime(work.id))
+
+        dao.insertAnime(work)
+        val round = requireNotNull(fixture.database.rewatch(work.id, null, RoundAction.START))
+        val receipts = listOf(FollowImportReceipt(work.id, 1L, "local"))
+        dao.saveFollowReceipts(receipts)
+        val failure = runCatching { restoreSnapshot(legacy) }.exceptionOrNull()
+        assertTrue(failure is IllegalStateException && failure.message.orEmpty().contains("重看"))
+        assertEquals(listOf(round), dao.rewatchEvents(work.id))
+        assertEquals(receipts, dao.followReceipts())
+
+        restoreSnapshot(legacy, NativeRestoreSelection(libraryAndCharacters = false, analysisHistory = false))
+        restoreSnapshot(legacy, strategy = NativeRestoreStrategy.MERGE_KEEP_LOCAL)
+        assertEquals(listOf(round), dao.rewatchEvents(work.id))
+        assertEquals(receipts, dao.followReceipts())
+    }
+
+    @Test
+    fun explicitEmptyRoundsAndImportUndoAreReplacedOnlyOnCommit() = runBlocking {
+        val dao = fixture.database.libraryDao()
+        val work = AnimeEntity(id = 72, title = "导入作品", createdAt = "2026-12-01", totalEpisodes = 1, watchedEpisodes = 1)
+        dao.insertAnime(work)
+        val receipts = listOf(FollowImportReceipt(work.id, 1L, "local"))
+        dao.saveFollowReceipts(receipts)
+        val backup = File(fixture.workDir, "empty-rounds.zip")
+        fixture.service.export(backup)
+        assertEquals(0, readZipJson(backup, "database.json").getJSONArray("rewatch_events").length())
+        val round = requireNotNull(fixture.database.rewatch(work.id, null, RoundAction.START))
+        fixture.service.restoreCheckpoint = { stage ->
+            if (stage == NativeRestoreStage.DATABASE_REPLACED) error("模拟写入失败")
+        }
+        try {
+            val failure = runCatching { restoreSnapshot(backup) }.exceptionOrNull()
+            assertEquals("模拟写入失败", failure?.message)
+        } finally { fixture.service.restoreCheckpoint = {} }
+        assertEquals(listOf(round), dao.rewatchEvents(work.id))
+        assertEquals(receipts, dao.followReceipts())
+
+        restoreSnapshot(backup)
+        assertEquals(work.title, dao.getAnime(work.id)?.title)
+        assertTrue(dao.rewatchEvents(work.id).isEmpty())
+        assertTrue(dao.followReceipts().isEmpty())
+    }
+
     @Test
     fun gameBackupRoundTripAndOlderSnapshotsCannotEraseGames() = runBlocking {
         val db = fixture.database
@@ -622,17 +790,7 @@ class NativeBackupStreamingTest {
         finally { fixture.service.discard(prepared) }
         assertEquals(125L, db.gameDao().get(id)?.playMinutes)
         assertEquals("记录", db.gameDao().get(id)?.review)
-        val legacy = File(fixture.workDir, "before_games.zip")
-        val data = readZipJson(backup, "database.json").apply { remove("games") }.toString()
-        val settings = readZipText(backup, "settings.json")
-        val profiles = readZipText(backup, "configuration_profiles.json")
-        ZipOutputStream(legacy.outputStream()).use { zip ->
-            zip.writeTextEntry("database.json", data)
-            zip.writeTextEntry("settings.json", settings)
-            zip.writeTextEntry("configuration_profiles.json", profiles)
-            zip.writeTextEntry("manifest.json", readZipJson(backup, "manifest.json")
-                .put("dataFingerprint", legacyFingerprintText(data, settings, profiles)).toString())
-        }
+        val legacy = withoutTable(backup, "games")
         prepared = fixture.service.prepareRestore(legacy)
         try { fixture.service.restore(prepared, NativeRestoreSelection(), NativeRestoreStrategy.REPLACE) }
         finally { fixture.service.discard(prepared) }

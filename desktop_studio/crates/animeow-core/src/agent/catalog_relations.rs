@@ -319,6 +319,7 @@ fn seed_relations_hit_cache<'a>(relations: impl Iterator<Item = &'a RemoteSubjec
             continue;
         }
         hits.push(RemoteCatalogHit {
+            tags: Vec::new(),
             kind: rel.kind.clone(),
             external_source: "bangumi".into(),
             external_id: rel.subject_id.to_string(),
@@ -1322,6 +1323,7 @@ pub(super) fn expand_relations_job_create_args(
     let mut seed_hits = Vec::new();
     for m in &job.final_missing {
         seed_hits.push(RemoteCatalogHit {
+            tags: Vec::new(),
             kind: m.kind.clone(),
             external_source: "bangumi".into(),
             external_id: m.external_id.clone(),

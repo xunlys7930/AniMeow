@@ -156,6 +156,7 @@ export const VaultAndSyncTab = memo(function VaultAndSyncTab({
   const [showAllDiffRows, setShowAllDiffRows] = useState<boolean>(false)
   const [legacyReport, setLegacyReport] = useState<LegacyImportReport | null>(null)
   const [busyMessage, setBusyMessage] = useState<string | null>(null)
+  const [showWaitingBanner, setShowWaitingBanner] = useState(true)
   const [notice, setNotice] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const reconcilerSectionRef = useRef<HTMLElement | null>(null)
@@ -173,7 +174,8 @@ export const VaultAndSyncTab = memo(function VaultAndSyncTab({
     })
   }, [vaultRoots])
 
-  const runTask = async (label: string, fn: () => Promise<void>) => {
+  const runTask = async (label: string, fn: () => Promise<void>, showBanner = true) => {
+    setShowWaitingBanner(showBanner)
     setBusyMessage(label)
     setErrorMsg(null)
     try {
@@ -212,11 +214,16 @@ export const VaultAndSyncTab = memo(function VaultAndSyncTab({
     return next
   }
 
-  const inspectAndDiffZipPath = async (zipPath: string, sourceLabel: string) => {
+  const [guard,setGuard]=useState<{revision:string;fingerprint:string;owner:number|null}>()
+  const inspectAndDiffZipPath = async (zipPath: string, sourceLabel: string,owner:number|null=null) => {
+    setGuard(undefined);setInspectedZipPath(null);setInspectedSummary(null);setDiffEntries([])
+    const revision=await studioApi.backupRevision()
     const [summary, diffs] = await Promise.all([
       studioApi.inspectBackup(zipPath),
       studioApi.previewBackupDiff(zipPath)
     ])
+    if(summary.fingerprintMatches===false||revision!==await studioApi.backupRevision())throw Error('备份校验失败或本机资料已变化，请重新对比')
+    setGuard({revision,fingerprint:summary.dataFingerprint,owner})
     setInspectedZipPath(zipPath)
     setInspectedSourceLabel(sourceLabel)
     setInspectedSummary(summary)
@@ -266,7 +273,7 @@ export const VaultAndSyncTab = memo(function VaultAndSyncTab({
     strategy: 'MERGE_KEEP_LOCAL' | 'REPLACE',
     overrideDecisions?: Record<string, MergeItemDecision>
   ) => {
-    if (!inspectedZipPath) return
+    if (!inspectedZipPath||!guard) return
     if (strategy === 'REPLACE') {
       const ok = await dialog.confirm({
         title: '确认清空本机并全量替换为备份包？',
@@ -285,22 +292,9 @@ export const VaultAndSyncTab = memo(function VaultAndSyncTab({
         ? '正在按所选逐条决策执行安全合并...'
         : '正在创建回滚快照并执行全量覆盖替换...',
       async () => {
-        const res = await studioApi.restoreBackup(inspectedZipPath, strategy, decisionsToSend)
+        const res = await studioApi.restoreBackup(inspectedZipPath, strategy, guard, decisionsToSend)
+        setGuard(undefined);setInspectedZipPath(null);setInspectedSummary(null);setDiffEntries([]);setItemDecisions({})
         await onRefreshAll()
-        if (strategy === 'REPLACE') {
-          setDiffEntries([])
-          setItemDecisions({})
-        } else {
-          void studioApi
-            .previewBackupDiff(inspectedZipPath)
-            .then((updatedDiffs) => {
-              setDiffEntries(updatedDiffs)
-              setItemDecisions(buildInitialDecisions(updatedDiffs, defaultRestoreStrategy))
-            })
-            .catch((err) => {
-              console.warn('[VaultAndSyncTab] 恢复后后台刷新差异表失败:', err)
-            })
-        }
         setNotice(
           `恢复完成，已自动保存恢复前的备份。目前有 ${res.summary.animeCount} 部动画、${res.summary.bookCount} 本书籍、${res.summary.gameCount} 个游戏和 ${res.summary.audioCount} 部音声。`
         )
@@ -349,7 +343,7 @@ export const VaultAndSyncTab = memo(function VaultAndSyncTab({
   return (
     <div style={{ height: '100%', overflowY: 'auto', padding: 18, userSelect: 'text' }}>
       <div style={{ maxWidth: 1080, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 16 }}>
-        {busyMessage && <WaitingBanner message={busyMessage} />}
+        {busyMessage && showWaitingBanner && <WaitingBanner message={busyMessage} />}
         {!busyMessage && (notice || errorMsg) && (
           <div
             className="card-box"

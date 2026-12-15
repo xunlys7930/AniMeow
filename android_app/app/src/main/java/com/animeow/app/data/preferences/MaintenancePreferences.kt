@@ -33,6 +33,14 @@ class MaintenancePreferences(context: Context) {
 
     suspend fun snapshot(): MaintenanceSettings = settings.first()
 
+    suspend fun setAutoCheckUpdates(enabled: Boolean) {
+        dataStore.edit { it[Keys.AUTO_CHECK_UPDATES] = enabled }
+    }
+
+    suspend fun setIgnoredVersion(version: String) {
+        dataStore.edit { it[Keys.IGNORED_UPDATE_VERSION] = version.trim() }
+    }
+
     suspend fun save(settings: MaintenanceSettings) {
         dataStore.edit { values ->
             values[Keys.AUTO_CHECK_UPDATES] = settings.autoCheckUpdates

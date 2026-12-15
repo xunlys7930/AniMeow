@@ -90,8 +90,8 @@ fun CommunityFollowListScreen(
                 modifier = Modifier.padding(padding),
             )
             !state.followListSupported -> FollowListHint(
-                title = "当前服务器暂不支持关注列表",
-                body = "服务端升级后就能在这里查看关注与粉丝名单。",
+                title = "暂时无法查看关注与粉丝名单",
+                body = "请返回个人空间，稍后再试。现有关注关系不会改变。",
                 modifier = Modifier.padding(padding),
             )
             else -> Column(Modifier.fillMaxSize().padding(padding)) {

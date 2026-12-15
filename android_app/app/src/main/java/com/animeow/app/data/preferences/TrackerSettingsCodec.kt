@@ -17,6 +17,7 @@ internal object TrackerSettingsCodec {
         .put("showStandaloneBookshelf", value.showStandaloneBookshelf)
         .put("homeBottomScope", value.homeBottomScope.storageKey)
         .put("bentoCollectionLayout", value.bentoCollectionLayout.storageKey)
+        .put("layoutCardStyles", value.layoutCardStyles)
         .put("showContinueWatching", value.showContinueWatching)
         .put("showRecentAdded", value.showRecentAdded)
         .put("homeModuleOrder", value.homeModuleOrder.joinToString(",") { it.storageKey })
@@ -33,6 +34,7 @@ internal object TrackerSettingsCodec {
         .put("statusBadgeBackground", value.statusBadgeBackground.storageKey)
         .put("statusBadgeCustomColor", value.statusBadgeCustomColor)
         .put("showCoverRating", value.showCoverRating)
+        .put("showBangumiCardRating", value.showBangumiCardRating)
         .put("showCoverProgress", value.showCoverProgress)
         .put("showCoverSubjectType", value.showCoverSubjectType)
         .put("showCoverSeriesCount", value.showCoverSeriesCount)
@@ -43,12 +45,34 @@ internal object TrackerSettingsCodec {
         .put("infoTextOpacity", value.infoTextOpacity)
         .put("infoDarkBackgroundOpacity", value.infoDarkBackgroundOpacity)
         .put("infoLightBackgroundOpacity", value.infoLightBackgroundOpacity)
+        .put("cardSurfaceOpacity", value.cardSurfaceOpacity)
+        .put("statusFillOpacity", value.statusFillOpacity)
+        .put("ratingFillOpacity", value.ratingFillOpacity)
         .put("infoCornerDp", value.infoCornerDp)
         .put("coverCornerDp", value.coverCornerDp)
         .put("coverImageOpacity", value.coverImageOpacity)
         .put("coverSaturation", value.coverSaturation)
         .put("coverFitMode", value.coverFitMode.storageKey)
+        .put("cardGapDp", value.cardGapDp)
+        .put("cardTitleSizeSp", value.cardTitleSizeSp)
+        .put("cardTitleLines", value.cardTitleLines)
+        .put("cardTitleWeight", value.cardTitleWeight)
+        .put("visualStyles", CardStyles.normalize(value.visualStyles))
+        .put("visualOffsets", CardOffsets.normalize(value.visualOffsets))
         .put("coverProgressAlpha", value.coverProgressAlpha)
+        .put("detailTitleSizeSp", value.detailTitleSizeSp)
+        .put("detailTitleLines", value.detailTitleLines)
+        .put("detailTitleWeight", value.detailTitleWeight)
+        .put("detailCoverCornerDp", value.detailCoverCornerDp)
+        .put("detailCoverAspectRatio", value.detailCoverAspectRatio)
+        .put("detailProgressBarHeightDp", value.detailProgressBarHeightDp)
+        .put("seriesCoverStackStyle", value.seriesCoverStackStyle.storageKey)
+        .put("seriesCoverCornerDp", value.seriesCoverCornerDp)
+        .put("seriesCoverAspectRatio", value.seriesCoverAspectRatio)
+        .put("seriesTitleSizeSp", value.seriesTitleSizeSp)
+        .put("seriesTitleLines", value.seriesTitleLines)
+        .put("seriesQuickEditSizeDp", value.seriesQuickEditSizeDp)
+        .put("seriesQuickEditOpacity", value.seriesQuickEditOpacity)
 
     fun fromJson(json: JSONObject): TrackerSettings = TrackerSettings(
         hiddenHomeStatusIds = parseStatusIds(json.optString("hiddenHomeStatusIds")),
@@ -62,6 +86,7 @@ internal object TrackerSettingsCodec {
         groupSeriesOnHome = json.optBoolean("groupSeriesOnHome", true),
         showStandaloneBookshelf = json.optBoolean("showStandaloneBookshelf", true),
         homeBottomScope = HomeBottomScope.fromStorage(json.optString("homeBottomScope")),
+        layoutCardStyles = json.optString("layoutCardStyles"),
         bentoCollectionLayout = BentoCollectionLayout.fromStorage(json.optString("bentoCollectionLayout")),
         showContinueWatching = json.optBoolean("showContinueWatching", true),
         showRecentAdded = json.optBoolean("showRecentAdded", false),
@@ -79,6 +104,7 @@ internal object TrackerSettingsCodec {
         statusBadgeBackground = StatusBadgeBackground.fromStorage(json.optString("statusBadgeBackground")),
         statusBadgeCustomColor = json.optLong("statusBadgeCustomColor", 0xFF466B59),
         showCoverRating = json.optBoolean("showCoverRating", true),
+        showBangumiCardRating = json.optBoolean("showBangumiCardRating", false),
         showCoverProgress = json.optBoolean("showCoverProgress", true),
         showCoverSubjectType = json.optBoolean("showCoverSubjectType", false),
         showCoverSeriesCount = json.optBoolean("showCoverSeriesCount", true),
@@ -87,6 +113,9 @@ internal object TrackerSettingsCodec {
         infoScale = json.optDouble("infoScale", 1.0).toFloat(),
         infoOpacity = json.optDouble("infoOpacity", 0.88).toFloat(),
         infoTextOpacity = json.optDouble("infoTextOpacity", 1.0).toFloat(),
+        cardSurfaceOpacity = json.optDouble("cardSurfaceOpacity", 1.0).toFloat(),
+        statusFillOpacity = json.optDouble("statusFillOpacity", -1.0).toFloat(),
+        ratingFillOpacity = json.optDouble("ratingFillOpacity", -1.0).toFloat(),
         infoDarkBackgroundOpacity = json.optDouble(
             "infoDarkBackgroundOpacity",
             json.optDouble("infoOpacity", 0.88),
@@ -100,7 +129,26 @@ internal object TrackerSettingsCodec {
         coverImageOpacity = json.optDouble("coverImageOpacity", 1.0).toFloat(),
         coverSaturation = json.optDouble("coverSaturation", 1.0).toFloat(),
         coverFitMode = CoverFitMode.fromStorage(json.optString("coverFitMode")),
+        cardGapDp = json.optInt("cardGapDp", -1),
+        cardTitleSizeSp = json.optInt("cardTitleSizeSp", 0),
+        cardTitleLines = json.optInt("cardTitleLines", 0),
+        cardTitleWeight = json.optInt("cardTitleWeight", 0),
+        visualStyles = json.optString("visualStyles"),
+        visualOffsets = json.optString("visualOffsets"),
         coverProgressAlpha = json.optDouble("coverProgressAlpha", 0.55).toFloat(),
+        detailTitleSizeSp = json.optInt("detailTitleSizeSp", 0),
+        detailTitleLines = json.optInt("detailTitleLines", 0),
+        detailTitleWeight = json.optInt("detailTitleWeight", 0),
+        detailCoverCornerDp = json.optDouble("detailCoverCornerDp", -1.0).toFloat(),
+        detailCoverAspectRatio = json.optString("detailCoverAspectRatio", ""),
+        detailProgressBarHeightDp = json.optInt("detailProgressBarHeightDp", 0),
+        seriesCoverStackStyle = SeriesCoverStackStyle.fromStorage(json.optString("seriesCoverStackStyle")),
+        seriesCoverCornerDp = json.optDouble("seriesCoverCornerDp", -1.0).toFloat(),
+        seriesCoverAspectRatio = json.optString("seriesCoverAspectRatio", ""),
+        seriesTitleSizeSp = json.optInt("seriesTitleSizeSp", 0),
+        seriesTitleLines = json.optInt("seriesTitleLines", 0),
+        seriesQuickEditSizeDp = json.optInt("seriesQuickEditSizeDp", 26),
+        seriesQuickEditOpacity = json.optDouble("seriesQuickEditOpacity", 0.88).toFloat(),
     ).normalized()
 
 }

@@ -19,8 +19,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import com.animeow.app.data.agent.runtime.ActiveRunState
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
@@ -36,6 +41,23 @@ import com.animeow.app.data.media.PersistentRemoteImageInterceptor
 
 class AniMeowApplication : Application(), ImageLoaderFactory {
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    internal fun publishSavedMetadata(
+        saved: com.animeow.app.data.local.AnimeEntity,
+        remote: com.animeow.app.data.remote.RemoteAnime,
+        appliedCover: String?,
+    ) {
+        applicationScope.launch {
+            com.animeow.app.util.runCatchingCancellable {
+                if (saved.externalSource != remote.importSource || saved.externalId != remote.importId) return@runCatchingCancellable
+                com.animeow.app.data.remote.CatalogContributionWorker.enqueue(this@AniMeowApplication, remote)
+                if (!appliedCover.isNullOrBlank() && saved.coverUrl == appliedCover && remote.coverUrl == appliedCover &&
+                    com.animeow.app.data.preferences.TrackerPreferences(this@AniMeowApplication).snapshot().autoSyncNetworkCovers) {
+                    libraryRepository.syncCoverUrlToServer(saved.title, appliedCover)
+                }
+            }
+        }
+    }
     @Volatile
     var isInForeground: Boolean = false
         private set
@@ -124,6 +146,11 @@ class AniMeowApplication : Application(), ImageLoaderFactory {
         com.animeow.app.data.agent.runtime.AgentUiActionCoordinator()
     }
 
+    // The collection toolbar only needs a busy dot. Observing it must not initialize
+    // the agent database, credential store or orchestrator on the first UI frame.
+    private val agentRuns = MutableStateFlow<Map<Long, ActiveRunState>>(emptyMap())
+    internal val agentBusy = agentRuns.map { it.isNotEmpty() }.distinctUntilChanged()
+
     internal val agentRunManager: com.animeow.app.data.agent.runtime.AgentRunManager by lazy {
         com.animeow.app.data.agent.runtime.AgentRunManager(
             scope = applicationScope,
@@ -136,6 +163,7 @@ class AniMeowApplication : Application(), ImageLoaderFactory {
             appearancePreferences = appearancePreferences,
             trackerPreferences = trackerPreferences,
             uiActionCoordinator = agentUiActionCoordinator,
+            activeRunState = agentRuns,
         )
     }
 
@@ -185,19 +213,22 @@ class AniMeowApplication : Application(), ImageLoaderFactory {
             },
         )
         CrashRecoveryHandler.install(this)
-        com.animeow.app.data.announcements.AnnouncementNotifications.schedule(this, announcementRepository.state.value.notificationsEnabled)
-        applicationScope.launch {
+        applicationScope.launch(Dispatchers.IO) {
+            com.animeow.app.data.announcements.AnnouncementNotifications.schedule(this@AniMeowApplication, announcementRepository.state.value.notificationsEnabled)
+        }
+        applicationScope.launch(Dispatchers.IO) {
             val community = com.animeow.app.data.community.CommunityService(this@AniMeowApplication)
             community.loadSession()?.let { community.prefetchCachedAvatar(it) }
         }
         applicationScope.launch {
-            libraryRepository.observeAnimes().debounce(1_000L).collectLatest {
+            // updateAll checks for installed widgets before fetching a snapshot.
+            database.invalidationTracker.createFlow("animes").debounce(1_000L).collectLatest {
                 try { com.animeow.app.data.widget.TrackerWidget.updateAll(this@AniMeowApplication) }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { /* A launcher refresh must not interrupt library work. */ }
             }
         }
-        startCommunityStatisticsAutoSync()
+        applicationScope.launch { startCommunityStatisticsAutoSync() }
         applicationScope.launch {
             operationLog.recoverCrashes()
             try {
@@ -235,11 +266,11 @@ class AniMeowApplication : Application(), ImageLoaderFactory {
     }
 
     @OptIn(FlowPreview::class)
-    private fun startCommunityStatisticsAutoSync() {
+    private suspend fun startCommunityStatisticsAutoSync() {
         val community = com.animeow.app.data.community.CommunityService(this)
         if (!community.isConfigured) return
         val tracker = com.animeow.app.data.community.CommunityStatisticsAutoSyncTracker()
-        val libraryStatistics = combine(
+        suspend fun currentStatistics() = combine(
             combine(
                 libraryRepository.observeAnimes(),
                 libraryRepository.observeEpisodeDetailsWithDuration(),
@@ -260,41 +291,41 @@ class AniMeowApplication : Application(), ImageLoaderFactory {
                     episodeDetails = library.second,
                 )
             }
-        }
-        applicationScope.launch {
-            combine(
-                libraryStatistics,
-                com.animeow.app.data.cloud.CloudSessionSignals.sessionVersion,
-            ) { statistics, _ -> statistics }
-                .debounce(2_500L)
-                .collectLatest { statistics ->
-                    val session = community.loadSession()
-                    if (session == null) {
-                        tracker.reset()
-                        return@collectLatest
-                    }
-                    try {
-                        val profile = community.cachedProfile(session)
-                            ?: community.bootstrap(session).currentUser
-                            ?: return@collectLatest
-                        if (profile.userId != session.userId) return@collectLatest
-                        val selectedKeys = com.animeow.app.data.community.resolvedCommunityStatisticKeys(profile)
-                        val payload = com.animeow.app.data.community.normalizeCommunityStatisticPayload(
-                            statistics = statistics,
-                            selectedKeys = selectedKeys,
-                        )
-                        if (!tracker.needsSync(session, profile, payload)) return@collectLatest
-                        val updated = community.syncProfileStatistics(session, payload)
-                        if (community.loadSession()?.token == session.token) {
-                            tracker.markSynced(session, payload)
-                            com.animeow.app.data.community.resolvedCommunityStatisticKeys(updated)
-                        }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        // Quietly defer until the next library or session change when offline or rate-limited.
-                    }
+        }.first()
+        // Observe cheap invalidations only. Defer all six queries and aggregation until
+        // changes have settled and the account and profile have been checked.
+        combine(
+            database.invalidationTracker.createFlow("animes", "episode_details", "tags", "anime_tags", "watch_statuses", "watch_records"),
+            com.animeow.app.data.cloud.CloudSessionSignals.sessionVersion,
+        ) { _, _ -> Unit }
+            .debounce(2_500L)
+            .collectLatest {
+                val session = community.loadSession()
+                if (session == null) {
+                    tracker.reset()
+                    return@collectLatest
                 }
-        }
+                try {
+                    val profile = community.cachedProfile(session)
+                        ?: community.bootstrap(session).currentUser
+                        ?: return@collectLatest
+                    if (profile.userId != session.userId) return@collectLatest
+                    val selectedKeys = com.animeow.app.data.community.resolvedCommunityStatisticKeys(profile)
+                    val payload = com.animeow.app.data.community.normalizeCommunityStatisticPayload(
+                        statistics = currentStatistics(),
+                        selectedKeys = selectedKeys,
+                    )
+                    if (!tracker.needsSync(session, profile, payload)) return@collectLatest
+                    val updated = community.syncProfileStatistics(session, payload)
+                    if (community.loadSession()?.token == session.token) {
+                        tracker.markSynced(session, payload)
+                        com.animeow.app.data.community.resolvedCommunityStatisticKeys(updated)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Quietly defer until the next library or session change when offline or rate-limited.
+                }
+            }
     }
 }

@@ -3,7 +3,7 @@ package com.animeow.app.data.remote
 import org.json.JSONObject
 
 internal data class SeriesSourceWork(val id: String, val title: String, val type: Int, val relation: String, val cacheStale: Boolean = false) {
-    val subjectType: String? get() = when (type) { 1 -> "book"; 2 -> "anime"; else -> null }
+    val subjectType: String? get() = when (type) { 1 -> "book"; 2 -> "anime"; 6 -> "live_action"; else -> null }
     val typeLabel: String get() = when (type) { 1 -> "书籍"; 2 -> "动画"; 3 -> "音乐"; 4 -> "游戏"; 6 -> "真人影视"; else -> "其他类型" }
     val url: String get() = "https://bgm.tv/subject/$id"
 }

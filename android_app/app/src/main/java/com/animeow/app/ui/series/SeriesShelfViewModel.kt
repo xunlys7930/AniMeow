@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -96,25 +97,26 @@ class SeriesDetailViewModel(
     private val database = (application as AniMeowApplication).database
     private val discoveryRepository = (application as AniMeowApplication).discoveryRepository
     private val reminderScheduler = (application as AniMeowApplication).reminderScheduler
-    private val seriesId = checkNotNull(savedStateHandle.get<Long>("seriesId"))
+    val seriesId: Long = checkNotNull(savedStateHandle.get<Long>("seriesId"))
     private val preferences = SeriesPreferences(application)
     private val _selectedIds = MutableStateFlow<Set<Long>>(emptySet())
     val selectedIds: StateFlow<Set<Long>> = _selectedIds.asStateFlow()
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val messages = _messages.asSharedFlow()
-    private val batchMetadata = com.animeow.app.ui.tracker.BatchMetadataController(viewModelScope, repository, search = { anime, query ->
+    private val batchMetadata = com.animeow.app.ui.tracker.BatchMetadataController(viewModelScope, repository,
+        report = com.animeow.app.ui.tracker.BatchMetadataReport(application, seriesId), search = { anime, query ->
         discoveryRepository.searchMetadata(query, normalizeSubjectType(anime.subjectType), anime.externalSource, anime.externalId) { selectBestRemoteMetadataMatch(anime, it) != null }
     },
         onError = { getApplication<AniMeowApplication>().operationLog.recordError(it, "系列批量补全") },
-        onFinished = { succeeded -> _selectedIds.value = _selectedIds.value - succeeded })
+        onFinished = { succeeded -> _selectedIds.update { it - succeeded } })
     val batchMetadataState: StateFlow<BatchMetadataState> = batchMetadata.state
 
     val state: StateFlow<SeriesDetailState> = combine(
         combine(
             repository.observeSeries(),
             repository.observeAnimes(),
-            database.gameDao().observe(),
-            database.audioWorkDao().observe(),
+            database.gameDao().observe().onStart { emit(emptyList()) },
+            database.audioWorkDao().observe().onStart { emit(emptyList()) },
         ) { allSeries, animes, games, audioWorks ->
             val currentSeries = allSeries.firstOrNull { it.id == seriesId }
             val crossMedia = com.animeow.app.data.local.resolveSeriesLinkedCrossMedia(currentSeries?.linkedMediaJson, games, audioWorks)
@@ -131,11 +133,15 @@ class SeriesDetailViewModel(
                 seriesNames = allSeries.associate { it.id to it.name },
             )
         },
-        repository.observeTags(),
-        combine(repository.observeWatchStatuses(), com.animeow.app.data.preferences.TrackerPreferences(application).settings) { statuses, tracker ->
+        repository.observeTags().onStart { emit(emptyList()) },
+        combine(
+            repository.observeWatchStatuses().onStart { emit(emptyList()) },
+            com.animeow.app.data.preferences.TrackerPreferences(application).settings
+                .onStart { emit(com.animeow.app.data.preferences.TrackerSettings()) },
+        ) { statuses, tracker ->
             com.animeow.app.data.preferences.visibleWatchStatuses(statuses, tracker.hiddenActionStatusIds)
         },
-        preferences.observe(seriesId),
+        preferences.observe(seriesId).onStart { emit(SeriesDisplaySettings()) },
     ) { base, tags, statuses, displaySettings ->
         base.copy(
             tags = tags,
@@ -159,17 +165,11 @@ class SeriesDetailViewModel(
         sourceWorks.value = SeriesSourceState()
     }
 
-    internal fun searchSeriesWorks(query: String) = loadSourceWorks("搜索：${query.trim()}（动画与书籍各首批最多 24 项）") {
+    internal fun searchSeriesWorks(query: String) = loadSourceWorks("搜索：${query.trim()}（动画、书籍和真人影视各最多 24 项）") {
         val clean = query.trim()
         require(clean.isNotEmpty() && clean.length <= 200) { "请输入 1～200 字的作品名称或 Bangumi 编号" }
         val api = com.animeow.app.data.remote.BangumiService(context = getApplication())
-        val items = if (clean.matches(Regex("[1-9][0-9]{0,9}"))) {
-            listOfNotNull(api.seriesSubject(clean.toLong(), "anime"), api.seriesSubject(clean.toLong(), "book"))
-        } else {
-            api.search(clean, "anime") + api.search(clean, "book")
-        }
-        items.map { com.animeow.app.data.remote.SeriesSourceWork(it.importId, it.title,
-            if (it.subjectType == "book") 1 else 2, "", it.cacheStale) }
+        api.searchSeriesWorks(clean)
     }
 
     internal fun findSeriesRelations(anime: AnimeEntity) = loadSourceWorks("来源：${anime.title} 的 Bangumi 直接关联") {
@@ -302,13 +302,20 @@ class SeriesDetailViewModel(
         repository.updateStatuses(selected, status)
     }
 
+    suspend fun setPinned(ids: Set<Long>, pinned: Boolean): com.animeow.app.data.PinChange =
+        repository.setPinned(ids, pinned)
+
+    suspend fun restorePins(change: com.animeow.app.data.PinChange) =
+        repository.restorePins(change)
+
     suspend fun updateTagsForSelected(
         tagIds: Set<Long>,
         remove: Boolean,
         newTags: List<com.animeow.app.data.BatchTagDraft>,
+        targets: Set<Long> = _selectedIds.value,
     ) {
-        repository.updateTagsForAnimes(_selectedIds.value, tagIds, remove, newTags)
-        clearSelection()
+        repository.updateTagsForAnimes(targets, tagIds, remove, newTags)
+        _selectedIds.update { it - targets }
     }
 
     fun removeSelectedFromSeries() = withSelection("已移出系列") { selected ->
@@ -319,7 +326,9 @@ class SeriesDetailViewModel(
         repository.deleteAnimes(selected).forEach(::cancelReminderSafely)
     }
 
-    fun startBatchMetadataMatch(options: BatchMetadataOptions) = batchMetadata.startBatchMetadataMatch(options, _selectedIds.value)
+    fun startBatchMetadataMatch(options: BatchMetadataOptions, targets: Set<Long> = _selectedIds.value) =
+        batchMetadata.startBatchMetadataMatch(options, targets)
+    internal suspend fun previousMetadataReport() = batchMetadata.previousReport()
     fun retryBatchMetadataMatch() = batchMetadata.retryBatchMetadataMatch()
     fun skipCurrentMetadataMatch() = batchMetadata.skipCurrentMetadataMatch()
     fun cancelBatchMetadataMatch() = batchMetadata.cancelBatchMetadataMatch()

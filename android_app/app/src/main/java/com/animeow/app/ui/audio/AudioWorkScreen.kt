@@ -1,5 +1,6 @@
 package com.animeow.app.ui.audio
 
+import com.animeow.app.ui.theme.LocalContentDensity
 import com.animeow.app.ui.navigation.PageAction
 import com.animeow.app.ui.navigation.PageActionRequests
 import com.animeow.app.ui.navigation.HandlePageAction
@@ -19,6 +20,20 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.animeow.app.data.preferences.AudioSortOption
+import com.animeow.app.data.preferences.CollectionFilterConditions
+import com.animeow.app.data.preferences.CardStyles
+import com.animeow.app.data.preferences.TrackerPreferences
+import com.animeow.app.data.preferences.TrackerSettings
+import com.animeow.app.ui.visual.LocalCardSubject
+import com.animeow.app.ui.visual.LocalFieldStyles
+import com.animeow.app.ui.visual.LocalPositions
+import com.animeow.app.ui.visual.LocalVisual
+import com.animeow.app.ui.visual.Part
+import com.animeow.app.ui.visual.Positions
+import com.animeow.app.ui.visual.VisualScroll
+import com.animeow.app.ui.visual.visual
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
@@ -43,14 +58,6 @@ import com.animeow.app.ui.components.motionExpandIn
 import com.animeow.app.ui.components.motionFadeThroughSpec
 import com.animeow.app.ui.components.motionShrinkOut
 import com.animeow.app.ui.theme.LocalMotionLevel
-
-enum class AudioSortOption(val label: String) {
-    RECENT("最近更新"),
-    RATING("我的评分"),
-    RELEASE_DATE("发行日期"),
-    LISTENED("已听时长"),
-    TITLE("作品名称"),
-}
 
 class AudioWorkViewModel(application: Application) : AndroidViewModel(application) {
     internal val seriesRepository = com.animeow.app.data.MediaSeriesRepository((application as AniMeowApplication).database, com.animeow.app.data.MediaSeriesKind.AUDIO)
@@ -98,6 +105,14 @@ class AudioWorkViewModel(application: Application) : AndroidViewModel(applicatio
 fun AudioWorkScreen(modifier: Modifier = Modifier, pageActions: PageActionRequests? = null,
     onSeriesOpen: (Long) -> Unit = {},
     viewModel: AudioWorkViewModel = viewModel(), initialWorkId: Long = 0L) {
+    val pageDensity = LocalContentDensity.current
+    val visual = LocalVisual.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val trackerPrefs = remember(context) { TrackerPreferences(context) }
+    val savedTracker by trackerPrefs.settings.collectAsStateWithLifecycle(initialValue = TrackerSettings())
+    val activeTracker = visual?.draft?.tracker ?: savedTracker
+    val audioPositions = remember(activeTracker.visualOffsets) { Positions("audio", activeTracker.visualOffsets) }
+    val audioStyles = remember(activeTracker.visualStyles) { CardStyles.decode(activeTracker.visualStyles) }
     val works by viewModel.works.collectAsStateWithLifecycle()
     val allSeries by viewModel.allSeries.collectAsStateWithLifecycle()
     val selected by viewModel.selected.collectAsStateWithLifecycle()
@@ -109,6 +124,7 @@ fun AudioWorkScreen(modifier: Modifier = Modifier, pageActions: PageActionReques
     var tagFilter by rememberSaveable { mutableStateOf<String?>(null) }
     var viewingId by rememberSaveable(initialWorkId) { mutableStateOf(initialWorkId.takeIf { it > 0L }) }
     var showSortMenu by remember { mutableStateOf(false) }
+    var showTags by rememberSaveable { mutableStateOf(false) }
     var series by rememberSaveable { mutableStateOf(false) }
     val searchFocus = remember { androidx.compose.ui.focus.FocusRequester() }
     val snackbar = remember { SnackbarHostState() }
@@ -126,21 +142,53 @@ fun AudioWorkScreen(modifier: Modifier = Modifier, pageActions: PageActionReques
         else if (viewModel.progressUndo.value == change) viewModel.progressUndo.value = null
     } }
     val results = remember(works, query, status, tagFilter, sort) {
+        val keyword = query.trim()
         val filtered = works.orEmpty().filter { work ->
-            val workTags = work.tags.split(',', '，').map(String::trim).filter(String::isNotEmpty)
             (status == "全部" || work.status == status) &&
-                (tagFilter == null || tagFilter in workTags) &&
-                listOf(work.title, work.originalTitle, work.workCode, work.voiceActors, work.circle, work.tags, work.category)
-                    .any { it.contains(query.trim(), ignoreCase = true) }
+                (tagFilter == null || work.tags.split(',', '，').any { it.trim() == tagFilter }) &&
+                (keyword.isEmpty() || listOf(work.title, work.originalTitle, work.workCode, work.voiceActors, work.circle, work.tags, work.category)
+                    .any { it.contains(keyword, ignoreCase = true) })
         }
+        // The DAO already returns newest first, with the work ID breaking ties.
         when (sort) {
-            AudioSortOption.RECENT -> filtered.sortedWith(compareByDescending<AudioWork> { it.updatedAt }.thenByDescending { it.id })
-            AudioSortOption.RATING -> filtered.sortedWith(compareByDescending<AudioWork> { it.rating }.thenByDescending { it.updatedAt })
-            AudioSortOption.RELEASE_DATE -> filtered.sortedWith(compareByDescending<AudioWork> { it.releaseDate }.thenByDescending { it.updatedAt })
-            AudioSortOption.LISTENED -> filtered.sortedWith(compareByDescending<AudioWork> { it.listenedSeconds }.thenByDescending { it.updatedAt })
+            AudioSortOption.RECENT -> filtered
+            AudioSortOption.RATING -> filtered.sortedByDescending { it.rating }
+            AudioSortOption.RELEASE_DATE -> filtered.sortedByDescending { it.releaseDate }
+            AudioSortOption.LISTENED -> filtered.sortedByDescending { it.listenedSeconds }
             AudioSortOption.TITLE -> filtered.sortedWith(compareBy<AudioWork> { it.title }.thenByDescending { it.id })
         }
     }
+    if (showTags) {
+        var tagQuery by rememberSaveable { mutableStateOf("") }
+        val matches = remember(allTags, tagQuery) { allTags.filter { it.contains(tagQuery.trim(), ignoreCase = true) } }
+        AlertDialog(
+            onDismissRequest = { showTags = false },
+            modifier = Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(horizontal = 20.dp),
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+            title = { Text("音声标签") },
+            text = {
+                Column {
+                    OutlinedTextField(tagQuery, { tagQuery = it }, singleLine = true,
+                        label = { Text("搜索标签") }, modifier = Modifier.fillMaxWidth())
+                    if (matches.isEmpty()) Text("没有匹配的标签", modifier = Modifier.padding(vertical = 12.dp))
+                    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 280.dp)) {
+                        items(matches, key = { it }) { tag ->
+                            TextButton(onClick = { tagFilter = tag; showTags = false }, modifier = Modifier.fillMaxWidth()) {
+                                Text(tag, Modifier.weight(1f))
+                                if (tag == tagFilter) Text("已选")
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showTags = false }) { Text("关闭") } },
+        )
+    }
+    CompositionLocalProvider(
+        LocalPositions provides audioPositions,
+        LocalFieldStyles provides audioStyles,
+        LocalCardSubject provides "audio",
+    ) {
     Box(modifier) {
         Column(Modifier.fillMaxSize()) {
             com.animeow.app.ui.components.BrowseSearchField(
@@ -165,9 +213,13 @@ fun AudioWorkScreen(modifier: Modifier = Modifier, pageActions: PageActionReques
                 },
             )
             com.animeow.app.ui.components.CollectionFilterPlans("audio",
-                com.animeow.app.data.preferences.CollectionFilterConditions(query = query, status = status),
-                emptyList(), listOf("全部") + audioStatuses, !busy) { saved ->
-                query = saved.query; status = saved.status; null
+                CollectionFilterConditions(query = query, status = status, tags = listOfNotNull(tagFilter), sort = sort.storageKey),
+                allTags, listOf("全部") + audioStatuses, !busy && works != null) { saved ->
+                query = saved.query
+                status = saved.status
+                tagFilter = saved.tags.singleOrNull()
+                sort = AudioSortOption.fromStorage(saved.sort)
+                null
             }
             Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 (listOf("全部") + audioStatuses).forEach { value -> FilterChip(status == value, { status = value }, label = { Text(value) }) }
@@ -203,7 +255,10 @@ fun AudioWorkScreen(modifier: Modifier = Modifier, pageActions: PageActionReques
                             label = { Text("标签：$tagFilter ×") },
                         )
                     }
-                    allTags.filter { it != tagFilter }.take(12).forEach { tag ->
+                    if (allTags.size > 12) {
+                        AssistChip(onClick = { showTags = true }, label = { Text("全部标签") })
+                    }
+                    allTags.asSequence().filter { it != tagFilter }.take(12).forEach { tag ->
                         FilterChip(
                             selected = false,
                             onClick = { tagFilter = tag },
@@ -247,11 +302,18 @@ fun AudioWorkScreen(modifier: Modifier = Modifier, pageActions: PageActionReques
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(
-                                if (mode == "empty-library") "可手动添加作品资料，或通过编号补全信息。" else "试试其他关键词或切换收听状态。",
+                                if (mode == "empty-library") "可手动添加作品资料，或通过编号补全信息。" else "试试其他关键词、标签或收听状态。",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                             )
+                            if (mode == "empty-filter") {
+                                TextButton(onClick = {
+                                    query = ""
+                                    status = "全部"
+                                    tagFilter = null
+                                }) { Text("清除筛选") }
+                            }
                             if (mode == "empty-library") {
                                 Button(onClick = { viewModel.selected.value = AudioWork() }, enabled = !busy) {
                                     com.animeow.app.ui.icons.AppIcon(com.animeow.app.ui.icons.AppIcons.Add, null, Modifier.padding(end = 6.dp).size(18.dp))
@@ -260,34 +322,48 @@ fun AudioWorkScreen(modifier: Modifier = Modifier, pageActions: PageActionReques
                             }
                         }
                     }
-                    else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp,
-                        bottom = maxOf(100.dp, floatingInset + 24.dp)),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    else -> {
+                        val listState = rememberLazyListState()
+                        VisualScroll(listState)
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(
+                                start = 16.dp * pageDensity.scale,
+                                end = 16.dp * pageDensity.scale,
+                                top = 8.dp,
+                                bottom = maxOf(100.dp, floatingInset + 72.dp),
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(12.dp * pageDensity.scale),
+                        ) {
                         items(results, key = { it.id }) { work ->
                             ElevatedCard(
                                 Modifier
                                     .fillMaxWidth()
+                                    .visual(Part.CARD)
                                     .then(motionAnimateItem())
                                     .motionAnimateContentSize()
                                     .clip(CardDefaults.elevatedShape)
                                     .animatedPressClick(enabled = !busy) { viewingId = work.id },
                             ) {
-                                Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    AudioCover(work.coverUrl, Modifier.size(80.dp, 64.dp))
+                                Row(Modifier.padding(12.dp * pageDensity.scale), horizontalArrangement = Arrangement.spacedBy(12.dp * pageDensity.scale)) {
+                                    AudioCover(work.coverUrl, Modifier.size(80.dp * pageDensity.itemScale, 64.dp * pageDensity.itemScale).visual(Part.COVER))
                                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Text(work.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        Text(work.title, modifier = Modifier.visual(Part.TITLE), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                         if (work.originalTitle.isNotBlank() && work.originalTitle != work.title) Text(work.originalTitle,
                                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                        Text("${work.category} · ${work.status}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                        Text("${work.category} · ${work.status}", modifier = Modifier.visual(Part.STATUS), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                                         if (work.voiceActors.isNotBlank() || work.circle.isNotBlank()) Text(listOf(work.voiceActors, work.circle).filter(String::isNotBlank).joinToString(" · "),
                                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
                                         Text("已听 ${audioTime(work.listenedSeconds)}" + if (work.durationSeconds > 0) " / ${audioTime(work.durationSeconds)}" else " · 总时长未填写",
+                                            modifier = Modifier.visual(Part.PROGRESS),
                                             style = MaterialTheme.typography.bodySmall)
-                                        if (work.rating > 0) Text("我的评分 ${work.rating}/10", style = MaterialTheme.typography.labelMedium)
+                                        if (work.rating > 0) Text("我的评分 ${work.rating}/10", modifier = Modifier.visual(Part.RATING), style = MaterialTheme.typography.labelMedium)
                                     }
                                 }
                                 AudioQuickProgressActions(work, busy, { viewModel.recordProgress(work, false) }, { viewModel.recordProgress(work, true) })
                             }
+                        }
                         }
                     }
                 }
@@ -300,6 +376,7 @@ fun AudioWorkScreen(modifier: Modifier = Modifier, pageActions: PageActionReques
                 .navigationBarsPadding()
                 .padding(bottom = floatingInset),
         )
+    }
     }
     val viewingWork = remember(works, viewingId) { works.orEmpty().firstOrNull { it.id == viewingId } }
     if (viewingWork != null && selected == null) {

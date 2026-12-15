@@ -47,13 +47,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil.compose.AsyncImage
+import com.animeow.app.ui.components.AniMeowCoverImage
 import com.animeow.app.data.broadcastWeekdayLabel
 import com.animeow.app.data.hasActiveBroadcast
 import com.animeow.app.data.local.AnimeEntity
@@ -179,7 +178,7 @@ fun BroadcastScheduleSheet(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
-                                    ScheduleCover(remote.coverUrl)
+                                    if (calendar.displaySettings.showCovers) ScheduleCover(remote.coverUrl)
                                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                                         Text(remote.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                         Text(
@@ -223,7 +222,7 @@ fun BroadcastScheduleSheet(
                                 .clickable { onDismiss(); onAnimeClick(anime.id) }.padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            ScheduleCover(anime.coverUrl)
+                            if (calendar.displaySettings.showCovers) ScheduleCover(anime.coverUrl)
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                                 Text(anime.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 Text("每${broadcastWeekdayLabel(anime.broadcastDay)} · ${anime.broadcastTime ?: "时间待定"}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
@@ -261,7 +260,7 @@ private fun ScheduleCover(url: String?) {
                 tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
             )
         } else {
-            AsyncImage(url, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            AniMeowCoverImage(url, contentDescription = null, modifier = Modifier.fillMaxSize(), showPlaceholderLabel = false)
         }
     }
 }

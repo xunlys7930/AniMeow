@@ -112,7 +112,7 @@ internal fun ImageSearchContent(
                         Text("正在寻找这一帧…", style = MaterialTheme.typography.titleMedium)
                         LinearProgressIndicator(Modifier.fillMaxWidth())
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("匹配作品、集数与时间点", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                            Text("先核对候选作品、集号与时间点，确认添加后才写入收藏", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                             TextButton(onClick = onCancel) { Text("取消") }
                         }

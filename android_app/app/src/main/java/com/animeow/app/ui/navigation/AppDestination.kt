@@ -1,6 +1,9 @@
 package com.animeow.app.ui.navigation
 
 import com.animeow.app.ui.icons.AppIcons
+import com.animeow.app.ui.theme.AppearanceSettings
+import com.animeow.app.ui.theme.isNavigationDestinationVisible
+import com.animeow.app.ui.theme.parseNavigationOrder
 
 import com.animeow.app.ui.icons.IconGlyph
 
@@ -52,4 +55,25 @@ enum class AppDestination(
         icon = AppIcons.Profile,
         selectedIcon = AppIcons.Profile.selected(),
     ),
+}
+
+internal fun AppearanceSettings.orderedDestinations(): List<AppDestination> {
+    val byRoute = AppDestination.entries.associateBy { it.route }
+    return parseNavigationOrder(navigationOrder.joinToString(",")).mapNotNull(byRoute::get)
+}
+
+internal fun AppearanceSettings.mainDestinations() = orderedDestinations().filter { isNavigationDestinationVisible(it.route) }
+
+internal fun AppearanceSettings.launchDestination(): String {
+    val destinations = mainDestinations()
+    return destinations.firstOrNull { it.route == startDestination }?.route
+        ?: destinations.firstOrNull()?.route ?: AppDestination.TRACKER.route
+}
+
+internal fun shouldSwitchMainPage(
+    horizontal: Float, vertical: Float, durationMillis: Long, blocked: Boolean,
+): Boolean {
+    if (blocked || kotlin.math.abs(horizontal) <= kotlin.math.abs(vertical) * 1.2f) return false
+    val distance = kotlin.math.abs(horizontal)
+    return distance >= 64f || (distance >= 24f && distance * 1000 / durationMillis.coerceAtLeast(1L) >= 720f)
 }

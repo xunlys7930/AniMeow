@@ -14,6 +14,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AgentAppearanceTest {
+    @Test fun wallpaperAndChromeFollowAppUnlessAnAssistantPaletteIsSelected() {
+        val host = AgentPageColors(Color.Transparent, Color.Red)
+        for (style in AgentVisualStyle.entries) {
+            val tokens = agentVisualPalette(style, darkColorScheme(), false, false, false)
+            val local = AgentPageColors(tokens.colors.background, tokens.colors.surface)
+            assertEquals(if (style == AgentVisualStyle.FOLLOW_APP) host else local, tokens.pageColors(host))
+            assertEquals(local, tokens.pageColors(null))
+        }
+    }
+
     @Test
     fun oldOrUnknownStyleUsesDefaults() {
         assertEquals(AgentAppearance(), AgentAppearance.read(mutablePreferencesOf()))

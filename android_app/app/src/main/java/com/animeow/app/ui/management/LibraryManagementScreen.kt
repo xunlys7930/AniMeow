@@ -319,8 +319,16 @@ fun LibraryManagementScreen(
     }
 
     deleteRequest?.let { request ->
+        val plans by viewModel.filterPlans.collectAsStateWithLifecycle(initialValue = emptyList())
+        val affected = plans.filter { plan ->
+            plan.module == "library" && when (request.section) {
+                ManagementSection.STATUS -> plan.conditions.status == request.name
+                ManagementSection.TAG -> request.name in plan.conditions.tags
+                else -> false
+            }
+        }
         ManagementDeleteDialog(
-            request = request,
+            plans = affected.map { it.name },            request = request,
             statuses = statuses,
             busy = busy,
             onDelete = { replacementStatusId ->
@@ -460,12 +468,15 @@ private fun ManagementEditorDialog(
 
 @Composable
 private fun ManagementDeleteDialog(
+    plans: List<String>,
     request: DeleteRequest,
     statuses: List<WatchStatusEntity>,
     busy: Boolean,
     onDelete: (Long?) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val warning = if (plans.isEmpty()) "" else
+        "\n${plans.size} 个筛选方案需要重新设置条件（${plans.take(3).joinToString("、")}${if (plans.size > 3) "等" else ""}）。"
     val needsMigration = request.section == ManagementSection.STATUS && request.count > 0
     val alternatives = statuses.filterNot { it.id == request.id }
     var replacementStatusId by remember(request.id) { mutableStateOf<Long?>(null) }
@@ -479,7 +490,7 @@ private fun ManagementDeleteDialog(
                 needsMigration -> {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
-                            "“${request.name}”仍被 ${request.count} 部作品使用（含回收站）。请选择迁移目标，作品不会丢失。",
+                            "“${request.name}”仍被 ${request.count} 部作品使用（含回收站）。请选择迁移目标。原置顶标记保留，显示范围可能变化。$warning",
                         )
                         if (alternatives.isEmpty()) {
                             Text(
@@ -514,8 +525,8 @@ private fun ManagementDeleteDialog(
                         }
                     }
                 }
-                request.section == ManagementSection.STATUS -> Text("没有作品使用“${request.name}”，可安全删除。")
-                request.section == ManagementSection.TAG -> Text("作品本身不会删除，只移除这个标签关联。")
+                request.section == ManagementSection.STATUS -> Text("没有作品使用“${request.name}”。$warning")
+                request.section == ManagementSection.TAG -> Text("移除“${request.name}”的关联，涉及 ${request.count} 部在库作品。作品和置顶标记保留。$warning")
                 else -> Text("系列内作品会保留，并变为无系列。")
             }
         },

@@ -63,6 +63,7 @@ class QuickAddHostUiTest {
         compose.onNodeWithText("快速添加").assertDoesNotExist()
         compose.runOnIdle { assertTrue(nav.popBackStack()) }
         compose.onNodeWithText("快速添加").assertIsDisplayed()
+        compose.onNodeWithText("书籍").performScrollTo().performClick()
         compose.onNodeWithText("创建书籍").performScrollTo().performClick()
         compose.onNodeWithText("合成编辑器").assertIsDisplayed()
         assertEquals(listOf(BOOK_EDITOR_ROUTE), navigations)
@@ -88,6 +89,93 @@ class QuickAddHostUiTest {
         compose.onNodeWithText("快速添加").assertDoesNotExist()
     }
 
+    @Test fun bookQuickAddUsesBookSearchAndSources() = checkCategory("book", "搜索书籍资料")
+    @Test fun animeQuickAddUsesAnimeSearchAndSources() = checkCategory("anime", "搜索动画")
+
+    private fun checkCategory(type: String, title: String) {
+        val requests = PageActionRequests(AppDestination.TRACKER, SavedStateHandle())
+        val routes = mutableListOf<String>()
+        compose.setContent { MaterialTheme { QuickAddHost(requests, type) { routes += it } } }
+        compose.runOnIdle { requests.request(PageAction.QUICK_ADD) }
+        if (type == "book") {
+            compose.onNodeWithText("以图搜番").assertDoesNotExist()
+            compose.onNodeWithText("获取小说").assertIsDisplayed()
+        } else compose.onNodeWithText("获取小说").assertDoesNotExist()
+        compose.onNodeWithText(title).performClick()
+        compose.waitForIdle()
+        compose.runOnIdle { requests.request(PageAction.QUICK_ADD) }
+        compose.onNodeWithText("从其他地方导入").performScrollTo().performClick()
+        compose.onNodeWithText("导入 Bangumi 公开收藏").assertDoesNotExist()
+        compose.onNodeWithText("从 Bangumi 补齐收藏").performScrollTo().performClick()
+        assertEquals(listOf("search/global?scope=$type", "data/bangumi-add?kind=$type"), routes)
+    }
+
+    @Test fun filmQuickAddUsesFilmSearchAndEditor() {
+        val requests = PageActionRequests(AppDestination.TRACKER, SavedStateHandle())
+        val routes = mutableListOf<String>()
+        compose.setContent { MaterialTheme { QuickAddHost(requests, "live_action") { routes += it } } }
+        compose.runOnIdle { requests.request(PageAction.QUICK_ADD) }
+        compose.onNodeWithText("以图搜番").assertDoesNotExist()
+        compose.onNodeWithText("搜索真人影视").performClick()
+        compose.waitForIdle()
+        compose.runOnIdle { requests.request(PageAction.QUICK_ADD) }
+        compose.onNodeWithText("手动创建真人影视").performClick()
+        assertEquals(listOf("search/global?scope=live_action", "anime/edit?animeId=-1&subjectType=live_action"), routes)
+    }
+
+    @Test @Config(qualifiers = "w320dp-h710dp-xhdpi")
+    fun fourCategoriesAt320dp() = checkQuickAddSizes(320)
+
+    @Test @Config(qualifiers = "w360dp-h800dp-xhdpi")
+    fun fourCategoriesAt360dp() = checkQuickAddSizes(360)
+
+    @Test @Config(qualifiers = "w411dp-h891dp-xhdpi")
+    fun fourCategoriesAt411dp() = checkQuickAddSizes(411)
+
+    private fun checkQuickAddSizes(width: Int) {
+        val requests = PageActionRequests(AppDestination.TRACKER, SavedStateHandle())
+        val routes = mutableListOf<String>()
+        var type by mutableStateOf("all")
+        var scale by mutableFloatStateOf(1f)
+        compose.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, scale)) {
+                    key(type, scale) { QuickAddHost(requests, type) { routes.add(it) } }
+                }
+            }
+        }
+        for (size in listOf(1f, 1.3f, 1.5f)) {
+            for ((category, search) in listOf("all" to "搜作品加入收藏", "anime" to "搜索动画",
+                "book" to "搜索书籍资料", "live_action" to "搜索真人影视")) {
+                val label = "$width dp / $size / $category"
+                compose.runOnIdle {
+                    type = category
+                    scale = size
+                    requests.request(PageAction.QUICK_ADD)
+                }
+                compose.onNodeWithText(search).assertIsDisplayed().performClick()
+                compose.waitForIdle()
+                val scope = if (category == "all") "online" else category
+                assertEquals(label, listOf("search/global?scope=$scope"), routes)
+                routes.clear()
+                compose.runOnIdle { requests.request(PageAction.QUICK_ADD) }
+                val imports = compose.onNodeWithText("从其他地方导入")
+                if (width == 360 && size == 1f) imports.assertIsDisplayed()
+                imports.performScrollTo().performClick()
+                val last = if (category == "all") "导入 Excel / CSV" else "从 Bangumi 补齐收藏"
+                compose.onNodeWithText(last).performScrollTo().assertIsDisplayed()
+                compose.onNodeWithText("返回").performScrollTo().performClick()
+                compose.onNodeWithText("从其他地方导入").assertIsDisplayed().performClick()
+                compose.onNodeWithText(last).performScrollTo().performClick()
+                compose.waitForIdle()
+                val expected = if (category == "all") SPREADSHEET_TRANSFER_ROUTE else "data/bangumi-add?kind=$category"
+                assertEquals(label, listOf(expected), routes)
+                assertFalse(label, requests.isPending(PageAction.QUICK_ADD))
+                routes.clear()
+            }
+        }
+    }
+
     @Test fun theLastRouteCanBeReachedWithLargeText() = largeTextScene(false)
 
     @Test @Config(qualifiers = "w800dp-h375dp-land-xhdpi")
@@ -104,6 +192,7 @@ class QuickAddHostUiTest {
         compose.runOnIdle { requests.request(PageAction.QUICK_ADD) }
         compose.onNodeWithText("快速添加").assertIsDisplayed()
         draw(if (dark) "quick-add-dark-landscape-large-top" else "quick-add-light-large-top")
+        compose.onNodeWithText("从其他地方导入").performScrollTo().performClick()
         compose.onNodeWithText("导入 Excel / CSV").performScrollTo().assertIsDisplayed()
         draw(if (dark) "quick-add-dark-landscape-large-bottom" else "quick-add-light-large-bottom")
         compose.onNodeWithText("导入 Excel / CSV").performClick()

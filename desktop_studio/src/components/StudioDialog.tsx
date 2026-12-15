@@ -5,7 +5,7 @@ export type DialogTone = 'danger' | 'warning' | 'info'
 export interface ConfirmDialogOptions {
   title: string
   message: string
-  detail?: string
+  detail?: React.ReactNode
   confirmText?: string
   cancelText?: string
   tone?: DialogTone
@@ -28,7 +28,7 @@ interface ActiveDialogState {
   kind: 'confirm' | 'alert'
   title: string
   message: string
-  detail?: string
+  detail?: React.ReactNode
   confirmText: string
   cancelText: string
   tone: DialogTone

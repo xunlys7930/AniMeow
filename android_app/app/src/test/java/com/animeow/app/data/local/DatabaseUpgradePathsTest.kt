@@ -24,7 +24,7 @@ class DatabaseUpgradePathsTest {
     @Test fun everyTrackedHistoricalVersionUpgradesWithPersonalDataAndRelations() = runBlocking {
         val baseline = requireNotNull(javaClass.getResourceAsStream("/v8.sql")).bufferedReader().use { it.readText() }
             .lineSequence().filterNot { it.startsWith("--") }.joinToString("\n").split(';').filter { it.isNotBlank() }
-        for (version in 8..28) {
+        for (version in 8..30) {
             val name = "upgrade-$version-${UUID.randomUUID()}.db"
             val helper = FrameworkSQLiteOpenHelperFactory().create(SupportSQLiteOpenHelper.Configuration.builder(context)
                 .name(name).callback(object : SupportSQLiteOpenHelper.Callback(version) {
@@ -39,7 +39,7 @@ class DatabaseUpgradePathsTest {
                         db.execSQL("INSERT INTO characters(id,name) VALUES(3,'旧角色')")
                         db.execSQL("INSERT INTO anime_characters(animeId,characterId,roleName,sortOrder) VALUES(1,3,'主角',0)")
                         db.execSQL("INSERT INTO watch_records(animeId,episode,status) VALUES(1,7,'watched')")
-                        db.execSQL("INSERT INTO app_logs(level,message,timestamp) VALUES('error','legacy diagnostic fixture','2026-12-01T00:00:00Z')")
+                        if (version < 29) db.execSQL("INSERT INTO app_logs(level,message,timestamp) VALUES('error','legacy diagnostic fixture','2026-12-01T00:00:00Z')")
                         if (version >= 12) db.execSQL("INSERT INTO episode_details(animeId,episode,review) VALUES(1,7,'分集感想')")
                     }
                     override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
@@ -72,7 +72,7 @@ class DatabaseUpgradePathsTest {
 
     @Test fun exportedSchemaMatchesTheCurrentDatabase() {
         val schema = JSONObject(requireNotNull(javaClass.getResourceAsStream(
-            "/com.animeow.app.data.local.AniMeowDatabase/29.json")).bufferedReader().use { it.readText() }).getJSONObject("database")
+            "/com.animeow.app.data.local.AniMeowDatabase/31.json")).bufferedReader().use { it.readText() }).getJSONObject("database")
         val db = Room.inMemoryDatabaseBuilder(context, AniMeowDatabase::class.java).build()
         try {
             val sqlite = db.openHelper.writableDatabase

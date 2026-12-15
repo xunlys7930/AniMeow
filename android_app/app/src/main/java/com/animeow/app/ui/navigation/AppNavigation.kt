@@ -25,6 +25,11 @@ import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.composable
 import com.animeow.app.ui.components.LocalAnimatedVisibilityScope
+import com.animeow.app.ui.theme.AppearanceSettings
+import com.animeow.app.ui.theme.ContentDensity
+import com.animeow.app.ui.theme.LocalContentDensity
+import com.animeow.app.ui.theme.densityFor
+import com.animeow.app.ui.visual.resolveDensityKey
 import java.time.LocalDate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -34,19 +39,42 @@ import kotlinx.coroutines.withContext
 internal val AppDestination.pageRoute: String get() = "page/$route"
 
 internal const val CALENDAR_WATCH_DATE_ARG = "watchDate"
+internal const val WATCH_EVENT_ARG = "watchEvent"
 internal val calendarWatchDateRoutePattern: String
-    get() = calendarWatchDateRoute("{$CALENDAR_WATCH_DATE_ARG}")
+    get() = calendarWatchDateRoute("{$CALENDAR_WATCH_DATE_ARG}") + "&$WATCH_EVENT_ARG={$WATCH_EVENT_ARG}"
 
-internal fun calendarWatchDateRoute(date: LocalDate): String = calendarWatchDateRoute(date.toString())
+internal fun calendarWatchDateRoute(date: LocalDate, eventId: String? = null): String =
+    calendarWatchDateRoute(date.toString()) + watchEventQuery(eventId)
 
 private fun calendarWatchDateRoute(date: String): String = "${AppDestination.CALENDAR.pageRoute}?$CALENDAR_WATCH_DATE_ARG=$date"
 
 internal fun NavHostController.selectMainDestination(destination: AppDestination) {
     if (currentDestination?.route == destination.route) return
+    val start = graph.findStartDestination()
+    val leavingTab = AppDestination.entries.any { it.route == currentDestination?.route }
+    // A saved stack includes every page above the pop target. Never restore a settings
+    // subpage as a tab or replay the stack we just removed above the start destination.
     navigate(destination.route) {
-        popUpTo(graph.findStartDestination().id) { saveState = true }
+        popUpTo(start.id) { saveState = leavingTab }
         launchSingleTop = true
-        restoreState = true
+        restoreState = destination.route != start.route
+    }
+}
+
+internal fun NavHostController.enterVisualEditorFromSettings() {
+    navigateForVisualEditor(AppDestination.TRACKER.route, isMainDestination = true)
+}
+
+internal fun NavHostController.navigateForVisualEditor(
+    route: String,
+    isMainDestination: Boolean,
+) {
+    if (currentDestination?.route == route) return
+    if (isMainDestination && popBackStack(route, inclusive = false)) return
+    navigate(route) {
+        popUpTo(graph.findStartDestination().id) { saveState = false }
+        launchSingleTop = true
+        restoreState = false
     }
 }
 
@@ -95,6 +123,23 @@ internal class AppBackNavigation(
     }
 }
 
+// Resolve density inside each destination. During a transition the outgoing and incoming
+// pages coexist, so a density derived from the top back-stack entry would resize both.
+internal val LocalPageDensities = compositionLocalOf<Map<String, ContentDensity>> { emptyMap() }
+
+@Composable
+internal fun rememberPageDensities(settings: AppearanceSettings) =
+    androidx.compose.runtime.remember(settings.pageDensities, settings.communityDensity, settings.statisticsDensity) {
+        settings.pageDensities + mapOf(
+            "community" to settings.densityFor("community"),
+            "statistics" to settings.densityFor("statistics"),
+        )
+    }
+
+@Composable
+internal fun destinationDensity(route: String?, collectionType: String = "all"): ContentDensity =
+    LocalPageDensities.current[resolveDensityKey(route, collectionType)] ?: LocalContentDensity.current
+
 internal val LocalAppBackNavigation = compositionLocalOf<AppBackNavigation?> { null }
 
 /**
@@ -127,6 +172,7 @@ internal fun NavGraphBuilder.appComposable(
         // Keep an outgoing tab's padding steady while its floating bar animates away.
         CompositionLocalProvider(
             LocalAnimatedVisibilityScope provides this,
+            LocalContentDensity provides destinationDensity(entry.destination.route),
             LocalFloatingNavigationInset provides if (main) LocalFloatingNavigationInset.current else 0.dp,
         ) {
             Box(

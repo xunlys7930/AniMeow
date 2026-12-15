@@ -1,6 +1,7 @@
 package com.animeow.app.data.preferences
 
 import android.content.Context
+import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -20,7 +21,7 @@ enum class CalendarPagePreset(
     val displayName: String,
     val description: String,
 ) {
-    MONTH_FOCUS("month_focus", "清爽月历", "紧凑月历优先，弱化封面与回忆信息"),
+    MONTH_FOCUS("month_focus", "清爽月历", "优先显示紧凑月历，收起历史回顾"),
     BALANCED("balanced", "均衡", "月历、当日日程与历史回顾保持平衡"),
     JOURNAL("journal", "追番手账", "日程和回忆优先，更适合回顾观看轨迹"),
     CUSTOM("custom", "自定义", "当前配置由你单独调整");
@@ -81,6 +82,7 @@ data class CalendarDisplaySettings(
     val markerStyle: CalendarMarkerStyle = CalendarMarkerStyle.TINT,
     val density: CalendarContentDensity = CalendarContentDensity.COMFORTABLE,
     val showCovers: Boolean = true,
+    val showDateCovers: Boolean = false,
     val showLegend: Boolean = true,
     val moduleOrder: List<CalendarModule> = CalendarModule.entries,
     val hiddenModules: Set<CalendarModule> = emptySet(),
@@ -102,8 +104,12 @@ data class CalendarDisplaySettings(
     }
 }
 
-class CalendarPreferences(context: Context) {
-    private val dataStore = context.applicationContext.calendarDataStore
+class CalendarPreferences private constructor(private val dataStore: DataStore<Preferences>) {
+    internal companion object {
+        fun fromStore(store: DataStore<Preferences>) = CalendarPreferences(store)
+    }
+
+    constructor(context: Context) : this(context.applicationContext.calendarDataStore)
 
     val settings: Flow<CalendarDisplaySettings> = dataStore.data
         .catch { error -> if (error is IOException) emit(emptyPreferences()) else throw error }
@@ -111,12 +117,15 @@ class CalendarPreferences(context: Context) {
 
     suspend fun snapshot(): CalendarDisplaySettings = settings.first()
 
-    suspend fun save(settings: CalendarDisplaySettings) {
+    suspend fun save(settings: CalendarDisplaySettings) = save(settings, preserveDateCovers = false)
+
+    internal suspend fun save(settings: CalendarDisplaySettings, preserveDateCovers: Boolean) {
         val normalized = settings.normalized()
         dataStore.edit { values ->
             values[CalendarPreferenceKeys.PRESET] = normalized.preset.storageKey
             values[CalendarPreferenceKeys.MARKER_STYLE] = normalized.markerStyle.storageKey
             values[CalendarPreferenceKeys.DENSITY] = normalized.density.storageKey
+            if (!preserveDateCovers) values[CalendarPreferenceKeys.SHOW_DATE_COVERS] = normalized.showDateCovers
             values[CalendarPreferenceKeys.SHOW_COVERS] = normalized.showCovers
             values[CalendarPreferenceKeys.SHOW_LEGEND] = normalized.showLegend
             values[CalendarPreferenceKeys.MODULE_ORDER] = normalized.moduleOrder.joinToString(",", transform = CalendarModule::storageKey)
@@ -133,32 +142,30 @@ class CalendarPreferences(context: Context) {
 
 fun calendarPresetSettings(
     preset: CalendarPagePreset,
-    enabledEventTypes: Set<String> = DEFAULT_CALENDAR_EVENT_TYPES,
+    current: CalendarDisplaySettings = CalendarDisplaySettings(),
 ): CalendarDisplaySettings = when (preset) {
     CalendarPagePreset.MONTH_FOCUS -> CalendarDisplaySettings(
         preset = preset,
         markerStyle = CalendarMarkerStyle.DOTS,
         density = CalendarContentDensity.COMPACT,
-        showCovers = false,
         showLegend = true,
         hiddenModules = setOf(CalendarModule.HISTORY),
-        enabledEventTypes = enabledEventTypes,
+        enabledEventTypes = current.enabledEventTypes,
     )
-    CalendarPagePreset.BALANCED -> CalendarDisplaySettings(enabledEventTypes = enabledEventTypes)
+    CalendarPagePreset.BALANCED -> CalendarDisplaySettings(enabledEventTypes = current.enabledEventTypes)
     CalendarPagePreset.JOURNAL -> CalendarDisplaySettings(
         preset = preset,
         markerStyle = CalendarMarkerStyle.COUNT,
         density = CalendarContentDensity.RELAXED,
-        showCovers = true,
         showLegend = false,
         moduleOrder = listOf(CalendarModule.SCHEDULE, CalendarModule.HISTORY, CalendarModule.MONTH),
-        enabledEventTypes = enabledEventTypes,
+        enabledEventTypes = current.enabledEventTypes,
     )
     CalendarPagePreset.CUSTOM -> CalendarDisplaySettings(
         preset = preset,
-        enabledEventTypes = enabledEventTypes,
+        enabledEventTypes = current.enabledEventTypes,
     )
-}
+}.copy(showCovers = current.showCovers, showDateCovers = current.showDateCovers)
 
 private fun decodeCalendarSettings(values: Preferences): CalendarDisplaySettings {
     val order = values[CalendarPreferenceKeys.MODULE_ORDER]
@@ -177,6 +184,7 @@ private fun decodeCalendarSettings(values: Preferences): CalendarDisplaySettings
         preset = CalendarPagePreset.fromStorage(values[CalendarPreferenceKeys.PRESET]),
         markerStyle = CalendarMarkerStyle.fromStorage(values[CalendarPreferenceKeys.MARKER_STYLE]),
         density = CalendarContentDensity.fromStorage(values[CalendarPreferenceKeys.DENSITY]),
+        showDateCovers = values[CalendarPreferenceKeys.SHOW_DATE_COVERS] ?: false,
         showCovers = values[CalendarPreferenceKeys.SHOW_COVERS] ?: true,
         showLegend = values[CalendarPreferenceKeys.SHOW_LEGEND] ?: true,
         moduleOrder = order.ifEmpty { CalendarModule.entries },
@@ -189,6 +197,7 @@ private object CalendarPreferenceKeys {
     val PRESET = stringPreferencesKey("preset")
     val MARKER_STYLE = stringPreferencesKey("marker_style")
     val DENSITY = stringPreferencesKey("density")
+    val SHOW_DATE_COVERS = booleanPreferencesKey("show_date_covers")
     val SHOW_COVERS = booleanPreferencesKey("show_covers")
     val SHOW_LEGEND = booleanPreferencesKey("show_legend")
     val MODULE_ORDER = stringPreferencesKey("module_order")

@@ -39,6 +39,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 data class PreparedRestorePoint(
@@ -73,6 +77,18 @@ data class CloudAccountUiState(
     val message: String? = null,
 )
 
+internal fun CloudAccountUiState.switchAccount(next: CloudSession?) = CloudAccountUiState(
+    configured = configured,
+    session = next,
+    restorePoints = restorePoints,
+    bangumiPendingCount = bangumiPendingCount,
+    busy = busy,
+    syncSettings = syncSettings.copy(
+        lastSyncedFingerprint = null, lastRemoteBackupId = null, lastSyncAt = null,
+        lastSyncMessage = null, pendingConflictBackupId = null, backgroundAccountConfirmed = false,
+    ),
+)
+
 class CloudAccountViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as AniMeowApplication
     private val service = CloudAccountService(
@@ -94,14 +110,31 @@ class CloudAccountViewModel(application: Application) : AndroidViewModel(applica
 
     init {
         viewModelScope.launch {
-            syncPreferences.settings.collect { settings ->
-                val current = _state.value
-                _state.value = current.copy(
-                    syncSettings = settings,
-                    conflictBackup = current.conflictBackup ?: current.backups.firstOrNull {
-                        it.id == settings.pendingConflictBackupId
-                    },
-                )
+            com.animeow.app.data.cloud.CloudSessionSignals.sessionVersion.collectLatest {
+                // Login and logout also publish a signal. Let the initiating action
+                // finish before reconciling external changes or discarding previews.
+                state.first { !it.busy }
+                val active = service.loadSession()
+                if (_state.value.session != active) {
+                    discardPreparedState()
+                    _state.value = _state.value.switchAccount(active)
+                    if (active != null && _state.value.configured) refresh()
+                }
+            }
+        }
+        viewModelScope.launch {
+            state.map { it.session }.distinctUntilChanged().collectLatest { session ->
+                val id = session?.userId
+                val prefs = id?.let(syncPreferences::forAccount) ?: syncPreferences
+                prefs.settings.collect { settings ->
+                    _state.update { current ->
+                        if (current.session != session) current else current.copy(
+                            syncSettings = settings,
+                            conflictBackup = current.backups.firstOrNull { it.id == settings.pendingConflictBackupId }
+                                ?: current.conflictBackup?.takeIf { it.id == settings.pendingConflictBackupId },
+                        )
+                    }
+                }
             }
         }
         viewModelScope.launch {
@@ -132,14 +165,7 @@ class CloudAccountViewModel(application: Application) : AndroidViewModel(applica
         service.resetPassword(username, password, inviteCode)
         discardPreparedState()
         service.logout()
-        _state.value = _state.value.copy(
-            session = null,
-            backups = emptyList(),
-            feedback = emptyList(),
-            preparedRestore = null,
-            preparedRestorePoint = null,
-            conflictBackup = null,
-        )
+        _state.value = _state.value.switchAccount(null)
         "密码已修改，请使用新密码重新登录"
     }
 
@@ -228,17 +254,7 @@ class CloudAccountViewModel(application: Application) : AndroidViewModel(applica
         discardPreparedState()
         service.logout()
         bangumiService.clearTokens()
-        _state.value = _state.value.copy(
-            session = null,
-            backups = emptyList(),
-            feedback = emptyList(),
-            preparedRestore = null,
-            preparedRestorePoint = null,
-            conflictBackup = null,
-            bangumi = null,
-            busy = false,
-            message = "已退出云账号；本地资料不受影响",
-        )
+        _state.value = _state.value.switchAccount(null).copy(message = "已退出云账号；本地资料不受影响")
     }
 
     fun refresh() = viewModelScope.launch {
@@ -284,8 +300,9 @@ class CloudAccountViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    fun syncNow() = runBusy {
-        val result = syncCoordinator.synchronize(requireSession())
+    fun syncNow(expected: CloudSession) = runBusy {
+        check(requireSession() == expected) { "账号已变化，请重新确认同步账号" }
+        val result = syncCoordinator.synchronize(expected)
         _state.value = _state.value.copy(
             conflictBackup = result.remoteBackup.takeIf { result.type == CloudSyncResultType.CONFLICT },
         )
@@ -302,7 +319,11 @@ class CloudAccountViewModel(application: Application) : AndroidViewModel(applica
         syncPreferences.updateConfiguration(enabled, intervalHours, unmeteredOnly, conflictPolicy)
         val updated = syncPreferences.snapshot()
         CloudSyncScheduler.apply(getApplication(), updated)
-        if (enabled) "后台同步已启用" else "后台同步已关闭"
+        when {
+            !enabled -> "后台同步已关闭"
+            !_state.value.syncSettings.backgroundAccountConfirmed -> "设置已保存，请先手动同步一次以确认账号"
+            else -> "后台同步已启用"
+        }
     }
 
     fun updateBangumiSync(
@@ -370,16 +391,17 @@ class CloudAccountViewModel(application: Application) : AndroidViewModel(applica
         }.getOrDefault(true to false)
     }
 
-    fun resolveConflictWithLocal() = runBusy {
-        val result = syncCoordinator.resolveWithLocal(requireSession())
+    fun resolveConflictWithLocal(expected: CloudSession, backup: CloudBackupInfo) = runBusy {
+        check(requireSession() == expected && _state.value.conflictBackup == backup) { "账号或备份已变化，请重新核对" }
+        val result = syncCoordinator.resolveWithLocal(expected, backup)
         _state.value = _state.value.copy(conflictBackup = null)
         refreshNow(requireSession())
         result.message
     }
 
-    fun resolveConflictWithCloud() = runBusy {
-        val backup = _state.value.conflictBackup ?: error("没有待处理的云端冲突")
-        val result = syncCoordinator.resolveWithCloud(requireSession(), backup)
+    fun resolveConflictWithCloud(expected: CloudSession, backup: CloudBackupInfo) = runBusy {
+        check(requireSession() == expected && _state.value.conflictBackup == backup) { "账号或备份已变化，请重新核对" }
+        val result = syncCoordinator.resolveWithCloud(expected, backup)
         _state.value = _state.value.copy(conflictBackup = null, restorePoints = service.listRestorePoints())
         refreshNow(requireSession())
         result.message
@@ -395,17 +417,27 @@ class CloudAccountViewModel(application: Application) : AndroidViewModel(applica
 
     fun dismissConflict() {
         _state.value = _state.value.copy(conflictBackup = null)
-        viewModelScope.launch { syncPreferences.clearPendingConflict() }
+        val id = _state.value.session?.userId ?: return
+        viewModelScope.launch { syncPreferences.forAccount(id).clearPendingConflict() }
+    }
+
+    private suspend fun prepareCurrentBackup(backup: CloudBackupInfo): Pair<PreparedCloudRestore, List<com.animeow.app.data.backup.BackupDiffEntry>> {
+        val session = requireSession()
+        _state.value.preparedRestore?.let(service::discard)
+        _state.value = _state.value.copy(preparedRestore = null, preparedRestoreDiffs = emptyList())
+        val prepared = service.prepareRestore(session, backup)
+        try {
+            val diffs = if (prepared.format == CloudBackupFormat.NATIVE) service.previewDiff(prepared) else emptyList()
+            check(isCurrentSession(session)) { "账号已变化，请重新选择备份" }
+            return prepared to diffs
+        } catch (error: Throwable) {
+            service.discard(prepared)
+            throw error
+        }
     }
 
     fun prepareRestore(backup: CloudBackupInfo) = runBusy {
-        _state.value.preparedRestore?.let(service::discard)
-        val prepared = service.prepareRestore(requireSession(), backup)
-        val diffs = if (prepared.format == CloudBackupFormat.NATIVE) {
-            service.previewDiff(prepared)
-        } else {
-            emptyList()
-        }
+        val (prepared, diffs) = prepareCurrentBackup(backup)
         _state.value = _state.value.copy(
             preparedRestore = prepared,
             preparedRestoreDiffs = diffs,
@@ -422,13 +454,7 @@ class CloudAccountViewModel(application: Application) : AndroidViewModel(applica
 
     fun prepareConflictDiff() = runBusy {
         val backup = _state.value.conflictBackup ?: error("没有待处理的云端冲突")
-        _state.value.preparedRestore?.let(service::discard)
-        val prepared = service.prepareRestore(requireSession(), backup)
-        val diffs = if (prepared.format == CloudBackupFormat.NATIVE) {
-            service.previewDiff(prepared)
-        } else {
-            emptyList()
-        }
+        val (prepared, diffs) = prepareCurrentBackup(backup)
         _state.value = _state.value.copy(
             conflictBackup = null,
             preparedRestore = prepared,
@@ -443,19 +469,23 @@ class CloudAccountViewModel(application: Application) : AndroidViewModel(applica
     ) = runBusy {
         require(!selection.isEmpty) { "至少选择一类需要合并的数据" }
         val prepared = _state.value.preparedRestore ?: error("没有待恢复的备份")
+        val session = requireSession()
+        val history = syncPreferences.forAccount(session.userId)
         withDataTransferLock {
+            check(isCurrentSession(session) && _state.value.preparedRestore === prepared) { "账号或备份已变化，请重新预览" }
             val result = service.merge(prepared, selection, itemDecisions)
+            check(isCurrentSession(session)) { "账号已变化，合并完成后未更新同步记录" }
             val remoteFingerprint = prepared.nativeSummary?.dataFingerprint
             val message = "已按所选逐条决策完成合并（已自动保存恢复点）"
             if (!remoteFingerprint.isNullOrBlank()) {
-                syncPreferences.markSynced(
+                history.markSynced(
                     remoteFingerprint,
                     prepared.backup.id,
                     message,
                     Instant.now().toString(),
                 )
             } else {
-                syncPreferences.markResult(message, Instant.now().toString())
+                history.markResult(message, Instant.now().toString())
             }
             service.discard(prepared)
             _state.value = _state.value.copy(
@@ -471,22 +501,26 @@ class CloudAccountViewModel(application: Application) : AndroidViewModel(applica
     fun confirmRestore(selection: NativeRestoreSelection) = runBusy {
         require(!selection.isEmpty) { "至少选择一类需要恢复的数据" }
         val prepared = _state.value.preparedRestore ?: error("没有待恢复的备份")
+        val session = requireSession()
+        val history = syncPreferences.forAccount(session.userId)
         withDataTransferLock {
+            check(isCurrentSession(session) && _state.value.preparedRestore === prepared) { "账号或备份已变化，请重新预览" }
             val result = service.restore(prepared, selection)
+            check(isCurrentSession(session)) { "账号已变化，恢复完成后未更新同步记录" }
             if (prepared.format == CloudBackupFormat.LEGACY) {
-                syncPreferences.resetBaseline(
+                history.resetBaseline(
                     "已导入旧版云备份，下次同步将更新为新版云备份",
                     Instant.now().toString(),
                 )
             } else if (selection == NativeRestoreSelection()) {
-                syncPreferences.markSynced(
+                history.markSynced(
                     result.summary.dataFingerprint,
                     prepared.backup.id,
                     "已手动恢复云端备份",
                     Instant.now().toString(),
                 )
             } else {
-                syncPreferences.markResult("已恢复部分云端备份", Instant.now().toString())
+                history.markResult("已恢复部分云端备份", Instant.now().toString())
             }
             _state.value = _state.value.copy(
                 preparedRestore = null,
@@ -536,9 +570,11 @@ class CloudAccountViewModel(application: Application) : AndroidViewModel(applica
         val prepared = _state.value.preparedRestorePoint ?: error("没有待恢复的本机恢复点")
         withDataTransferLock {
             val summary = service.restorePoint(prepared.prepared)
-            syncPreferences.resetBaseline("已恢复本机恢复点，等待重新同步", Instant.now().toString())
+            _state.value.session?.let { session ->
+                syncPreferences.forAccount(session.userId).resetBaseline("已恢复本机恢复点，等待重新同步", Instant.now().toString())
+            }
             _state.value = _state.value.copy(preparedRestorePoint = null)
-            "已回退到 ${prepared.point.createdAt.replace('T', ' ').take(19)}，共 ${summary.animeCount} 部动画/书籍、${summary.gameCount} 部游戏、${summary.audioCount} 部音声"
+            "已回退到 ${prepared.point.createdAt.replace('T', ' ').take(19)}，共 ${summary.animeCount} 部动画、书籍或真人影视、${summary.gameCount} 部游戏、${summary.audioCount} 部音声"
         }
     }
 
@@ -636,34 +672,23 @@ class CloudAccountViewModel(application: Application) : AndroidViewModel(applica
 
     private fun handleFailure(error: Throwable, fallback: String): String {
         app.operationLog.recordError(error, "账号与同步")
+        if (error is com.animeow.app.data.cloud.CloudConflictChangedException) dismissConflict()
         if (error is CloudSessionExpiredException) {
             if (!error.isFor(_state.value.session) || service.loadSession() != null) {
                 return "账号状态已更新，请重试此操作"
             }
             discardPreparedState()
-            _state.value = _state.value.copy(
-                session = null,
-                backups = emptyList(),
-                feedback = emptyList(),
-                preparedRestore = null,
-                preparedRestorePoint = null,
-                conflictBackup = null,
-            )
-            viewModelScope.launch { syncPreferences.clearPendingConflict() }
+            _state.value = _state.value.switchAccount(null)
         }
         return error.message ?: fallback
     }
 
     private fun isCurrentSession(session: CloudSession?): Boolean =
-        _state.value.session?.token == session?.token && service.loadSession()?.token == session?.token
+        _state.value.session == session && service.loadSession() == session
 
     private suspend fun finishLogin(session: CloudSession, welcome: String): String {
         discardPreparedState()
-        _state.value = _state.value.copy(
-            session = session, backups = emptyList(), feedback = emptyList(), feedbackError = null,
-            viewerIsAdmin = false, viewerIsDeveloper = false, preparedRestore = null,
-            preparedRestorePoint = null, conflictBackup = null,
-        )
+        _state.value = _state.value.switchAccount(session)
         return try {
             refreshNow(session)
             welcome
@@ -675,7 +700,11 @@ class CloudAccountViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    private fun requireSession(): CloudSession = _state.value.session ?: error("请先登录云账号")
+    private fun requireSession(): CloudSession {
+        val session = _state.value.session ?: error("请先登录云账号")
+        check(isCurrentSession(session)) { "当前账号已变化，请重新打开账号页面" }
+        return session
+    }
 
     private fun formatBytes(bytes: Long): String = when {
         bytes < 1024 -> "$bytes B"

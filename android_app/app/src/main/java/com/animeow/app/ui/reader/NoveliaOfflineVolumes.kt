@@ -1,5 +1,8 @@
 package com.animeow.app.ui.reader
 
+import com.animeow.app.data.reader.displayVolumeLabel
+import com.animeow.app.data.reader.readingChapter
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -11,6 +14,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -37,13 +41,44 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.animeow.app.data.local.AnimeEntity
 import com.animeow.app.data.reader.NoveliaVolume
-import com.animeow.app.data.reader.noveliaIds
+import com.animeow.app.data.reader.downloadedNovelIds
 import com.animeow.app.ui.components.StableModalBottomSheet
+import com.animeow.app.ui.components.motionAnimateItem
 import java.time.Instant
 import java.time.format.DateTimeParseException
 
 internal val NoveliaVolume.downloadKey: Triple<String, String, String>
     get() = Triple(novelId, remoteName, translator)
+
+internal val NoveliaVolume.hasReadingProgress: Boolean
+    get() = !lastReadAt.isNullOrBlank() || progressPermille > 0
+
+internal fun NoveliaVolume.readingSummary(): String {
+    if (!hasReadingProgress) return "未读"
+    val progress = progressPermille.coerceIn(0, 1000)
+    val percent = if (progress % 10 == 0) "${progress / 10}" else "${progress / 10}.${progress % 10}"
+    return "${readingChapter()} · $percent%"
+}
+
+@Composable
+internal fun OfflineVolumeInfo(volume: NoveliaVolume, availability: String? = null) {
+    val label = volume.displayVolumeLabel()
+    Text(label, style = MaterialTheme.typography.titleSmall)
+    if (volume.title.isNotBlank() && !label.startsWith(volume.title)) {
+        Text(volume.title, style = MaterialTheme.typography.bodyMedium)
+    }
+    Text(
+        listOfNotNull(volume.readingSummary(), availability).joinToString(" · "),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    if (volume.progressPermille > 0) {
+        LinearProgressIndicator(
+            progress = { volume.progressPermille.coerceIn(0, 1000) / 1000f },
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
 
 internal fun latestReadableNoveliaVolume(volumes: List<NoveliaVolume>, readableIds: Set<Long>): NoveliaVolume? =
     volumes.asSequence()
@@ -78,7 +113,7 @@ internal fun rememberReadableNoveliaIds(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun NoveliaOfflineVolumes(anime: AnimeEntity) {
-    val novelIds = remember(anime.externalSource, anime.externalId, anime.mergedSourcesJson) { anime.noveliaIds() }
+    val novelIds = remember(anime.externalSource, anime.externalId, anime.mergedSourcesJson) { anime.downloadedNovelIds() }
     if (novelIds.isEmpty()) return
     val model: NoveliaViewModel = viewModel()
     val context = LocalContext.current
@@ -90,14 +125,19 @@ internal fun NoveliaOfflineVolumes(anime: AnimeEntity) {
     if (volumes.isEmpty()) return
 
     val readableIds = rememberReadableNoveliaIds(model, volumes, state.activeDownload)
-    val recent = latestReadableNoveliaVolume(volumes, readableIds.orEmpty())
+    val recent = remember(volumes, readableIds) { latestReadableNoveliaVolume(volumes, readableIds.orEmpty()) }
+    val volumeListState = rememberLazyListState()
     fun openVolume(id: Long) {
-        showing = false
         context.startActivity(BookReaderActivity.intent(context, anime.id, id))
     }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (recent != null) {
-            Button(onClick = { openVolume(recent.id) }) { Text("继续阅读 · ${recent.title}") }
+            Button(onClick = { openVolume(recent.id) }) {
+                Column {
+                    Text("继续阅读 · ${recent.displayVolumeLabel()}")
+                    Text(recent.readingSummary(), style = MaterialTheme.typography.labelSmall)
+                }
+            }
             OutlinedButton(onClick = { showing = true }) { Text("选择卷目") }
         } else {
             Button(onClick = { showing = true }) { Text("离线阅读（${volumes.size} 个译本）") }
@@ -110,6 +150,7 @@ internal fun NoveliaOfflineVolumes(anime: AnimeEntity) {
         showing = false
     }) {
         LazyColumn(
+            state = volumeListState,
             modifier = Modifier.fillMaxWidth().heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.75f).dp)
                 .navigationBarsPadding(),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -125,11 +166,6 @@ internal fun NoveliaOfflineVolumes(anime: AnimeEntity) {
             }
             items(volumes, key = NoveliaVolume::id) { volume ->
                 val readable = volume.id in readableIds.orEmpty()
-                val progress = when {
-                    volume.lastReadAt.isNullOrBlank() -> "未读"
-                    !volume.chapterTitle.isNullOrBlank() -> "读到 ${volume.chapterTitle}"
-                    else -> "读到第 ${volume.chapterIndex + 1} 章"
-                }
                 val availability = when {
                     state.activeDownload == volume.downloadKey -> "下载中"
                     state.failedDownload == volume.downloadKey -> "下载失败 · 重试"
@@ -143,12 +179,10 @@ internal fun NoveliaOfflineVolumes(anime: AnimeEntity) {
                         if (readable) openVolume(volume.id) else downloadGate { model.repair(volume, ::openVolume) }
                     },
                     enabled = readableIds != null && state.activeDownload == null,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = motionAnimateItem(Modifier.fillMaxWidth(), enableFade = false),
                 ) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(volume.title, style = MaterialTheme.typography.titleSmall)
-                        Text("${volume.editionLabel} · $progress", style = MaterialTheme.typography.bodySmall)
-                        availability?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OfflineVolumeInfo(volume, availability)
                     }
                 }
             }

@@ -24,26 +24,22 @@ import com.animeow.app.data.reader.ReaderSettings
 import com.animeow.app.data.reader.ReaderTypeface
 import com.animeow.app.ui.theme.AppFontChoice
 import com.animeow.app.ui.theme.bundledFontFamily
+import com.animeow.app.ui.theme.rememberImportedFont
 
 internal val LocalReaderFontFamily = compositionLocalOf<FontFamily?> { null }
 
 @Composable
 internal fun rememberReaderFont(settings: ReaderSettings): FontFamily? {
-    val context = LocalContext.current
-    val store = remember(context.applicationContext) { AppFontStore(context) }
-    val importedId = settings.customFontId.takeIf { settings.typeface == ReaderTypeface.CUSTOM }
-    val custom by produceState<FontFamily?>(null, store, importedId) {
-        value = importedId?.let { store.load(it)?.let(::FontFamily) }
-    }
-    return remember(settings.typeface, custom) {
-        when (settings.typeface) {
-            ReaderTypeface.APP -> null
-            ReaderTypeface.SERIF -> FontFamily.Serif
-            ReaderTypeface.SANS -> FontFamily.SansSerif
-            ReaderTypeface.NOTO_SANS -> bundledFontFamily(AppFontChoice.NOTO_SANS)
-            ReaderTypeface.NOTO_SERIF -> bundledFontFamily(AppFontChoice.NOTO_SERIF)
-            ReaderTypeface.WENKAI -> bundledFontFamily(AppFontChoice.WENKAI)
-            ReaderTypeface.CUSTOM -> custom
+    return when (settings.typeface) {
+        ReaderTypeface.APP -> null
+        ReaderTypeface.SERIF -> FontFamily.Serif
+        ReaderTypeface.SANS -> FontFamily.SansSerif
+        ReaderTypeface.NOTO_SANS -> bundledFontFamily(AppFontChoice.NOTO_SANS)
+        ReaderTypeface.NOTO_SERIF -> bundledFontFamily(AppFontChoice.NOTO_SERIF)
+        ReaderTypeface.WENKAI -> bundledFontFamily(AppFontChoice.WENKAI)
+        ReaderTypeface.CUSTOM -> {
+            val font = rememberImportedFont(settings.customFontId)
+            font.family ?: FontFamily.Default.takeUnless { font.loading }
         }
     }
 }
@@ -61,8 +57,13 @@ internal fun ReaderFontOptions(settings: ReaderSettings, model: BookReaderViewMo
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("阅读字体", style = MaterialTheme.typography.labelLarge)
-        Text("晚风穿过窗边，树影落在纸上。", fontFamily = LocalReaderFontFamily.current,
+        val fallback = settings.typeface == ReaderTypeface.CUSTOM && LocalReaderFontFamily.current == FontFamily.Default
+        Text("晚风穿过窗边，树影落在纸上。Chapter 12 · あの夏", fontFamily = LocalReaderFontFamily.current,
             style = MaterialTheme.typography.bodyLarge)
+        if (fallback) {
+            Text("所选字体缺失或损坏，已使用系统字体。可重新导入或选择其他字体。",
+                fontFamily = FontFamily.Default, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ReaderTypeface.entries.filterNot { it == ReaderTypeface.CUSTOM }.forEach { font ->
                 FilterChip(
@@ -74,7 +75,7 @@ internal fun ReaderFontOptions(settings: ReaderSettings, model: BookReaderViewMo
             }
             imported.forEach { font ->
                 FilterChip(
-                    selected = settings.typeface == ReaderTypeface.CUSTOM && settings.customFontId == font.id,
+                    selected = !fallback && settings.typeface == ReaderTypeface.CUSTOM && settings.customFontId == font.id,
                     onClick = { model.selectImportedFont(font.id) },
                     label = { Text(font.name) },
                     enabled = !importing,

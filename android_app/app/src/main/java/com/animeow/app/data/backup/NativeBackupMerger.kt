@@ -5,6 +5,7 @@ import com.animeow.app.data.local.parseAnimeSourceReferences
 
 import com.animeow.app.data.local.normalizeAnimeRatingGrade
 import com.animeow.app.data.local.EPISODE_DURATION_MAX_MINUTES
+import com.animeow.app.data.local.subjectTypeDisplayName
 import com.animeow.app.data.local.normalizeSubjectType
 import java.math.BigDecimal
 import java.time.LocalTime
@@ -31,6 +32,7 @@ data class BackupDiffEntry(
     val diffType: BackupDiffType,
     val localSummary: String,
     val remoteSummary: String,
+    val typeConflict: Boolean = false,
 )
 
 /**
@@ -61,38 +63,27 @@ internal object NativeBackupMerger {
         val onlyLocal = mutableListOf<BackupDiffEntry>()
 
         // 1. Animes / Books
-        val localAnimes = local.rows("animes").filter { it.isNull("deletedAt") || it.text("deletedAt") == null }
+        val allLocalAnimes = local.rows("animes")
+        val externalTypes = allLocalAnimes.externalTypes()
+        val localAnimes = allLocalAnimes.filter { it.isNull("deletedAt") || it.text("deletedAt") == null }
         val matchedLocalAnimes = BooleanArray(localAnimes.size)
-        val animeByExt = mutableMapOf<String, MutableList<Int>>()
-        val animeByTitle = mutableMapOf<Pair<String, String>, MutableList<Int>>()
+        val candidates = mutableMapOf<String, MutableList<Int>>()
         localAnimes.forEachIndexed { idx, row ->
-            val bucket = animeKindBucket(row)
-            animeExtKey(row)?.let { ek -> animeByExt.getOrPut(ek) { mutableListOf() } += idx }
-            row.text("title")?.lowercase()?.let { t ->
-                animeByTitle.getOrPut(bucket to t) { mutableListOf() } += idx
-            }
+            animeKeys(row).forEach { key -> candidates.getOrPut(key) { mutableListOf() } += idx }
         }
         remote.rows("animes").filter { it.isNull("deletedAt") || it.text("deletedAt") == null }.forEach { r ->
             val title = r.text("title") ?: return@forEach
             val bucket = animeKindBucket(r)
-            val kindLabel = if (bucket == "book") "书籍" else "动画"
+            val kindLabel = subjectTypeDisplayName(bucket)
             val rStatus = r.text("status") ?: "未看"
             val rEp = r.nonNegativeInt("watchedEpisodes")
             val rRating = r.nullableInt("rating")?.takeIf { it in 1..100 }
             val rGrade = r.text("ratingGrade")
-            val rSum = formatAnimeSummary(rStatus, rEp, rRating, rGrade)
-            val rExt = animeExtKey(r)
-            fun pickUnmatched(cands: List<Int>?): Int? =
-                cands?.firstOrNull { idx ->
-                    !matchedLocalAnimes[idx] &&
-                        (localAnimes[idx].text("status") ?: "未看") == rStatus &&
-                        localAnimes[idx].nonNegativeInt("watchedEpisodes") == rEp &&
-                        localAnimes[idx].nullableInt("rating")?.takeIf { it in 1..100 } == rRating &&
-                        localAnimes[idx].text("ratingGrade") == rGrade
-                } ?: cands?.firstOrNull { !matchedLocalAnimes[it] }
-
-            val matchedIdx = pickUnmatched(rExt?.let(animeByExt::get))
-                ?: pickUnmatched(animeByTitle[bucket to title.lowercase()])
+            val rSum = formatAnimeSummary(r, rStatus, rEp, rRating, rGrade)
+            val typeConflict = externalTypes[r.externalIdentity()?.key]?.let { it != bucket } == true
+            val matchedIdx = if (typeConflict) null else animeKeys(r).asSequence()
+                .flatMap { candidates[it].orEmpty().asSequence() }
+                .firstOrNull { canMatchAnime(localAnimes[it], r) }
             val rKey = animeDiffItemKey(r) ?: return@forEach
             if (matchedIdx != null) {
                 matchedLocalAnimes[matchedIdx] = true
@@ -103,11 +94,11 @@ internal object NativeBackupMerger {
                 val lGrade = loc.text("ratingGrade")
                 if (lStatus != rStatus || lEp != rEp || lRating != rRating || lGrade != rGrade) {
                     changed += BackupDiffEntry(
-                        itemKey = animeDiffItemKey(loc) ?: rKey,
+                        itemKey = rKey,
                         kindLabel = kindLabel,
                         title = title,
                         diffType = BackupDiffType.CHANGED,
-                        localSummary = formatAnimeSummary(lStatus, lEp, lRating, lGrade),
+                        localSummary = formatAnimeSummary(loc, lStatus, lEp, lRating, lGrade),
                         remoteSummary = rSum,
                     )
                 }
@@ -117,7 +108,8 @@ internal object NativeBackupMerger {
                     kindLabel = kindLabel,
                     title = title,
                     diffType = BackupDiffType.ONLY_REMOTE,
-                    localSummary = "（本机未收录）",
+                    typeConflict = typeConflict,
+                    localSummary = if (typeConflict) "外部编号已用于其他类型，合并时跳过此条" else "（本机未收录）",
                     remoteSummary = rSum,
                 )
             }
@@ -125,15 +117,15 @@ internal object NativeBackupMerger {
         localAnimes.forEachIndexed { idx, loc ->
             if (!matchedLocalAnimes[idx]) {
                 val title = loc.text("title") ?: return@forEachIndexed
-                val kindLabel = if (animeKindBucket(loc) == "book") "书籍" else "动画"
-                val key = animeDiffItemKey(loc) ?: return@forEachIndexed
+                val kindLabel = subjectTypeDisplayName(animeKindBucket(loc))
+                val key = animeDiffItemKey(loc)?.let { "local:$it" } ?: return@forEachIndexed
                 onlyLocal += BackupDiffEntry(
                     itemKey = key,
                     kindLabel = kindLabel,
                     title = title,
                     diffType = BackupDiffType.ONLY_LOCAL,
                     localSummary = formatAnimeSummary(
-                        loc.text("status") ?: "未看",
+                        loc, loc.text("status") ?: "未看",
                         loc.nonNegativeInt("watchedEpisodes"),
                         loc.nullableInt("rating")?.takeIf { it in 1..100 },
                         loc.text("ratingGrade"),
@@ -218,7 +210,7 @@ internal object NativeBackupMerger {
     }
 
     private fun animeKindBucket(row: JSONObject): String =
-        if (row.text("subjectType")?.lowercase() in setOf("book", "manga", "novel")) "book" else "anime"
+        normalizeSubjectType(row.text("subjectType"))
 
     private fun animeExtKey(row: JSONObject): String? {
         val src = row.text("externalSource")?.lowercase() ?: return null
@@ -226,9 +218,12 @@ internal object NativeBackupMerger {
         return "${animeKindBucket(row)}:$src:$id"
     }
 
-    private fun animeDiffItemKey(row: JSONObject): String? =
-        animeExtKey(row)?.let { "anime_ext:$it" }
-            ?: row.text("title")?.lowercase()?.let { "anime_title:${animeKindBucket(row)}:$it" }
+    // Decisions belong to one incoming row of this prepared snapshot. Identically
+    // titled local and incoming records may refer to different years or editions.
+    private fun animeDiffItemKey(row: JSONObject): String? {
+        val identity = animeExtKey(row) ?: row.normalizedText("title") ?: return null
+        return "work:${animeKindBucket(row)}:${row.nullableLong("id")}:${row.airYear()}:$identity"
+    }
 
     private fun gameDiffItemKey(row: JSONObject): String? =
         row.text("syncId")?.lowercase()?.let { "game_sync:$it" }
@@ -238,8 +233,10 @@ internal object NativeBackupMerger {
         row.text("syncId")?.lowercase()?.let { "audio_sync:$it" }
             ?: row.text("title")?.lowercase()?.let { "audio_title:$it" }
 
-    private fun formatAnimeSummary(status: String, ep: Int, rating: Int?, grade: String?): String =
+    private fun formatAnimeSummary(row: JSONObject, status: String, ep: Int, rating: Int?, grade: String?): String =
         buildString {
+            row.airYear()?.let { append("$it · ") }
+            row.externalIdentity()?.let { append("${it.source} #${it.id} · ") }
             append("$status · 进度 $ep")
             if (grade != null) append(" · 评级 $grade")
             else if (rating != null && rating > 0) append(" · 评分 ${String.format(Locale.US, "%.1f", rating / 10.0)}")
@@ -425,6 +422,7 @@ internal object NativeBackupMerger {
             mergeMatched = ::mergeCharacterGroup,
         )
 
+        val typeByExternalKey = result.rows("animes").externalTypes()
         val animeMap = mergeSimpleEntityTable(
             result,
             remote,
@@ -433,14 +431,21 @@ internal object NativeBackupMerger {
             prepareIncoming = { row ->
                 if (row.text("status") == "未看") row.put("status", "想看")
                 row.normalizeAnimeValues()
+                if (lookupDecision(decisions, null, row, ::animeDiffItemKey) == MergeItemDecision.SKIP) {
+                    return@mergeSimpleEntityTable false
+                }
+                // Validate before title fallback can bind a previously unlinked local work.
+                row.externalIdentity()?.key?.let { key ->
+                    val type = animeKindBucket(row)
+                    require(typeByExternalKey.getOrPut(key) { type } == type) {
+                        "同一外部编号对应不同作品类型，请先核对来源或跳过冲突条目。"
+                    }
+                }
                 row.remapNullable("seriesId", seriesMap)
             },
             canMatch = ::canMatchAnime,
-            allowInsert = { incoming ->
-                lookupDecision(decisions, null, incoming, ::animeDiffItemKey) != MergeItemDecision.SKIP
-            },
             mergeMatched = { local, incoming ->
-                when (lookupDecision(decisions, local, incoming, ::animeDiffItemKey)) {
+                when (lookupDecision(decisions, null, incoming, ::animeDiffItemKey)) {
                     MergeItemDecision.USE_REMOTE -> applyAnimeUseRemote(local, incoming)
                     MergeItemDecision.KEEP_LOCAL, MergeItemDecision.SKIP -> {
                         local.put(
@@ -482,6 +487,21 @@ internal object NativeBackupMerger {
                 local.fillMissingFrom(incoming, "status", "recordDate")
             },
         )
+        // Only merge identical histories or append an extension of the same history.
+        // Concurrent offline branches require a decision, never an implicit last-writer win.
+        mergeCompositeTable(
+            result, remote, table = "rewatch_events",
+            prepareIncoming = { row ->
+                require(row.text("id") != null && row.text("roundId") != null && row.positiveLong("sequence") != null) { "重看记录格式不完整" }
+                row.remapRequired("animeId", animeMap)
+            },
+            key = { row -> "${row.long("animeId")}:${row.long("sequence")}" },
+            mergeMatched = { local, incoming ->
+                require(listOf("id", "roundId", "action", "episode", "total", "recordedAt").all {
+                    local.optString(it) == incoming.optString(it)
+                }) { "两份备份的重看记录有冲突，请保留各自备份并核对后选择恢复来源" }
+            },
+        )
         mergeCompositeTable(
             result,
             remote,
@@ -498,6 +518,12 @@ internal object NativeBackupMerger {
                 local.putLatest("updatedAt", incoming)
             },
         )
+        val localFingerprints = result.rows("book_reading_states").associate { it.long("animeId") to it.text("fileFingerprint") }
+        val otherEditions = remote.rows("book_reading_states").mapNotNullTo(hashSetOf()) { row ->
+            val remoteId = row.nullableLong("animeId") ?: return@mapNotNullTo null
+            val localFingerprint = localFingerprints[animeMap[remoteId]] ?: return@mapNotNullTo null
+            remoteId.takeIf { row.text("fileFingerprint")?.let { it != localFingerprint } == true }
+        }
         mergeCompositeTable(
             result,
             remote,
@@ -522,48 +548,49 @@ internal object NativeBackupMerger {
             },
             key = { row -> "${row.long("animeId")}" },
             mergeMatched = { local, incoming ->
-                local.fillMissingFrom(
-                    incoming,
-                    "localFileName",
-                    "fileFormat",
-                    "fileFingerprint",
-                    "charsetName",
-                    "legadoBookUrl",
-                    "legadoOriginName",
-                    "legadoAuthor",
-                )
-                val incomingAhead = incoming.nonNegativeInt("progressPermille") > local.nonNegativeInt("progressPermille") ||
-                    (incoming.nonNegativeInt("progressPermille") == local.nonNegativeInt("progressPermille") &&
-                        incoming.nonNegativeInt("chapterIndex") > local.nonNegativeInt("chapterIndex"))
-                if (incomingAhead) {
-                    local.put("chapterIndex", incoming.nonNegativeInt("chapterIndex"))
-                    if (incoming.hasMeaningful("chapterTitle")) local.put("chapterTitle", incoming.opt("chapterTitle"))
-                    local.put("blockIndex", incoming.nonNegativeInt("blockIndex"))
-                    local.put("charOffset", incoming.nonNegativeInt("charOffset"))
-                    local.put("progressPermille", incoming.nonNegativeInt("progressPermille"))
-                } else {
-                    local.fillMissingFrom(incoming, "chapterTitle")
+                val fingerprint = local.text("fileFingerprint")
+                val sameFile = fingerprint == null || incoming.text("fileFingerprint")?.let { it == fingerprint } != false
+                val sameLink = local.text("legadoBookUrl") == null || local.text("legadoBookUrl") == incoming.text("legadoBookUrl")
+                if (sameFile) {
+                    local.fillMissingFrom(incoming, "localFileName", "fileFormat", "fileFingerprint", "charsetName")
+                    val ahead = listOf("progressPermille", "chapterIndex", "blockIndex", "charOffset")
+                        .firstOrNull { local.nonNegativeInt(it) != incoming.nonNegativeInt(it) }
+                        ?.let { incoming.nonNegativeInt(it) > local.nonNegativeInt(it) } == true
+                    if (ahead) {
+                        if (local.nonNegativeInt("chapterIndex") != incoming.nonNegativeInt("chapterIndex")) {
+                            local.put("chapterTitle", incoming.text("chapterTitle") ?: JSONObject.NULL)
+                        }
+                        for (field in listOf("chapterIndex", "blockIndex", "charOffset", "progressPermille")) {
+                            local.put(field, incoming.nonNegativeInt(field))
+                        }
+                    }
+                    if (local.nonNegativeInt("chapterIndex") == incoming.nonNegativeInt("chapterIndex")) {
+                        local.fillMissingFrom(incoming, "chapterTitle")
+                    }
+                    local.putMaximumNonNegativeInt("totalChapters", incoming)
+                    local.putLatest("lastReadAt", incoming)
                 }
-                local.putMaximumNonNegativeInt("totalChapters", incoming)
-                local.putLatest("lastReadAt", incoming)
-                val localLegadoIdx = local.nullableInt("legadoChapterIndex") ?: -1
-                val incomingLegadoIdx = incoming.nullableInt("legadoChapterIndex") ?: -1
-                if (incomingLegadoIdx > localLegadoIdx) {
-                    local.put("legadoChapterIndex", incomingLegadoIdx)
-                    if (incoming.hasMeaningful("legadoChapterTitle")) local.put("legadoChapterTitle", incoming.opt("legadoChapterTitle"))
-                    if (incoming.hasMeaningful("legadoBookUrl")) local.put("legadoBookUrl", incoming.opt("legadoBookUrl"))
-                    if (incoming.hasMeaningful("legadoOriginName")) local.put("legadoOriginName", incoming.opt("legadoOriginName"))
-                    if (incoming.hasMeaningful("legadoAuthor")) local.put("legadoAuthor", incoming.opt("legadoAuthor"))
-                } else {
-                    local.fillMissingFrom(incoming, "legadoChapterTitle")
+                if (sameLink) {
+                    local.fillMissingFrom(incoming, "legadoBookUrl", "legadoOriginName", "legadoAuthor")
+                    val localLegadoIdx = local.nullableInt("legadoChapterIndex") ?: -1
+                    val incomingLegadoIdx = incoming.nullableInt("legadoChapterIndex") ?: -1
+                    if (incomingLegadoIdx > localLegadoIdx) {
+                        local.put("legadoChapterIndex", incomingLegadoIdx)
+                        local.put("legadoChapterTitle", incoming.text("legadoChapterTitle") ?: JSONObject.NULL)
+                        if (incoming.hasMeaningful("legadoBookUrl")) local.put("legadoBookUrl", incoming.opt("legadoBookUrl"))
+                        if (incoming.hasMeaningful("legadoOriginName")) local.put("legadoOriginName", incoming.opt("legadoOriginName"))
+                        if (incoming.hasMeaningful("legadoAuthor")) local.put("legadoAuthor", incoming.opt("legadoAuthor"))
+                    } else if (incomingLegadoIdx == localLegadoIdx) {
+                        local.fillMissingFrom(incoming, "legadoChapterTitle")
+                    }
+                    val maxLegadoTotal = listOfNotNull(
+                        local.nullableInt("legadoTotalChapters"),
+                        incoming.nullableInt("legadoTotalChapters"),
+                    ).maxOrNull()
+                    local.put("legadoTotalChapters", maxLegadoTotal ?: JSONObject.NULL)
+                    local.putLatest("legadoLastReadAt", incoming)
                 }
-                val maxLegadoTotal = listOfNotNull(
-                    local.nullableInt("legadoTotalChapters"),
-                    incoming.nullableInt("legadoTotalChapters"),
-                ).maxOrNull()
-                local.put("legadoTotalChapters", maxLegadoTotal ?: JSONObject.NULL)
-                local.putLatest("legadoLastReadAt", incoming)
-                local.putLatest("updatedAt", incoming)
+                if (sameFile || sameLink) local.putLatest("updatedAt", incoming)
             },
         )
         mergeIdEntityTable(
@@ -571,6 +598,7 @@ internal object NativeBackupMerger {
             remote,
             table = "book_bookmarks",
             prepareIncoming = { row ->
+                if (row.nullableLong("animeId") in otherEditions) return@mergeIdEntityTable false
                 row.normalizeRequiredInt("chapterIndex", range = 0..1_000_000, default = 0)
                 row.normalizeRequiredInt("blockIndex", range = 0..10_000_000, default = 0)
                 row.normalizeRequiredInt("charOffset", range = 0..100_000_000, default = 0)
@@ -580,7 +608,7 @@ internal object NativeBackupMerger {
                 row.remapRequired("animeId", animeMap)
             },
             key = { row ->
-                "${row.long("animeId")}|${row.nonNegativeInt("chapterIndex")}|${row.nonNegativeInt("blockIndex")}|${row.nonNegativeInt("charOffset")}"
+                "${row.long("animeId")}|${row.nonNegativeInt("chapterIndex")}|${row.nonNegativeInt("blockIndex")}|${row.nonNegativeInt("charOffset")}|${row.text("note").orEmpty()}"
             },
             mergeMatched = { local, incoming ->
                 local.fillMissingFrom(incoming, "chapterTitle", "snippet", "note", "createdAt")
@@ -963,6 +991,10 @@ internal object NativeBackupMerger {
         local.putLatest("updatedAt", incoming)
     }
 
+    private fun List<JSONObject>.externalTypes(): MutableMap<String, String> =
+        mapNotNull { row -> row.externalIdentity()?.key?.let { it to animeKindBucket(row) } }
+            .toMap(mutableMapOf())
+
     private fun animeKeys(row: JSONObject): List<String> {
         val type = normalizeSubjectType(row.text("subjectType"))
         val year = row.airYear()
@@ -997,14 +1029,12 @@ internal object NativeBackupMerger {
     }
 
     private fun canMatchAnime(local: JSONObject, incoming: JSONObject): Boolean {
+        if (animeKindBucket(local) != animeKindBucket(incoming)) return false
         val localIdentity = local.externalIdentity()
         val incomingIdentity = incoming.externalIdentity()
         if (localIdentity != null && incomingIdentity != null) {
             return localIdentity.matches(incomingIdentity)
         }
-        val localType = normalizeSubjectType(local.text("subjectType"))
-        val incomingType = normalizeSubjectType(incoming.text("subjectType"))
-        if (localType != incomingType) return false
         val localYear = local.airYear()
         val incomingYear = incoming.airYear()
         return localYear == null || incomingYear == null || localYear == incomingYear

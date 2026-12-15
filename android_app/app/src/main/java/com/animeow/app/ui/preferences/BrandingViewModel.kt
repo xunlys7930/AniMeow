@@ -21,6 +21,7 @@ import kotlinx.coroutines.launch
 
 data class BrandingUiState(
     val settings: BrandingSettings? = null,
+    val splashAsset: File? = null,
     val busy: Boolean = false,
     val message: String? = null,
 )
@@ -38,7 +39,18 @@ class BrandingViewModel(application: Application) : AndroidViewModel(application
     init {
         viewModelScope.launch {
             preferences.settings.collectLatest { settings ->
-                _uiState.value = _uiState.value.copy(settings = settings)
+                val asset = if (settings.customSplashEnabled && _splashPending.value) {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        try {
+                            splashFile(settings)
+                        } catch (_: java.io.IOException) {
+                            null
+                        } catch (_: SecurityException) {
+                            null
+                        }
+                    }
+                } else null
+                _uiState.value = _uiState.value.copy(settings = settings, splashAsset = asset)
             }
         }
     }

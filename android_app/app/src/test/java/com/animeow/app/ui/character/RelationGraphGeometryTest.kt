@@ -5,6 +5,32 @@ import org.junit.Test
 
 class RelationGraphGeometryTest {
     @Test
+    fun selectedNodeStaysVisibleWhenOtherEdgesReorderItsPage() {
+        val ids = (2L..18L).toList()
+        assertEquals(1, orderedGraphPage(ids, 1, 10).index)
+        val reduced = orderedGraphPage(ids.drop(1), 1, 10)
+        assertEquals(0, reduced.index)
+        assertTrue(10L in reduced.ids)
+        assertEquals(1, orderedGraphPage(listOf(1L) + ids, 0, 9).index)
+        assertEquals(0, orderedGraphPage(emptyList(), 4, 99).index)
+    }
+
+    @Test
+    fun returningFromListRevealsAnOffscreenSelectionWithoutResettingZoomOrRotation() {
+        val original = RelationGraphCamera(yaw = 77f, pitch = -35f, zoom = 2.5f, panX = 0.65f, panY = 0.65f)
+        for (spatial in listOf(false, true)) {
+            for (slot in 0 until RELATION_GRAPH_PAGE_SIZE) {
+                val point = relationGraphPoint(slot, RELATION_GRAPH_PAGE_SIZE, spatial)
+                val next = revealGraphPoint(point, original, 320f, 400f, 44f, spatial)
+                val p = project(point, next, spatial)
+                assertTrue(p.x in 44f..276f && p.y in 44f..356f)
+                assertEquals(original.copy(panX = next.panX, panY = next.panY), next)
+                assertEquals(next, revealGraphPoint(point, next, 320f, 400f, 44f, spatial))
+            }
+        }
+    }
+
+    @Test
     fun everyRelationshipIsReachableAndPagesIgnoreQueryOrder() {
         val ids = (1L..23L).toList().reversed() + listOf(2L, 3L)
         val pages = (0..2).map { relationGraphPage(ids, it) }

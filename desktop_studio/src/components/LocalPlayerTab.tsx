@@ -1,3 +1,4 @@
+import { useRoundPlayback } from './Rewatch'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import { studioApi } from '../api'
@@ -199,16 +200,17 @@ export function LocalPlayerTab({
 
   const sourceFile = ticket ? vaultFiles.find(file => file.filePath === ticket.filePath) : undefined
   const localEpisode = sourceFile?.parsedEpisode
-  const nextFile = boundItem?.kind === 'anime' && localEpisode != null
-    ? vaultFiles.find(file => file.boundKind === 'anime' && file.boundWorkId === boundItem.id && file.parsedEpisode === localEpisode + 1)
+  const round = useRoundPlayback(boundItem,onSyncAnimeEpisodeWithUndo)
+  const nextFile = round.target && localEpisode != null
+    ? vaultFiles.find(file => file.boundKind === round.target?.kind && file.boundWorkId === round.target?.id && file.parsedEpisode === localEpisode + 1)
     : undefined
   const observeEpisode = useAutoMarkEpisode({
-    mediaKey: ticket?.token, target: boundItem, episode: localEpisode, enabled: autoMark,
-    record: onSyncAnimeEpisodeWithUndo
+    mediaKey: ticket?.token, target: round.target, episode: localEpisode, enabled: autoMark,
+    record: round.record
   })
   const isAudio = ticket?.mimeType.startsWith('audio/') ?? false
   const castControls = useLocalCastControl(ticket && !isAudio ? ticket.token : undefined, () => videoOnlyRef.current?.pause())
-  const localEpisodeInfo = usePlaybackEpisodeInfo(ticket && !isAudio && boundItem?.kind === 'anime' ? boundItem : null)
+  const localEpisodeInfo = usePlaybackEpisodeInfo(ticket && !isAudio && (boundItem?.kind === 'anime'||boundItem?.kind==='live_action') ? boundItem : null)
   const localSubject = Number(localEpisodeInfo.subjectId)
   const localDiscussion = localEpisode != null ? localEpisodeInfo.episodes?.get(localEpisode)?.id : undefined
   const openMiniWindow = useOpenMiniPlayback(videoOnlyRef, ticket && !isAudio ? {
@@ -294,12 +296,10 @@ export function LocalPlayerTab({
 
   const handleSyncProgress = async () => {
     if (!boundItem) return
-    if (boundItem.kind === 'anime') {
-      const nextEp =
-        boundItem.progressTotal > 0
-          ? Math.min(boundItem.progressPrimary + 1, boundItem.progressTotal)
-          : boundItem.progressPrimary + 1
-      await onUpdateCell({ kind: 'anime', id: boundItem.id, progressPrimary: nextEp })
+    if (boundItem.kind === 'anime'||boundItem.kind === 'live_action') {
+      if(!round.target){setErrorMsg(round.error||'请先继续重看或等待进度加载');return}
+      const nextEp=localEpisode??round.target.progressPrimary+1
+      await round.record(boundItem.id,nextEp)
       setSyncNotice(`已将《${boundItem.title}》进度更新至第 ${nextEp} 集`)
     } else if (boundItem.kind === 'audio') {
       const addSecs = Math.max(60, Math.round(currentTime))
@@ -401,11 +401,11 @@ export function LocalPlayerTab({
             <summary title={boundItem.title}>{boundItem.title}</summary>
             <div>
               <span>当前进度 {boundItem.progressPrimary}{boundItem.progressTotal > 0 ? ` / ${boundItem.progressTotal}` : ''}</span>
-              {(boundItem.kind === 'anime' || boundItem.kind === 'audio') &&
+              {(boundItem.kind === 'anime' || boundItem.kind === 'live_action' || boundItem.kind === 'audio') &&
                 <button className="btn" onClick={() => void handleSyncProgress().catch(error => {
                   console.warn('同步藏品进度失败', error)
                   setErrorMsg('暂时无法同步藏品进度，请重试')
-                })}>{boundItem.kind === 'anime' ? '看完本集 · 进度 +1' : '同步收听时长'}</button>}
+                })}>{boundItem.kind !== 'audio' ? '看完本集 · 进度 +1' : '同步收听时长'}</button>}
             </div>
           </details>
         )}
@@ -669,14 +669,14 @@ export function LocalPlayerTab({
                       console.warn('打开下一集失败', error)
                       setErrorMsg('暂时无法打开下一集')
                     }) : undefined}
-                    onCheckIn={boundItem?.kind === 'anime' && localEpisode != null && localEpisode > boundItem.progressPrimary
-                      ? () => onSyncAnimeEpisodeWithUndo(boundItem.id, localEpisode) : undefined} onUpdateCell={onUpdateCell} />
+                    onCheckIn={round.target && localEpisode != null && localEpisode > round.target.progressPrimary
+                      ? () => round.record(round.target!.id,localEpisode).catch(e=>setErrorMsg(String(e))) : undefined} onUpdateCell={onUpdateCell} />
                 )}
                 skipWorkKey={boundItem ? boundItem.kind + ':' + boundItem.id : 'file:' + ticket.filePath}
                 onSubtitle={() => void handleAttachSubtitleOrScript('subtitle')}
                 settings={<>
                   {castControls}
-                  {boundItem?.kind === 'anime' && <label><input type="checkbox" checked={autoMark}
+                  {round.target && <label><input type="checkbox" checked={autoMark}
                     onChange={event => changeAutoMark(event.target.checked)} />播放达到 90% 自动记集</label>}
                   {boundItem?.kind === 'anime' && <PlaybackCharacterCards key={boundItem.id} animeId={boundItem.id} />}
                   {boundItem && <PlaybackNotes key={boundItem.id + ':' + ticket.filePath} work={boundItem} episode={localEpisode}

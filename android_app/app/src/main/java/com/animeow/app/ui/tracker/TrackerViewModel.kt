@@ -1,5 +1,10 @@
 package com.animeow.app.ui.tracker
 
+import com.animeow.app.ui.visual.VisualDraft
+import com.animeow.app.ui.visual.selectLayout
+import com.animeow.app.ui.visual.keepOtherLayouts
+import com.animeow.app.ui.visual.seedLayouts
+import kotlinx.coroutines.sync.withLock
 import com.animeow.app.data.local.allTitles
 import com.animeow.app.data.preferences.withModuleVisible
 
@@ -34,6 +39,7 @@ import java.text.Collator
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import com.animeow.app.data.local.readingStatusLabels
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -87,6 +93,7 @@ internal data class BaseLibraryFilters(
 internal data class TrackerFilterSelection(
     val base: BaseLibraryFilters = BaseLibraryFilters("", "全部", LibrarySort.RECENT, false),
     val advanced: AdvancedLibraryFilters = AdvancedLibraryFilters(),
+    val filmGroup: FilmGroup = FilmGroup.ALL,
 )
 
 sealed interface LibraryDisplayItem {
@@ -108,8 +115,8 @@ sealed interface LibraryDisplayItem {
     ) : LibraryDisplayItem {
         override val stableKey: String = "series:${series.id}"
         override val title: String = series.name
-        override val coverUrl: String? = series.customCoverUrl
-            ?: members.maxByOrNull(AnimeEntity::id)?.coverUrl
+        override val coverUrl: String? = series.customCoverUrl?.takeIf(String::isNotBlank)
+            ?: members.sortedByDescending(AnimeEntity::id).firstNotNullOfOrNull { it.coverUrl?.takeIf(String::isNotBlank) }
         override val memberAnimeIds: Set<Long> = members.mapTo(linkedSetOf(), AnimeEntity::id)
     }
 }
@@ -124,9 +131,17 @@ data class TrackerHomeSections(
     val date: java.time.LocalDate = java.time.LocalDate.now(),
 )
 
+internal fun List<AnimeEntity>.inCollection(type: String): List<AnimeEntity> {
+    val normalized = normalizeSubjectTypeFilter(type)
+    return if (normalized == "all") this else filter { normalizeSubjectType(it.subjectType) == normalized }
+}
+
 data class TrackerLibraryState(
     val items: List<LibraryDisplayItem> = emptyList(),
     val isLoading: Boolean = true,
+    val statusCounts: Map<String, Int> = emptyMap(),
+    val filmGroup: FilmGroup = FilmGroup.ALL,
+    val hasFilms: Boolean = false,
 )
 
 /** Room flows have no synthetic initial value. Publish readiness and content in the same emission. */
@@ -136,13 +151,21 @@ internal fun trackerLibraryState(
     series: kotlinx.coroutines.flow.Flow<List<SeriesEntity>>,
     rules: kotlinx.coroutines.flow.Flow<LibraryDisplayRules>,
 ): kotlinx.coroutines.flow.Flow<TrackerLibraryState> = combine(animes, tags, series, rules) { source, tagLinks, allSeries, display ->
+    val category = source.inCollection(display.advanced.subjectType)
+    val collection = display.filmGroup.select(category, tagLinks, display.filmTagIds, display.tokusatsuIds)
     val filtered = filterAndSortAnimes(
-        source = source, query = display.filters.query, status = display.filters.status,
-        sort = display.filters.sort, subjectType = display.advanced.subjectType,
+        source = collection, query = display.filters.query, status = display.filters.status,
+        sort = display.filters.sort,
         selectedTagIds = display.advanced.tagIds, matchAllTags = display.advanced.matchAllTags,
         animeTagLinks = tagLinks, years = display.advanced.years, ascending = display.filters.sortAscending,
     )
-    TrackerLibraryState(buildLibraryDisplayItems(filtered, source, allSeries, display), isLoading = false)
+    TrackerLibraryState(
+        items = buildLibraryDisplayItems(filtered, collection, allSeries, display),
+        isLoading = false,
+        filmGroup = display.filmGroup,
+        hasFilms = display.advanced.subjectType == "live_action" && category.isNotEmpty(),
+        statusCounts = collection.groupingBy { it.status }.eachCount() + ("全部" to collection.size),
+    )
 }
 
 data class BatchMetadataOptions(
@@ -154,6 +177,9 @@ internal data class LibraryDisplayRules(
     val filters: BaseLibraryFilters,
     val advanced: AdvancedLibraryFilters,
     val settings: TrackerSettings,
+    val filmGroup: FilmGroup = FilmGroup.ALL,
+    val filmTagIds: Set<Long> = emptySet(),
+    val tokusatsuIds: Set<String> = emptySet(),
 ) {
     val isDefaultMode: Boolean
         get() = filters.query.isBlank() &&
@@ -202,20 +228,42 @@ class TrackerViewModel(
     private val filters = MutableStateFlow(TrackerFilterSelection())
     private val _selectedAnimeIds = MutableStateFlow<Set<Long>>(emptySet())
     private val _trackerSettings = MutableStateFlow(TrackerSettings())
-    private val batchMetadata = BatchMetadataController(viewModelScope, repository, search = { anime, query ->
+    private val batchMetadata = BatchMetadataController(viewModelScope, repository,
+        report = com.animeow.app.ui.tracker.BatchMetadataReport(application), search = { anime, query ->
         discoveryRepository.searchMetadata(query, normalizeSubjectType(anime.subjectType), anime.externalSource, anime.externalId) { selectBestRemoteMetadataMatch(anime, it) != null }
     },
         onError = { getApplication<AniMeowApplication>().operationLog.recordError(it, "批量补全") },
-        onFinished = { succeeded -> _selectedAnimeIds.value = _selectedAnimeIds.value - succeeded })
+        onFinished = { succeeded -> _selectedAnimeIds.update { it - succeeded } })
     private val settingsLoaded = MutableStateFlow(false)
+    private val sourceStatuses = repository.observeWatchStatuses().distinctUntilChanged().shareIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        replay = 1,
+    )
     private val sourceAnimes = repository.observeAnimes().shareIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         replay = 1,
     )
 
-    private val displayRules = combine(filters, _trackerSettings) { selected, settings ->
-        LibraryDisplayRules(selected.base, selected.advanced, settings)
+    val tags: StateFlow<List<TagEntity>> = repository.observeTags().stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = emptyList(),
+    )
+
+    internal val filterSelection: StateFlow<TrackerFilterSelection> = filters
+    private val tokusatsuIds by lazy { loadTokusatsuIds(application.resources) }
+    internal fun selectFilmGroup(group: FilmGroup) {
+        filters.update { if (it.advanced.subjectType == "live_action") it.copy(filmGroup = group) else it }
+    }
+
+    private val displayRules = combine(filters, _trackerSettings, tags) { selected, settings, labels ->
+        val active = selected.filmGroup
+        val filmIds = if (active == FilmGroup.TOKUSATSU) {
+            kotlinx.coroutines.withContext(Dispatchers.IO) { tokusatsuIds }
+        } else emptySet()
+        LibraryDisplayRules(selected.base, selected.advanced, settings, active, active.tagIds(labels), filmIds)
     }
 
     val libraryState: StateFlow<TrackerLibraryState> = trackerLibraryState(
@@ -241,11 +289,14 @@ class TrackerViewModel(
     private val homeDateRefresh = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     fun refreshHomeDate() { homeDateRefresh.tryEmit(Unit) }
 
-    private val homeActivity = homeDateUpdates(homeDateRefresh).flatMapLatest { today ->
+    private val homeActivity = homeDateUpdates(
+        homeDateRefresh, com.animeow.app.ui.calendar.localCalendarDays(application),
+    ).flatMapLatest { clock ->
+        val today = clock.today
         val monday = today.with(java.time.temporal.TemporalAdjusters.previousOrSame(java.time.DayOfWeek.MONDAY))
         // Offset timestamps can cross two calendar dates at extreme time zones.
         combine(repository.observeLatestWatchRecords(), repository.observeWatchRecordsSince(monday.minusDays(2).toString())) { latest, recent ->
-            today to (recent + latest.map { WatchRecordEntity(it.id, it.animeId, 0, recordDate = it.recordDate) })
+            clock to (recent + latest.map { WatchRecordEntity(it.id, it.animeId, 0, recordDate = it.recordDate) })
         }
     }
     val homeSections: StateFlow<TrackerHomeSections> = combine(
@@ -254,11 +305,11 @@ class TrackerViewModel(
         displayRules.map { it.advanced.subjectType }.distinctUntilChanged(),
         showHomeModules,
     ) { source, activity, subjectType, show ->
-        val (today, records) = activity
+        val (clock, records) = activity
         if (!show) {
             TrackerHomeSections()
         } else {
-            buildTrackerHomeSections(source.filter { subjectType == "all" || normalizeSubjectType(it.subjectType) == normalizeSubjectType(subjectType) }, records, today = today)
+            buildTrackerHomeSections(source.inCollection(subjectType), records, today = clock.today, zone = clock.zone)
         }
     }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
@@ -267,7 +318,7 @@ class TrackerViewModel(
     )
 
     val statusOptions: StateFlow<List<String>> = combine(
-        repository.observeWatchStatuses(),
+        sourceStatuses,
         sourceAnimes,
         _trackerSettings,
     ) { configured, source, settings ->
@@ -278,29 +329,22 @@ class TrackerViewModel(
         initialValue = listOf("全部"),
     )
 
-    val actionStatusOptions = combine(repository.observeWatchStatuses(), sourceAnimes, _trackerSettings) { configured, source, settings ->
+    val actionStatusOptions = combine(sourceStatuses, sourceAnimes, _trackerSettings) { configured, source, settings ->
         com.animeow.app.data.preferences.statusOptionNames(configured, source.map { it.status }, settings.hiddenActionStatusIds)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     fun setProgressPlacement(value: com.animeow.app.data.preferences.CardProgressPlacement) = updateTrackerSettings { it.copy(progressPlacement = value) }
     fun setCoverProgressAlpha(value: Float) = updateTrackerSettings { it.copy(coverProgressAlpha = value.coerceIn(0.15f, 0.95f)) }
 
-    val statusColors: StateFlow<Map<String, Long>> = repository.observeWatchStatuses()
+    val readingLabels = sourceStatuses.map(::readingStatusLabels)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+
+    val statusColors: StateFlow<Map<String, Long>> = sourceStatuses
         .map { statuses -> statuses.associate { it.name to it.color } }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000),
             initialValue = emptyMap(),
-        )
-
-    val statusCounts: StateFlow<Map<String, Int>> = sourceAnimes
-        .map { animes ->
-            val byStatus = animes.groupBy { it.status }.mapValues { it.value.size }
-            mapOf("全部" to animes.size) + byStatus
-        }.flowOn(Dispatchers.Default).stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5_000),
-            initialValue = mapOf("全部" to 0),
         )
 
     val query = filters.map { it.base.query }.stateIn(viewModelScope, SharingStarted.Eagerly, "")
@@ -330,15 +374,9 @@ class TrackerViewModel(
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = emptyList(),
     )
-    val tags: StateFlow<List<TagEntity>> = repository.observeTags().stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = emptyList(),
-    )
-
     init {
         viewModelScope.launch {
-            combine(repository.observeWatchStatuses(), _trackerSettings, status) { statuses, settings, selected ->
+            combine(sourceStatuses, _trackerSettings, status) { statuses, settings, selected ->
                 statuses.any { it.id in settings.hiddenHomeStatusIds && it.name == selected }
             }.collect { hidden -> if (hidden) setStatus("全部") }
         }
@@ -366,8 +404,13 @@ class TrackerViewModel(
         if (_selectedAnimeIds.value.isNotEmpty()) return "请先结束当前多选，再应用筛选方案"
         val matches = value.tags.map { name -> tags.value.singleOrNull { it.name == name } ?: return "标签已变化，请调整方案后重试" }
         if (value.status != "全部" && value.status !in statusOptions.value) return "状态已变化或被隐藏，请调整方案后重试"
+        val group = FilmGroup.entries.firstOrNull { it.storageKey == value.filmGroup }
+            ?: return "影视分组已变化，请调整方案后重试"
+        if (group != FilmGroup.ALL && value.subjectType != "live_action") return "仅真人影视支持影视分组"
+        // Publish every condition together so observers never see the preceding plan's film group.
         filters.value = TrackerFilterSelection(BaseLibraryFilters(value.query, value.status, LibrarySort.fromStorage(value.sort), value.ascending),
-            AdvancedLibraryFilters(normalizeSubjectTypeFilter(value.subjectType), matches.map { it.id }.toSet(), value.matchAllTags, value.years.toSet()))
+            AdvancedLibraryFilters(normalizeSubjectTypeFilter(value.subjectType), matches.map { it.id }.toSet(), value.matchAllTags, value.years.toSet()),
+            group)
         viewModelScope.launch { trackerPreferences.update { it.copy(lastSelectedStatus = value.status,
             lastSubjectType = value.subjectType, lastSortKey = value.sort, sortAscending = value.ascending) } }
         return null
@@ -404,6 +447,7 @@ class TrackerViewModel(
                 matchAllTags = false,
                 years = nextYears,
             ),
+            filmGroup = if (nextSubjectType == "live_action") filters.value.filmGroup else FilmGroup.ALL,
         )
         viewModelScope.launch {
             trackerPreferences.update {
@@ -437,9 +481,20 @@ class TrackerViewModel(
 
     fun resetSort() { setSort(LibrarySort.RECENT) }
 
+    private var lastCollectionTab: String? = null
+
+    internal fun enterCollection(tab: String) {
+        // Selection mode belongs to the screen, while this model survives navigation.
+        clearSelection()
+        if (lastCollectionTab == tab) return
+        lastCollectionTab = tab
+        setSubjectType(tab)
+    }
+
     fun setSubjectType(value: String) {
         val normalized = normalizeSubjectTypeFilter(value)
-        filters.update { it.copy(advanced = it.advanced.copy(subjectType = normalized)) }
+        filters.update { it.copy(advanced = it.advanced.copy(subjectType = normalized),
+            filmGroup = if (normalized == "live_action") it.filmGroup else FilmGroup.ALL) }
         _trackerSettings.update { it.copy(lastSubjectType = normalized) }
         viewModelScope.launch { trackerPreferences.setLastSubjectType(normalized) }
     }
@@ -458,7 +513,7 @@ class TrackerViewModel(
 
     fun clearAdvancedFilters(subjectType: String = "all") {
         val normalized = normalizeSubjectTypeFilter(subjectType)
-        filters.update { it.copy(advanced = AdvancedLibraryFilters(subjectType = normalized)) }
+        filters.update { it.copy(advanced = AdvancedLibraryFilters(subjectType = normalized), filmGroup = FilmGroup.ALL) }
         _trackerSettings.update { it.copy(lastSubjectType = normalized) }
         viewModelScope.launch { trackerPreferences.setLastSubjectType(normalized) }
     }
@@ -475,8 +530,26 @@ class TrackerViewModel(
 
     fun setHomeBottomScope(value: HomeBottomScope) = updateTrackerSettings { it.copy(homeBottomScope = value) }
 
-    fun setBentoCollectionLayout(value: BentoCollectionLayout) =
-        updateTrackerSettings { it.copy(bentoCollectionLayout = value) }
+    private val layoutLock = kotlinx.coroutines.sync.Mutex()
+
+    fun setBentoCollectionLayout(value: BentoCollectionLayout) {
+        viewModelScope.launch {
+            layoutLock.withLock {
+                val old = VisualDraft(appearancePreferences.snapshot(), trackerPreferences.snapshot())
+                if (old.tracker.bentoCollectionLayout == value) return@withLock
+                val next = old.selectLayout(value)
+                if (next.appearance != old.appearance) appearancePreferences.restoreCardStyle(next.appearance)
+                try {
+                    trackerPreferences.update { current -> VisualDraft(old.appearance, current).selectLayout(value).tracker }
+                } catch (error: Exception) {
+                    if (next.appearance != old.appearance) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                        appearancePreferences.restoreCardStyle(old.appearance)
+                    }
+                    throw error
+                }
+            }
+        }
+    }
 
     fun setShowSubjectType(value: Boolean) = updateTrackerSettings { it.copy(showSubjectType = value) }
 
@@ -497,6 +570,7 @@ class TrackerViewModel(
     fun setStatusBadgeBackground(value: com.animeow.app.data.preferences.StatusBadgeBackground) = updateTrackerSettings { it.copy(statusBadgeBackground = value) }
     fun setStatusBadgeCustomColor(value: Long) = updateTrackerSettings { it.copy(statusBadgeCustomColor = value) }
 
+    fun setShowBangumiCardRating(value: Boolean) = updateTrackerSettings { it.copy(showBangumiCardRating = value) }
     fun setShowCoverRating(value: Boolean) = updateTrackerSettings { it.copy(showCoverRating = value) }
 
     fun setShowCoverProgress(value: Boolean) = updateTrackerSettings { it.copy(showCoverProgress = value) }
@@ -587,7 +661,8 @@ class TrackerViewModel(
         repository.undoBatchEpisodeProgress(change, appliedAt)
 
     suspend fun applyCollectionPosterPreset(preset: com.animeow.app.data.preferences.CollectionPosterPreset) {
-        trackerPreferences.update(preset::apply)
+        val appearance = appearancePreferences.snapshot()
+        trackerPreferences.update { preset.apply(VisualDraft(appearance, it).seedLayouts().tracker) }
         appearancePreferences.applyCollectionPosterStyle()
     }
 
@@ -616,9 +691,10 @@ class TrackerViewModel(
         tagIds: Set<Long>,
         remove: Boolean,
         newTags: List<com.animeow.app.data.BatchTagDraft>,
+        targets: Set<Long> = _selectedAnimeIds.value,
     ) {
-        repository.updateTagsForAnimes(_selectedAnimeIds.value, tagIds, remove, newTags)
-        clearSelection()
+        repository.updateTagsForAnimes(targets, tagIds, remove, newTags)
+        _selectedAnimeIds.update { it - targets }
     }
 
     suspend fun syncSelectedCovers(): CoverSyncSummary {
@@ -627,7 +703,9 @@ class TrackerViewModel(
         return result
     }
 
-    fun startBatchMetadataMatch(options: BatchMetadataOptions) = batchMetadata.startBatchMetadataMatch(options, _selectedAnimeIds.value)
+    fun startBatchMetadataMatch(options: BatchMetadataOptions, targets: Set<Long> = _selectedAnimeIds.value) =
+        batchMetadata.startBatchMetadataMatch(options, targets)
+    internal suspend fun previousMetadataReport() = batchMetadata.previousReport()
     fun retryBatchMetadataMatch() = batchMetadata.retryBatchMetadataMatch()
     fun skipCurrentMetadataMatch() = batchMetadata.skipCurrentMetadataMatch()
     fun cancelBatchMetadataMatch() = batchMetadata.cancelBatchMetadataMatch()
@@ -643,9 +721,7 @@ class TrackerViewModel(
         completionStatus = completionStatus,
     )
 
-    suspend fun restoreProgress(change: ProgressChange) {
-        repository.restoreProgress(change)
-    }
+    suspend fun restoreProgress(change: ProgressChange): Boolean = repository.restoreProgress(change)
 
     suspend fun cycleStatus(animeId: Long): StatusChange? = repository.cycleStatus(animeId)
 
@@ -689,7 +765,14 @@ class TrackerViewModel(
     }
 
     private fun updateTrackerSettings(transform: (TrackerSettings) -> TrackerSettings) {
-        viewModelScope.launch { trackerPreferences.update(transform) }
+        viewModelScope.launch {
+            layoutLock.withLock {
+                val appearance = appearancePreferences.snapshot()
+                trackerPreferences.update { current ->
+                    VisualDraft(appearance, transform(current)).keepOtherLayouts(VisualDraft(appearance, current)).tracker
+                }
+            }
+        }
     }
 
 
@@ -733,7 +816,7 @@ internal fun buildLibraryDisplayItems(
                 members = members,
             )
         }
-        .filter { searching || it.members.isNotEmpty() }
+        .filter { it.members.isNotEmpty() || (searching && rules.advanced.subjectType == "all") }
         .toList()
     val animeItems = filtered.asSequence()
         .filter { searching || it.seriesId == null || it.seriesId !in knownSeriesIds }
@@ -852,6 +935,7 @@ internal fun buildTrackerHomeSections(
     watchRecords: List<WatchRecordEntity>,
     recentLimit: Int = 12,
     today: java.time.LocalDate = java.time.LocalDate.now(),
+    zone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
 ): TrackerHomeSections {
     val recordOrder = compareBy<WatchRecordEntity> { it.recordDate.orEmpty() }.thenBy { it.id }
     val latestRecords = buildMap<Long, WatchRecordEntity> {
@@ -882,7 +966,7 @@ internal fun buildTrackerHomeSections(
         books = books,
         incomplete = source.filter { it.coverUrl.isNullOrBlank() || it.synopsis.isNullOrBlank() }.sortedWith(fallbackRecency),
         todaySchedule = source.filter { it.status.trim() !in com.animeow.app.data.REMINDER_STOP_STATUSES + "搁置" && (it.airDate == today.toString() || it.reminderDay == today.dayOfWeek.value) }.sortedBy { it.reminderTime },
-        recap = buildWeeklyRecap(source, watchRecords, today),
+        recap = buildWeeklyRecap(source, watchRecords, today, zone),
         date = today,
     )
 }
@@ -899,7 +983,6 @@ internal fun filterAndSortAnimes(
     years: Set<String> = emptySet(),
     ascending: Boolean = sort.defaultAscending,
 ): List<AnimeEntity> {
-    val normalizedFilter = normalizeSubjectTypeFilter(subjectType)
     // Only selected tags matter; build their membership index once per filter update.
     val selectedTagsByAnime = if (selectedTagIds.isEmpty()) emptyMap() else {
         val index = HashMap<Long, MutableSet<Long>>()
@@ -908,7 +991,7 @@ internal fun filterAndSortAnimes(
         }
         index
     }
-    return source.asSequence()
+    return source.inCollection(subjectType).asSequence()
     .filter { anime ->
         query.isBlank() ||
             anime.allTitles().any { it.contains(query, ignoreCase = true) } ||
@@ -916,9 +999,6 @@ internal fun filterAndSortAnimes(
             anime.review.orEmpty().contains(query, ignoreCase = true)
     }
     .filter { anime -> status == "全部" || anime.status == status }
-    .filter { anime ->
-        normalizedFilter == "all" || normalizeSubjectType(anime.subjectType) == normalizedFilter
-    }
     .filter { anime -> years.isEmpty() || years.any { anime.airDate?.startsWith(it) == true } }
     .filter { anime ->
         if (selectedTagIds.isEmpty()) {

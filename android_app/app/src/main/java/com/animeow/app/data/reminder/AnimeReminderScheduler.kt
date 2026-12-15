@@ -15,6 +15,8 @@ import com.animeow.app.MainActivity
 import com.animeow.app.data.local.AnimeEntity
 import com.animeow.app.data.local.AniMeowDatabase
 import com.animeow.app.data.preferences.ReminderPreferences
+import com.animeow.app.data.preferences.ReminderSettings
+import com.animeow.app.data.local.ReminderCandidate
 import java.time.DayOfWeek
 import java.time.Duration
 import java.time.LocalDateTime
@@ -25,6 +27,19 @@ import java.time.temporal.TemporalAdjusters
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+
+internal data class ReminderPlan(val id: Long, val status: String, val day: Int, val time: LocalTime)
+
+internal fun ReminderCandidate.planOrNull(): ReminderPlan? {
+    if (reminderDay !in 1..7) return null
+    val time = try { LocalTime.parse(reminderTime) } catch (_: java.time.format.DateTimeParseException) { return null }
+    return ReminderPlan(id, status, reminderDay, time)
+}
+
+internal fun AnimeEntity.reminderPlanOrNull(): ReminderPlan? {
+    if (deletedAt != null) return null
+    return ReminderCandidate(id, status, reminderDay ?: return null, reminderTime ?: return null).planOrNull()
+}
 
 data class ReminderSyncSummary(val configuredCount: Int, val exactAlarmsEnabled: Boolean)
 
@@ -52,6 +67,15 @@ class AnimeReminderScheduler(context: Context) {
         }.apply()
     }
 
+    fun pendingOccurrence(anime: AnimeEntity, leadMinutes: Int): Long? {
+        val time = anime.reminderTime?.let { runCatching { LocalTime.parse(it) }.getOrNull() } ?: return null
+        val signature = "${anime.reminderDay}|$time|$leadMinutes|${ZoneId.systemDefault().id}"
+        if (state.getString("signature_${anime.id}", null) != signature) return null
+        return state.getLong("due_${anime.id}", 0).takeIf {
+            it > 0L && it > state.getLong("processed_${anime.id}", 0)
+        }
+    }
+
     fun getReminderLimit(animeId: Long): Pair<Int?, String?> {
         // 0 是合法值，表示"设定次数已用尽"，界面据此显示已完成，而不是回退成一直循环。
         val remainingCount = if (state.contains("remaining_count_$animeId")) {
@@ -76,13 +100,18 @@ class AnimeReminderScheduler(context: Context) {
 
     /** 返回本次注册路径（"exact"/"inexact"）；null 表示按规则未注册（已暂停或无需提醒）。 */
     private suspend fun scheduleLocked(anime: AnimeEntity, afterDelivery: Boolean = false): String? {
-        val settings = ReminderPreferences(appContext).snapshot()
-        val day = anime.reminderDay
-        val time = anime.reminderTime?.let { runCatching { LocalTime.parse(it) }.getOrNull() }
+        val plan = anime.reminderPlanOrNull() ?: run {
+            stopScheduling(anime.id)
+            return null
+        }
+        return registerLocked(plan, ReminderPreferences(appContext).snapshot(), afterDelivery)
+    }
+
+    private fun registerLocked(anime: ReminderPlan, settings: ReminderSettings, afterDelivery: Boolean): String? {
+        val day = anime.day
+        val time = anime.time
         val isCompleted = anime.status.trim() in com.animeow.app.data.REMINDER_STOP_STATUSES
-        if (settings.paused || anime.deletedAt != null || day !in 1..7 || time == null ||
-            (settings.autoStopWhenCompleted && isCompleted)
-        ) {
+        if (settings.paused || (settings.autoStopWhenCompleted && isCompleted)) {
             stopScheduling(anime.id)
             return null
         }
@@ -98,7 +127,7 @@ class AnimeReminderScheduler(context: Context) {
         val previous = state.getLong("due_${anime.id}", 0)
         val due = if (state.getString("signature_${anime.id}", null) == signature &&
             previous > now - CATCH_UP_MILLIS && state.getLong("processed_${anime.id}", 0) < previous
-        ) previous else nextReminderOccurrence(day!!, time, leadMinutes = settings.leadMinutes).toInstant().toEpochMilli()
+        ) previous else nextReminderOccurrence(day, time, leadMinutes = settings.leadMinutes).toInstant().toEpochMilli()
 
         if (endOfUntilDay != null && due > endOfUntilDay) {
             stopScheduling(anime.id)
@@ -234,17 +263,16 @@ class AnimeReminderScheduler(context: Context) {
     }
 
     suspend fun syncAll(database: AniMeowDatabase): ReminderSyncSummary = mutex.withLock {
-        val configured = database.libraryDao().getActiveAnimes().filter { anime ->
-            anime.reminderDay in 1..7 && anime.reminderTime?.let { runCatching { LocalTime.parse(it) }.isSuccess } == true
-        }
+        val configured = database.libraryDao().getReminderCandidates().mapNotNull { it.planOrNull() }
         val activeIds = configured.map { it.id }.toSet()
         state.all.keys.filter { it.startsWith("due_") }.mapNotNull { it.removePrefix("due_").toLongOrNull() }
             .filterNot { it in activeIds }.forEach(::cancel)
         var exactCount = 0
         var inexactCount = 0
         var notRegistered = 0
-        configured.forEach { anime ->
-            when (scheduleLocked(anime)) {
+        val settings = if (configured.isEmpty()) null else ReminderPreferences(appContext).snapshot()
+        if (settings != null) configured.forEach { anime ->
+            when (registerLocked(anime, settings, afterDelivery = false)) {
                 "exact" -> exactCount++
                 "inexact" -> inexactCount++
                 else -> notRegistered++

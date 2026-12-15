@@ -8,6 +8,14 @@ import com.animeow.app.ui.theme.AppearanceSettings
 import org.json.JSONArray
 import org.json.JSONObject
 
+private val newerTrackerKeys = setOf(
+    "layoutCardStyles", "cardSurfaceOpacity", "statusFillOpacity", "ratingFillOpacity",
+    "detailTitleSizeSp", "detailTitleLines", "detailTitleWeight",
+    "detailCoverCornerDp", "detailCoverAspectRatio", "detailProgressBarHeightDp",
+    "seriesCoverStackStyle", "seriesCoverCornerDp", "seriesCoverAspectRatio",
+    "seriesTitleSizeSp", "seriesTitleLines", "seriesQuickEditSizeDp", "seriesQuickEditOpacity",
+)
+
 /**
  * A portable configuration bundle. Nullable sections preserve the semantics of v1 profiles,
  * which only contained appearance settings and therefore must not reset newer preferences.
@@ -19,7 +27,37 @@ data class ConfigurationBundle(
     val calendar: CalendarDisplaySettings? = null,
     val editor: AnimeEditorSettings? = null,
     val branding: PortableBrandingSettings? = null,
+    // A v2 file may predate detail, series and fill controls. Missing keys inherit
+    // the current device's settings, explicitly saved defaults still apply.
+    internal val omittedTrackerKeys: Set<String> = emptySet(),
+    // Calendar grids gained an independent cover switch after v2 profiles shipped.
+    internal val omittedCalendarDateCovers: Boolean = false,
 ) {
+    internal fun trackerFor(current: TrackerSettings): TrackerSettings {
+        val saved = tracker ?: return current
+        if (omittedTrackerKeys.isEmpty()) return saved
+        fun <T> pick(key: String, local: T, imported: T) = if (key in omittedTrackerKeys) local else imported
+        return saved.copy(
+            layoutCardStyles = pick("layoutCardStyles", current.layoutCardStyles, saved.layoutCardStyles),
+            cardSurfaceOpacity = pick("cardSurfaceOpacity", current.cardSurfaceOpacity, saved.cardSurfaceOpacity),
+            statusFillOpacity = pick("statusFillOpacity", current.statusFillOpacity, saved.statusFillOpacity),
+            ratingFillOpacity = pick("ratingFillOpacity", current.ratingFillOpacity, saved.ratingFillOpacity),
+            detailTitleSizeSp = pick("detailTitleSizeSp", current.detailTitleSizeSp, saved.detailTitleSizeSp),
+            detailTitleLines = pick("detailTitleLines", current.detailTitleLines, saved.detailTitleLines),
+            detailTitleWeight = pick("detailTitleWeight", current.detailTitleWeight, saved.detailTitleWeight),
+            detailCoverCornerDp = pick("detailCoverCornerDp", current.detailCoverCornerDp, saved.detailCoverCornerDp),
+            detailCoverAspectRatio = pick("detailCoverAspectRatio", current.detailCoverAspectRatio, saved.detailCoverAspectRatio),
+            detailProgressBarHeightDp = pick("detailProgressBarHeightDp", current.detailProgressBarHeightDp, saved.detailProgressBarHeightDp),
+            seriesCoverStackStyle = pick("seriesCoverStackStyle", current.seriesCoverStackStyle, saved.seriesCoverStackStyle),
+            seriesCoverCornerDp = pick("seriesCoverCornerDp", current.seriesCoverCornerDp, saved.seriesCoverCornerDp),
+            seriesCoverAspectRatio = pick("seriesCoverAspectRatio", current.seriesCoverAspectRatio, saved.seriesCoverAspectRatio),
+            seriesTitleSizeSp = pick("seriesTitleSizeSp", current.seriesTitleSizeSp, saved.seriesTitleSizeSp),
+            seriesTitleLines = pick("seriesTitleLines", current.seriesTitleLines, saved.seriesTitleLines),
+            seriesQuickEditSizeDp = pick("seriesQuickEditSizeDp", current.seriesQuickEditSizeDp, saved.seriesQuickEditSizeDp),
+            seriesQuickEditOpacity = pick("seriesQuickEditOpacity", current.seriesQuickEditOpacity, saved.seriesQuickEditOpacity),
+        )
+    }
+
     val sectionCount: Int
         get() = 1 + listOf(tracker, discovery, calendar, editor, branding).count { it != null }
 }
@@ -75,9 +113,17 @@ internal object ConfigurationBundleCodec {
     fun toJson(bundle: ConfigurationBundle): JSONObject = JSONObject()
         .put("schemaVersion", SCHEMA_VERSION)
         .put("appearance", AppearanceSettingsCodec.toJson(bundle.appearance))
-        .putOptional("tracker", bundle.tracker?.let(TrackerSettingsCodec::toJson))
+        .putOptional("tracker", bundle.tracker?.let { tracker ->
+            TrackerSettingsCodec.toJson(tracker).apply {
+                for (key in newerTrackerKeys) if (key in bundle.omittedTrackerKeys) remove(key)
+            }
+        })
         .putOptional("discovery", bundle.discovery?.let(::discoveryToJson))
-        .putOptional("calendar", bundle.calendar?.let(::calendarToJson))
+        .putOptional("calendar", bundle.calendar?.let { calendar ->
+            calendarToJson(calendar).apply {
+                if (bundle.omittedCalendarDateCovers) remove("showDateCovers")
+            }
+        })
         .putOptional("editor", bundle.editor?.let(::editorToJson))
         .putOptional("branding", bundle.branding?.let(::brandingToJson))
 
@@ -85,11 +131,17 @@ internal object ConfigurationBundleCodec {
         val appearanceJson = json.optJSONObject("appearance")
             ?: json.optJSONObject("settings")
             ?: json
+        val trackerJson = json.optJSONObject("tracker")
+        val calendarJson = json.optJSONObject("calendar")
         return ConfigurationBundle(
             appearance = AppearanceSettingsCodec.fromJson(appearanceJson),
-            tracker = json.optJSONObject("tracker")?.let(TrackerSettingsCodec::fromJson),
+            tracker = trackerJson?.let(TrackerSettingsCodec::fromJson),
+            omittedTrackerKeys = trackerJson?.let { fields ->
+                newerTrackerKeys.filterTo(mutableSetOf()) { fields.isNull(it) }
+            }.orEmpty(),
             discovery = json.optJSONObject("discovery")?.let(::discoveryFromJson),
-            calendar = json.optJSONObject("calendar")?.let(::calendarFromJson),
+            calendar = calendarJson?.let(::calendarFromJson),
+            omittedCalendarDateCovers = calendarJson?.isNull("showDateCovers") == true,
             editor = json.optJSONObject("editor")?.let(::editorFromJson),
             branding = json.optJSONObject("branding")?.let(::brandingFromJson),
         )
@@ -156,6 +208,7 @@ internal object ConfigurationBundleCodec {
         .put("markerStyle", value.markerStyle.storageKey)
         .put("density", value.density.storageKey)
         .put("showCovers", value.showCovers)
+        .put("showDateCovers", value.showDateCovers)
         .put("showLegend", value.showLegend)
         .put("moduleOrder", JSONArray(value.moduleOrder.map(CalendarModule::storageKey)))
         .put("hiddenModules", JSONArray(value.hiddenModules.map(CalendarModule::storageKey)))
@@ -165,6 +218,7 @@ internal object ConfigurationBundleCodec {
         preset = CalendarPagePreset.fromStorage(json.optString("preset")),
         markerStyle = CalendarMarkerStyle.fromStorage(json.optString("markerStyle")),
         density = CalendarContentDensity.fromStorage(json.optString("density")),
+        showDateCovers = json.optBoolean("showDateCovers", false),
         showCovers = json.optBoolean("showCovers", true),
         showLegend = json.optBoolean("showLegend", true),
         moduleOrder = json.stringValues("moduleOrder").mapNotNull(CalendarModule::fromStorage),

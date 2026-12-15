@@ -14,7 +14,6 @@ import com.animeow.app.data.preferences.ConfigurationBundle
 import com.animeow.app.data.preferences.ConfigurationProfileRepository
 import com.animeow.app.ui.icons.IconSettings
 import com.animeow.app.ui.icons.IconStyle
-import com.animeow.app.ui.legacy.AniMeowFrontendTheme
 import com.animeow.app.ui.preferences.CustomizationScreen
 import com.animeow.app.ui.preferences.CustomizationViewModel
 import com.animeow.app.ui.theme.*
@@ -45,12 +44,11 @@ class CustomizationTransitionTest {
         }
         compose.setContent {
             val settings by model.settings.collectAsStateWithLifecycle()
-            AniMeowTheme(settings) { AniMeowFrontendTheme(settings) {
+            AniMeowTheme(settings) {
                 CustomizationScreen(onBack = {}, onBrandingRequested = {}, viewModel = model)
-            } }
+            }
         }
         compose.waitUntil(10_000) { model.settings.value == starting }
-        compose.onNodeWithText("经典书架").performScrollTo().performClick()
     }
 
     @After fun restore() {
@@ -58,33 +56,19 @@ class CustomizationTransitionTest {
         original?.let { runBlocking { ConfigurationProfileRepository(app).applyConfiguration(it) } }
     }
 
-    @Test fun classicPresetConfirmsThenUndoRestoresTheActualPreviousSettings() {
+    @Test fun presetsKeepTheUnifiedInterface() {
         start()
-        compose.onNodeWithText("切换到经典界面？").assertIsDisplayed()
+        compose.onNodeWithText("整套外观预设").performScrollTo().performClick()
+        compose.onNodeWithText("经典书架").assertDoesNotExist()
+        compose.onNodeWithText("夜幕映厅").performScrollTo().performClick()
+        compose.waitUntil(5_000) { model.settings.value.appStyle == AppStyle.CYBER_GLASS }
         assertEquals(FrontendMode.MODERN, model.settings.value.frontendMode)
-        screenshot("classic-preset-confirm")
-        compose.onNodeWithText("保留当前界面").performClick()
-        assertEquals(FrontendMode.MODERN, model.settings.value.frontendMode)
-        compose.onNodeWithText("经典书架").performClick()
-        compose.onNodeWithText("确认切换").performClick()
-        compose.waitUntil(5_000) { model.settings.value.frontendMode == FrontendMode.LEGACY }
-        compose.onNodeWithText("外观定制").assertIsDisplayed()
-        compose.onNodeWithText("已切换经典界面。返回新版：我的 → 设置 → 界面版本。").assertIsDisplayed()
-        screenshot("classic-preset-undo")
-        compose.onNodeWithText("撤销").performClick()
-        compose.waitUntil(5_000) { model.settings.value.frontendMode == FrontendMode.MODERN }
-        assertEquals(starting, model.settings.value)
-        compose.onNodeWithText("外观定制").assertIsDisplayed()
+        screenshot("unified-preset")
     }
 
-    @Test fun quickUndoExpiresAfterFiveSecondsWithoutChangingTheChosenPreset() {
-        start()
-        compose.onNodeWithText("确认切换").performClick()
-        compose.waitUntil(5_000) { model.settings.value.frontendMode == FrontendMode.LEGACY }
-        compose.onNodeWithText("撤销").assertIsDisplayed()
-        compose.waitUntil(8_000) { model.uiState.value.classicUndoDeadline == null }
-        compose.onNodeWithText("已切换经典界面。返回新版：我的 → 设置 → 界面版本。").assertDoesNotExist()
-        assertEquals(FrontendMode.LEGACY, model.settings.value.frontendMode)
+    @Test fun presetRespectsMotionPreference() {
+        val initial = starting.copy(motionLevel = MotionLevel.REDUCED)
+        AppearanceSuite.entries.forEach { assertEquals(MotionLevel.REDUCED, it.apply(initial).motionLevel) }
     }
 
     private fun screenshot(name: String) {

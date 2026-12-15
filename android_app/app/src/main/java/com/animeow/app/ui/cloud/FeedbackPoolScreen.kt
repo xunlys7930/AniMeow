@@ -43,10 +43,10 @@ fun FeedbackPoolScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
-    var content by rememberSaveable { mutableStateOf("") }
-    var composing by rememberSaveable { mutableStateOf(false) }
+    var content by rememberSaveable(state.session?.userId) { mutableStateOf("") }
+    var composing by rememberSaveable(state.session?.userId) { mutableStateOf(false) }
     var discard by remember { mutableStateOf(false) }
-    var filter by rememberSaveable { mutableStateOf("all") }
+    var filter by rememberSaveable(state.session?.userId) { mutableStateOf("all") }
     val filtered = state.feedback.filter { item ->
         when (filter) {
             "mine" -> state.session?.let { item.userId == it.userId || item.username == it.username } == true
@@ -130,7 +130,7 @@ fun FeedbackPoolScreen(
     if (composing) com.animeow.app.ui.components.StableModalBottomSheet(onDismissRequest = { if (content.isNotBlank()) discard = true else composing = false }) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding().padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("分享一个想法", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            Text("反馈公开可见，请勿填写密码、令牌或个人隐私。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("将以 ${state.session?.username.orEmpty()} 的身份公开提交文字，不附加诊断日志。请勿填写密码或个人隐私。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             OutlinedTextField(content, { content = it.take(1000) }, Modifier.fillMaxWidth(),
                 placeholder = { Text("发生了什么？你期待怎样的体验？\n遇到问题时，请附上复现步骤。") },
                 minLines = 4, maxLines = 7, supportingText = { Text("${content.length}/1000") })

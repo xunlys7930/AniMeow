@@ -69,10 +69,10 @@ internal class BangumiRelayService(
     }
 
     /** 自己的动画收藏（含私密）一页，返回与 Bangumi `/v0/users/-/collections` 同构的 JSON。 */
-    suspend fun fetchMyAnimeCollectionsPage(offset: Int, limit: Int): String {
+    suspend fun fetchMyAnimeCollectionsPage(offset: Int, limit: Int, subjectType: Int = 2): String {
         val root = request(
             "GET",
-            "/api/auth/bangumi/relay/me/collections?subject_type=2&limit=${limit.coerceIn(1, 50)}&offset=${offset.coerceAtLeast(0)}",
+            "/api/auth/bangumi/relay/me/collections?subject_type=$subjectType&limit=${limit.coerceIn(1, 50)}&offset=${offset.coerceAtLeast(0)}",
             null,
         )
         return (root.optJSONObject("data") ?: JSONObject()).toString()

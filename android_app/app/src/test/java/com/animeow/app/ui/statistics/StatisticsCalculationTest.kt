@@ -3,6 +3,7 @@ package com.animeow.app.ui.statistics
 import com.animeow.app.data.local.AnimeEntity
 import com.animeow.app.data.local.AnimeTagEntity
 import com.animeow.app.data.local.EpisodeDetailEntity
+import com.animeow.app.data.local.RewatchEvent
 import com.animeow.app.data.local.TagEntity
 import com.animeow.app.data.local.WatchRecordEntity
 import com.animeow.app.data.local.WatchStatusEntity
@@ -11,6 +12,94 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class StatisticsCalculationTest {
+    @Test fun twoAnimeEpisodesUseOnlyOneFallbackEvenWithBooksAndLiveAction() {
+        val works = listOf(
+            AnimeEntity(id = 1, title = "动画", watchedEpisodes = 2),
+            AnimeEntity(id = 2, title = "书", subjectType = "book", watchedEpisodes = 12),
+            AnimeEntity(id = 3, title = "真人影视", subjectType = "live_action", watchedEpisodes = 8),
+        )
+        val details = listOf(EpisodeDetailEntity(1, 1, durationMinutes = 20), EpisodeDetailEntity(3, 1, durationMinutes = 100))
+        val stats = calculateStatistics(works, emptyList(), emptyList(), emptyList(),
+            today = LocalDate.of(2026, 12, 14), episodeDetails = details, includeActivityDetails = true)
+        assertEquals(44L, stats.watchMinutes)
+        assertEquals("44 分钟", formatEstimatedWatchTime(stats.watchMinutes))
+        assertEquals(true, stats.activityByMonth.isEmpty())
+    }
+
+    @Test
+    fun activityBreakdownMatchesTotalsAcrossZonesUndoAndInactiveWorksAndStaysLocal() {
+        val works = listOf(AnimeEntity(id = 8, title = "同名"), AnimeEntity(id = 9, title = "同名"))
+        val time = "2026-12-31T18:30:00Z"
+        val records = listOf(
+            WatchRecordEntity(animeId = 8, episode = 1, recordDate = time),
+            WatchRecordEntity(animeId = 9, episode = 1, recordDate = "2027-01-01"),
+            WatchRecordEntity(animeId = 8, episode = 2, recordDate = "2025-12-31"),
+            WatchRecordEntity(animeId = 8, episode = 3, recordDate = "invalid"),
+            WatchRecordEntity(animeId = 99, episode = 1, recordDate = time),
+        )
+        val actions = listOf("START", "MANUAL", "PLAYBACK", "UNDO").mapIndexed { index, action ->
+            RewatchEvent("event-$index", 8, index, "round", action, index, 4, time)
+        }
+        fun calculate(zone: String, local: Boolean = true) = calculateStatistics(
+            works, emptyList(), emptyList(), records, today = LocalDate.of(2027, 1, 1),
+            zone = java.time.ZoneId.of(zone), rewatchEvents = actions, includeActivityDetails = local,
+        )
+        val utc = calculate("UTC")
+        val east = calculate("Asia/Shanghai")
+        val repeated = MonthlyWorkActivity(8, "同名", 2, 1)
+        val other = MonthlyWorkActivity(9, "同名", 1, 0)
+        assertEquals(mapOf("2026-12" to listOf(repeated), "2027-01" to listOf(other)), utc.activityByMonth)
+        assertEquals(mapOf("2027-01" to listOf(repeated, other)), east.activityByMonth)
+        for (stats in listOf(utc, east)) {
+            assertEquals(12, stats.monthlyActivity.size)
+            for (month in stats.monthlyActivity) {
+                assertEquals(month.count, stats.activityByMonth[month.filterValue].orEmpty().sumOf { it.count })
+            }
+        }
+        assertEquals(east.copy(activityByMonth = emptyMap()), calculate("Asia/Shanghai", local = false))
+        val summary = calculateStatistics(works, emptyList(), emptyList(), records, today = LocalDate.of(2027, 1, 1))
+        assertEquals(emptyMap<String, List<MonthlyWorkActivity>>(), summary.activityByMonth)
+    }
+
+    @Test fun sameMondayInTwoZonesMovesTheSameRecordAcrossMonthAndWeekBoundaries() {
+        val day = LocalDate.of(2026, 6, 1)
+        val works = listOf(AnimeEntity(id = 8, title = "月末"))
+        val records = listOf(WatchRecordEntity(id = 7, animeId = 8, episode = 1, recordDate = "2026-05-31T23:30:00Z"))
+        for (name in listOf("UTC", "Asia/Shanghai")) {
+            val zone = java.time.ZoneId.of(name)
+            val stats = calculateStatistics(works, emptyList(), emptyList(), records, today = day, zone = zone)
+            val recap = com.animeow.app.ui.tracker.buildTrackerHomeSections(works, records, today = day, zone = zone).recap
+            val events = com.animeow.app.ui.calendar.buildCalendarEvents(works, records, java.time.YearMonth.from(day), zone = zone)
+            val expected = if (name == "UTC") 0 else 1
+            assertEquals(expected, recap.episodeCount)
+            assertEquals(expected, stats.monthlyActivity.last().count)
+            assertEquals(1 - expected, stats.monthlyActivity.dropLast(1).last().count)
+            assertEquals(expected, events.count { it.date == day })
+            assertEquals(1, stats.currentStreakDays)
+        }
+    }
+
+    @Test fun liveActionClosesOverviewGapWithoutAddingAnimationMinutes() {
+        val library = List(86) { index ->
+            val type = when {
+                index < 71 -> "anime"
+                index < 82 -> "book"
+                else -> "live_action"
+            }
+            AnimeEntity(id = index + 1L, title = "同名作品", subjectType = type, watchedEpisodes = 1)
+        }
+        fun stats(rows: List<AnimeEntity>) = calculateStatistics(rows, emptyList(), emptyList(), emptyList())
+        val state = stats(library)
+        assertEquals(86, state.totalAnime)
+        assertEquals(71, state.animeCount)
+        assertEquals(11, state.bookCount)
+        assertEquals(4, state.liveActionCount)
+        assertEquals(71 * 24L, state.watchMinutes)
+        val removed = stats(library.dropLast(1))
+        assertEquals(85, removed.totalAnime)
+        assertEquals(3, removed.liveActionCount)
+    }
+
     @Test fun booksNeverBecomeAnimationMinutesAndOverflowIsClamped() {
         val book = AnimeEntity(id = 1, title = "书籍", subjectType = "book", watchedEpisodes = 30)
         val animation = AnimeEntity(id = 2, title = "动画", watchedEpisodes = 2)

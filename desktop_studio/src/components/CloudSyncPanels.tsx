@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { formatBytes, studioApi } from '../api'
 import type { DesktopUpdaterController } from '../hooks/useDesktopUpdater'
-import { emitCloudSessionChanged } from '../utils/cloudSessionEvent'
+import { CLOUD_SESSION_CHANGED_EVENT, emitCloudSessionChanged } from '../utils/cloudSessionEvent'
+import { BangumiSyncComparison } from './BangumiSyncComparison'
 import { DesktopUpdateCard } from './DesktopUpdateCard'
 import { LoadingSpinner } from './LoadingIndicator'
 import type {
   BangumiAuthorizeStart,
-  BangumiDiffRow,
   CloudBackupRow,
   CuratorItem,
   DesktopRestoreStrategy,
@@ -20,11 +20,11 @@ interface CloudSyncPanelsProps {
   defaultRestoreStrategy: DesktopRestoreStrategy
   busyMessage: string | null
   updater: DesktopUpdaterController
-  runTask: (label: string, fn: () => Promise<void>) => Promise<void>
+  runTask: (label: string, fn: () => Promise<void>, showBanner?: boolean) => Promise<void>
   onNotice: (message: string) => void
   onRefreshAll: () => Promise<void>
   /** 将云端下载的 .animeow.zip 暂存路径直接喂给页面现有的三栏差异对账器 */
-  onFeedBackupToReconciler: (zipPath: string, sourceLabel: string) => Promise<void>
+  onFeedBackupToReconciler: (zipPath: string, sourceLabel: string, owner:number) => Promise<void>
   focusLoginSeq?: number
 }
 
@@ -48,17 +48,6 @@ function formatBackupTime(row: CloudBackupRow): string {
   return (row.createdAt || row.uploadDate || '上传时间未知').slice(0, 19).replace('T', ' ')
 }
 
-function bangumiDiffBadge(kind: BangumiDiffRow['diffKind']): { label: string; className: string } {
-  switch (kind) {
-    case 'changed':
-      return { label: '进度/评分差异', className: 'badge badge-accent' }
-    case 'only_remote':
-      return { label: '仅 Bangumi 收录', className: 'badge badge-vault' }
-    case 'only_local':
-      return { label: '仅本机收录', className: 'badge badge-mobile' }
-  }
-}
-
 /**
  * M3 云同步三大工作面：追番喵云账号与更新检查、云端 .animeow.zip 备份列表、Bangumi OAuth 双向对比同步。
  */
@@ -80,6 +69,8 @@ export function CloudSyncPanels({
   const [showAdvancedEndpoint, setShowAdvancedEndpoint] = useState<boolean>(false)
 
   const [session, setSession] = useState<PublicCloudSessionInfo>(LOGGED_OUT_SESSION)
+  const identity=useRef<PublicCloudSessionInfo['userId']>(null)
+  const generation=useRef(0)
   const applySession = useCallback((next: PublicCloudSessionInfo) => {
     setSession(next)
     emitCloudSessionChanged(next)
@@ -100,31 +91,38 @@ export function CloudSyncPanels({
   const [bgmAuthStart, setBgmAuthStart] = useState<BangumiAuthorizeStart | null>(null)
   const [bgmCallbackInput, setBgmCallbackInput] = useState<string>('')
   const [confirmUnbindBgm, setConfirmUnbindBgm] = useState<boolean>(false)
-  const [bgmDiffs, setBgmDiffs] = useState<BangumiDiffRow[]>([])
-  const [bgmPreviewed, setBgmPreviewed] = useState<boolean>(false)
-  const [bgmFilter, setBgmFilter] = useState<'all' | BangumiDiffRow['diffKind']>('all')
-  const [selectedBgmSubjects, setSelectedBgmSubjects] = useState<Set<number>>(new Set())
-  const [preferRemoteOnConflict, setPreferRemoteOnConflict] = useState<boolean>(
-    () => defaultRestoreStrategy === 'REPLACE'
-  )
-  const bgmConflictManuallyToggledRef = useRef(false)
-
   useEffect(() => {
-    if (!bgmConflictManuallyToggledRef.current) {
-      setPreferRemoteOnConflict(defaultRestoreStrategy === 'REPLACE')
+    const onSessionChanged = (event: Event) => {
+      const next = (event as CustomEvent<PublicCloudSessionInfo>).detail
+      if (!next) return
+      if(identity.current!==next.userId||!next.loggedIn){
+        generation.current++
+        identity.current=next.userId
+        setConfirmDeleteBackupId(null);setCloudBackups([]);setBackupsLoaded(false);setBackupsLoadError(null)
+        setConfirmUnbindBgm(false);setBgmCallbackInput('');setBgmAuthStart(null)
+      }
+      setSession(next)
+      if (!next.loggedIn || next.bangumi) {
+        setBgmCallbackInput('')
+        setBgmAuthStart(null)
+      }
     }
-  }, [defaultRestoreStrategy])
+    window.addEventListener(CLOUD_SESSION_CHANGED_EVENT, onSessionChanged)
+    return () => window.removeEventListener(CLOUD_SESSION_CHANGED_EVENT, onSessionChanged)
+  }, [])
 
   const animeById = useMemo(() => {
     const map = new Map<number, CuratorItem>()
     for (const it of items) {
-      if (it.kind === 'anime') map.set(it.id, it)
+      if (it.kind === 'anime' || it.kind === 'live_action') map.set(it.id, it)
     }
     return map
   }, [items])
 
   const loadCloudBackups = useCallback(async () => {
+    const token=++generation.current
     const rows = await studioApi.listCloudBackups()
+    if(token!==generation.current)return
     setCloudBackups(rows)
     setBackupsLoadError(null)
     setBackupsLoaded(true)
@@ -138,13 +136,14 @@ export function CloudSyncPanels({
         setApiBase(cfg.apiBase)
         setApiBaseDraft(cfg.apiBase)
         applySession(sess)
+        const token=generation.current
         if (sess.loggedIn) {
           // 后台同步 /api/user/me，确保在手机端新绑定/解绑的 Bangumi 账号立即在桌面端生效
           setRefreshingSession(true)
           studioApi
             .refreshCloudSession()
             .then((fresh) => {
-              if (!cancelled) applySession(fresh)
+              if (!cancelled&&identity.current===sess.userId&&fresh.userId===sess.userId) applySession(fresh)
             })
             .catch((err) => {
               console.warn('[CloudSyncPanels] 刷新云端会话失败:', err)
@@ -155,7 +154,7 @@ export function CloudSyncPanels({
           studioApi
             .listCloudBackups()
             .then((rows) => {
-              if (!cancelled) {
+              if (!cancelled&&token===generation.current) {
                 setCloudBackups(rows)
                 setBackupsLoadError(null)
                 setBackupsLoaded(true)
@@ -163,7 +162,7 @@ export function CloudSyncPanels({
             })
             .catch((err) => {
               console.warn('[CloudSyncPanels] 初始加载云端备份列表失败:', err)
-              if (!cancelled) {
+              if (!cancelled&&token===generation.current) {
                 setBackupsLoadError(err instanceof Error ? err.message : String(err))
                 setBackupsLoaded(true)
               }
@@ -251,8 +250,6 @@ export function CloudSyncPanels({
       setCloudBackups([])
       setBackupsLoadError(null)
       setBackupsLoaded(false)
-      setBgmDiffs([])
-      setBgmPreviewed(false)
       setBgmAuthStart(null)
       onNotice('已退出云账号')
     })
@@ -280,14 +277,23 @@ export function CloudSyncPanels({
       }
     )
 
+  async function checkSource(row:CloudBackupRow){
+    const [now,config,backups]=await Promise.all([studioApi.getCloudSession(),studioApi.getCloudConfig(),studioApi.listCloudBackups()])
+    if(!now.loggedIn||!now.userId||now.userId!==session.userId||config.apiBase!==apiBase||
+      !backups.some(b=>b.id===row.id&&b.contentHash===row.contentHash&&b.createdAt===row.createdAt&&b.payloadSize===row.payloadSize))
+      throw Error('账号或备份已变化，请刷新后重新选择')
+    return now.userId
+  }
   const handleDownloadAndDiff = (row: CloudBackupRow) =>
     runTask('正在下载云备份并对比差异...', async () => {
+      const owner=await checkSource(row)
       const localZipPath = await studioApi.downloadCloudBackup(row.id, row.contentHash)
-      await onFeedBackupToReconciler(localZipPath, `云端备份（${formatBackupTime(row)}）`)
+      await onFeedBackupToReconciler(localZipPath, `云端备份（${formatBackupTime(row)}）`,owner)
     })
 
   const handleDeleteCloudBackup = (row: CloudBackupRow) =>
     runTask('正在删除云端备份...', async () => {
+      await checkSource(row)
       await studioApi.deleteCloudBackup(row.id)
       setConfirmDeleteBackupId(null)
       await loadCloudBackups()
@@ -299,7 +305,7 @@ export function CloudSyncPanels({
       const start = await studioApi.startBangumiOAuth()
       setBgmAuthStart(start)
       await studioApi.openHttpsUrl(start.authorizeUrl)
-      onNotice('已在系统浏览器打开 Bangumi 授权页，授权完成后请将回调链接或票据粘贴到下方输入框')
+      onNotice('请在浏览器点击「授权」。如果浏览器询问是否打开追番喵，请选择打开。')
     })
 
   const handleCompleteBgmOAuth = () =>
@@ -307,9 +313,7 @@ export function CloudSyncPanels({
       const ticket = bgmCallbackInput.trim()
       if (!ticket) throw new Error('请粘贴浏览器授权后的完整回调 URL 或授权票据')
       const updated = await studioApi.completeBangumiOAuth(ticket, bgmAuthStart?.state ?? null)
-      setSession(updated)
-      setBgmCallbackInput('')
-      setBgmAuthStart(null)
+      applySession(updated)
       onNotice(
         `Bangumi 账号已绑定：${updated.bangumi?.nickname || updated.bangumi?.username || '已连接'}`
       )
@@ -318,89 +322,10 @@ export function CloudSyncPanels({
   const handleUnbindBgm = () =>
     runTask('正在解除 Bangumi 账号绑定...', async () => {
       const updated = await studioApi.unbindBangumiOAuth()
-      setSession(updated)
+      applySession(updated)
       setConfirmUnbindBgm(false)
-      setBgmDiffs([])
-      setBgmPreviewed(false)
       onNotice('已解除 Bangumi OAuth 绑定')
     })
-
-  const handlePreviewBgmSync = () =>
-    runTask('正在拉取 Bangumi 动画收藏并与本机库生成双向差异表...', async () => {
-      const rows = await studioApi.previewBangumiSync()
-      setBgmDiffs(rows)
-      setBgmPreviewed(true)
-      const defaultSelected = new Set<number>()
-      for (const r of rows) {
-        if (r.diffKind === 'only_remote' || r.diffKind === 'changed') {
-          defaultSelected.add(r.subjectId)
-        }
-      }
-      setSelectedBgmSubjects(defaultSelected)
-      onNotice(`Bangumi 对比完成：共检出 ${rows.length} 项差异`)
-    })
-
-  const handlePullBgmSelected = () =>
-    runTask('正在将选中的 Bangumi 收藏变更合并至本机...', async () => {
-      const targetRows = bgmDiffs.filter(
-        (r) => selectedBgmSubjects.has(r.subjectId) && r.diffKind !== 'only_local'
-      )
-      if (targetRows.length === 0) {
-        throw new Error('请至少勾选一条「仅 Bangumi 收录」或「进度/评分差异」条目')
-      }
-      const affected = await studioApi.pullBangumiSync(targetRows, preferRemoteOnConflict)
-      await onRefreshAll()
-      const nextRows = await studioApi.previewBangumiSync()
-      setBgmDiffs(nextRows)
-      setSelectedBgmSubjects(new Set())
-      onNotice(`已合并 ${affected} 条 Bangumi 动画记录至本机库，并刷新差异列表`)
-    })
-
-  const handlePushOneBgm = (row: BangumiDiffRow) =>
-    runTask(`正在将《${row.title}》的本机进度与评分上报至 Bangumi...`, async () => {
-      if (row.localAnimeId == null) {
-        throw new Error('该条目尚未在本地建档，请先拉取到本地')
-      }
-      const localItem = animeById.get(row.localAnimeId)
-      if (!localItem) {
-        throw new Error('未在当前藏品列表中找到对应本地动画，请刷新后重试')
-      }
-      await studioApi.pushOneBangumiAnime(
-        row.subjectId,
-        localItem.status,
-        localItem.progressPrimary,
-        localItem.rawRating
-      )
-      const nextRows = await studioApi.previewBangumiSync()
-      setBgmDiffs(nextRows)
-      onNotice(`已将《${row.title}》上报同步至 Bangumi`)
-    })
-
-  const filteredBgmDiffs = useMemo(() => {
-    if (bgmFilter === 'all') return bgmDiffs
-    return bgmDiffs.filter((r) => r.diffKind === bgmFilter)
-  }, [bgmDiffs, bgmFilter])
-
-  const bgmCounts = useMemo(() => {
-    let changed = 0
-    let onlyRemote = 0
-    let onlyLocal = 0
-    for (const r of bgmDiffs) {
-      if (r.diffKind === 'changed') changed++
-      else if (r.diffKind === 'only_remote') onlyRemote++
-      else onlyLocal++
-    }
-    return { changed, onlyRemote, onlyLocal }
-  }, [bgmDiffs])
-
-  const toggleBgmCheck = (subjectId: number) => {
-    setSelectedBgmSubjects((prev) => {
-      const next = new Set(prev)
-      if (next.has(subjectId)) next.delete(subjectId)
-      else next.add(subjectId)
-      return next
-    })
-  }
 
   return (
     <>
@@ -743,15 +668,15 @@ export function CloudSyncPanels({
         )}
       </section>
 
-      {/* 模块 C：Bangumi OAuth 授权与双向对比同步 */}
+      {/* 模块 C：Bangumi 收藏同步 */}
       <section className="card-box">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 }}>
           <div>
             <div className="heading-font" style={{ fontSize: '1.1538rem', fontWeight: 700 }}>
-              Bangumi OAuth 授权与双向对比同步
+              Bangumi 收藏同步
             </div>
             <div style={{ color: 'var(--text-secondary)', fontSize: '0.9231rem', marginTop: 2 }}>
-              支持双向同步：下行从 Bangumi 拉取动画收藏与进度对比合并，上行将本机进度与评分逐部上报到 Bangumi。
+              对比动画状态、评分、集数、标签与短评，逐项选择方向。若已开启自动上传，主动对比时将提交本机单边修改的非空标签或短评。
             </div>
           </div>
           {session.bangumi ? (
@@ -789,7 +714,7 @@ export function CloudSyncPanels({
                 disabled={Boolean(busyMessage)}
                 onClick={() => void handleStartBgmOAuth()}
               >
-                1. 在浏览器打开 Bangumi OAuth 授权
+                在浏览器打开 Bangumi 授权
               </button>
               {bgmAuthStart && (
                 <button
@@ -799,12 +724,12 @@ export function CloudSyncPanels({
                   重新打开授权页
                 </button>
               )}
-              {bgmAuthStart && (
-                <span className="mono" style={{ fontSize: '0.8462rem', color: 'var(--text-muted)' }}>
-                  state: {bgmAuthStart.state.slice(0, 12)}…
-                </span>
-              )}
             </div>
+            {bgmAuthStart && (
+              <div role="status" style={{ color: 'var(--text-secondary)', fontSize: '0.9231rem' }}>
+                等待浏览器授权。请保持追番喵运行。若浏览器未返回追番喵，可在下方粘贴回调链接或授权票据。
+              </div>
+            )}
 
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <input
@@ -812,7 +737,7 @@ export function CloudSyncPanels({
                 style={{ flex: 1, minWidth: 260 }}
                 value={bgmCallbackInput}
                 onChange={(e) => setBgmCallbackInput(e.target.value)}
-                placeholder="2. 授权完成后，粘贴回调 URL（含 ticket / code）或授权票据..."
+                placeholder="手动粘贴回调链接或授权票据"
               />
               <button
                 className="btn btn-primary"
@@ -824,40 +749,16 @@ export function CloudSyncPanels({
             </div>
           </div>
         ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                <button
-                  className="btn btn-primary"
-                  disabled={Boolean(busyMessage)}
-                  onClick={() => void handlePreviewBgmSync()}
-                >
-                  对比本机与 Bangumi 差异
-                </button>
-                {bgmPreviewed && (
-                  <>
-                    <div className="segmented-group">
-                      {(
-                        [
-                          ['all', `全部 (${bgmDiffs.length})`],
-                          ['changed', `差异 (${bgmCounts.changed})`],
-                          ['only_remote', `仅 Bangumi (${bgmCounts.onlyRemote})`],
-                          ['only_local', `仅本机 (${bgmCounts.onlyLocal})`]
-                        ] as const
-                      ).map(([k, lbl]) => (
-                        <button
-                          key={k}
-                          className={`segmented-btn ${bgmFilter === k ? 'active' : ''}`}
-                          onClick={() => setBgmFilter(k)}
-                        >
-                          {lbl}
-                        </button>
-                      ))}
-                    </div>
-                  </>
-                )}
-              </div>
-
+          <BangumiSyncComparison
+            key={JSON.stringify([apiBase, session.userId, session.bangumi.id])}
+            owner={encodeURIComponent(apiBase)+'/'+String(session.userId)}
+            account={session.bangumi}
+            items={items} animeById={animeById}
+            busy={Boolean(busyMessage) || refreshingSession}
+            runTask={runTask}
+            onNotice={onNotice}
+            onRefreshAll={onRefreshAll}
+            bindingActions={
               <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
                 {confirmUnbindBgm ? (
                   <>
@@ -884,128 +785,8 @@ export function CloudSyncPanels({
                   </button>
                 )}
               </div>
-            </div>
-
-            {bgmPreviewed && (
-              bgmDiffs.length === 0 ? (
-                <div
-                  style={{
-                    padding: '8px 10px',
-                    border: '1px solid var(--border-subtle)',
-                    color: 'var(--positive)',
-                    fontSize: '0.9231rem'
-                  }}
-                >
-                  当前本机已关联的 Bangumi 动画条目与 Bangumi 收藏状态、集数和评分完全一致。
-                </div>
-              ) : (
-                <>
-                  <div
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      flexWrap: 'wrap',
-                      gap: 8,
-                      padding: '6px 10px',
-                      background: 'var(--bg-canvas)',
-                      border: '1px solid var(--border-subtle)',
-                      borderRadius: 'var(--radius-sm)'
-                    }}
-                  >
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.923rem' }}>
-                      <input
-                        type="checkbox"
-                        checked={preferRemoteOnConflict}
-                        onChange={(e) => {
-                          bgmConflictManuallyToggledRef.current = true
-                          setPreferRemoteOnConflict(e.target.checked)
-                        }}
-                      />
-                      拉取时遇冲突以 Bangumi 记录的状态/评分为准（不勾选则保留本机已有进度优先）
-                    </label>
-                    <button
-                      className="btn btn-primary"
-                      disabled={Boolean(busyMessage) || selectedBgmSubjects.size === 0}
-                      onClick={() => void handlePullBgmSelected()}
-                    >
-                      拉取已选 {selectedBgmSubjects.size} 项合并到本地
-                    </button>
-                  </div>
-
-                  <div
-                    style={{
-                      maxHeight: 280,
-                      overflow: 'auto',
-                      border: '1px solid var(--border-subtle)',
-                      borderRadius: 'var(--radius-sm)'
-                    }}
-                  >
-                    <table className="curator-table">
-                      <thead>
-                        <tr>
-                          <th style={{ width: 34 }}>选</th>
-                          <th style={{ width: '32%' }}>动画标题 (Subject ID)</th>
-                          <th style={{ width: '24%' }}>本机状态与进度</th>
-                          <th style={{ width: '24%' }}>Bangumi 记录</th>
-                          <th style={{ width: 118 }}>上行同步</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {filteredBgmDiffs.map((row) => {
-                          const badge = bangumiDiffBadge(row.diffKind)
-                          const canPull = row.diffKind !== 'only_local'
-                          const canPush = row.localAnimeId != null && animeById.has(row.localAnimeId)
-                          return (
-                            <tr key={row.subjectId}>
-                              <td>
-                                <input
-                                  type="checkbox"
-                                  disabled={!canPull}
-                                  checked={canPull && selectedBgmSubjects.has(row.subjectId)}
-                                  onChange={() => toggleBgmCheck(row.subjectId)}
-                                  title={canPull ? '勾选后随本次拉取合并到本地' : '仅本机条目请使用右侧单部上报'}
-                                />
-                              </td>
-                              <td title={`${row.title} (#${row.subjectId})`}>
-                                <span className={badge.className} style={{ marginRight: 6 }}>
-                                  {badge.label}
-                                </span>
-                                <strong className="heading-font">{row.title}</strong>
-                                <span className="mono" style={{ marginLeft: 5, fontSize: '0.8077rem', color: 'var(--text-muted)' }}>
-                                  #{row.subjectId}
-                                </span>
-                              </td>
-                              <td className="mono" style={{ color: 'var(--text-secondary)' }}>
-                                {row.localSummary}
-                              </td>
-                              <td className="mono" style={{ fontWeight: 600 }}>
-                                {row.remoteSummary}
-                              </td>
-                              <td>
-                                {canPush ? (
-                                  <button
-                                    className="btn"
-                                    disabled={Boolean(busyMessage)}
-                                    onClick={() => void handlePushOneBgm(row)}
-                                    title="将本机状态、已看集数与评分单部上报至 Bangumi"
-                                  >
-                                    单部上报
-                                  </button>
-                                ) : (
-                                  <span style={{ color: 'var(--text-muted)', fontSize: '0.8462rem' }}>需先拉取建档</span>
-                                )}
-                              </td>
-                            </tr>
-                          )
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </>
-              )
-            )}
-          </div>
+            }
+          />
         )}
       </section>
     </>

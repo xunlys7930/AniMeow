@@ -7,6 +7,7 @@ mod series_commands;
 mod character_commands;
 mod agent_import_commands;
 mod agent_proposal_commands;
+mod bangumi_callback;
 #[cfg(windows)]
 mod local_cast;
 use animeow_core::agent::{
@@ -85,7 +86,8 @@ use animeow_core::repository::external_binding::{
 };
 use animeow_core::repository::{
     batch_update_status, bind_vault_file, list_vault_files, list_vault_roots, mount_and_scan_vault,
-    query_curator_items, update_curator_cell, CellPatch, CuratorItem, VaultFileRow, VaultRootRow,
+    query_curator_items, update_curator_cell_returning_watch_record, CellPatch, CuratorItem,
+    VaultFileRow, VaultRootRow,
 };
 use animeow_core::schema::{init_local_db, init_sync_db};
 use animeow_core::watch_records::{
@@ -205,6 +207,7 @@ struct StudioState {
     media_server: LocalMediaServer,
     active_companion: Mutex<Option<ActiveCompanionTracker>>,
     pending_update: Mutex<Option<PendingUpdaterPayload>>,
+    bangumi_oauth: tokio::sync::Mutex<Option<bangumi_callback::PendingBangumiOAuth>>,
     agent_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
     explicit_quit: AtomicBool,
     minimize_to_tray: AtomicBool,
@@ -260,6 +263,13 @@ fn studio_bootstrap(state: State<'_, StudioState>) -> Result<StudioBootstrap, St
 }
 
 #[tauri::command]
+fn collection_batch(state:State<'_,StudioState>,jobs:Vec<animeow_core::collection_batch::Job>) -> Result<Vec<animeow_core::collection_batch::Receipt>,String> {
+    let mut sync=state.sync_db.lock().map_err(|_|"本地数据正忙，请稍后重试")?;
+    let local=state.local_db.lock().map_err(|_|"本地数据正忙，请稍后重试")?;
+    animeow_core::collection_batch::apply(&mut sync,&local,jobs).map_err(map_err)
+}
+
+#[tauri::command]
 fn curator_list(state: State<'_, StudioState>) -> Result<Vec<CuratorItem>, String> {
     let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
     let local_conn = state.local_db.lock().map_err(|_| "本地扩展库锁获取失败")?;
@@ -282,19 +292,20 @@ fn curator_update_anime_progress_guarded(
     expected_progress: i64,
     expected_status: String,
     expected_title: String,
-) -> Result<bool, String> {
+    remove_record: Option<i64>,
+) -> Result<animeow_core::repository::GuardedAnimeProgressResult, String> {
     let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    animeow_core::repository::update_anime_progress_guarded(
-        &mut sync_conn, &patch, expected_progress, &expected_status, &expected_title,
+    animeow_core::repository::apply_video_progress(
+        &mut sync_conn, &patch, expected_progress, &expected_status, &expected_title, remove_record,
     ).map_err(map_err)
 }
 
 #[tauri::command]
-fn curator_update_cell(state: State<'_, StudioState>, patch: CellPatch) -> Result<(), String> {
-    {
+fn curator_update_cell(state: State<'_, StudioState>, patch: CellPatch) -> Result<Option<i64>, String> {
+    let inserted_watch_record_id = {
         let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-        update_curator_cell(&sync_conn, &patch).map_err(map_err)?;
-    }
+        update_curator_cell_returning_watch_record(&sync_conn, &patch).map_err(map_err)?
+    };
     if let Ok(local) = state.local_db.lock() {
         let mark = |field: &str| {
             let _ = animeow_core::agent::storage::record_work_field_source(
@@ -326,7 +337,7 @@ fn curator_update_cell(state: State<'_, StudioState>, patch: CellPatch) -> Resul
             }
         }
     }
-    Ok(())
+    Ok(inserted_watch_record_id)
 }
 
 #[tauri::command]
@@ -470,10 +481,20 @@ async fn backup_preview_diff(
 }
 
 #[tauri::command]
+fn backup_revision(state:State<'_,StudioState>)->Result<String,String>{
+    let db=state.sync_db.lock().map_err(|_|"本地数据正忙，请稍后重试")?;
+    backup_guard(&db)
+}
+fn backup_guard(db:&rusqlite::Connection)->Result<String,String>{
+    db.query_row("SELECT total_changes(),data_version FROM pragma_data_version",[],|r| Ok(format!("{}:{}",r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).map_err(|e|e.to_string())
+}
+
+#[tauri::command]
 async fn backup_restore(
     state: State<'_, StudioState>,
     zip_path: String,
     strategy: RestoreStrategy,
+    revision: String, fingerprint:String, owner:Option<i64>,
     item_decisions: Option<std::collections::HashMap<String, MergeItemDecision>>,
 ) -> Result<RestoreResult, String> {
     let dir = state.studio_data_dir.clone();
@@ -484,6 +505,14 @@ async fn backup_restore(
         let paths = BackupPaths::from_studio_root(&dir);
         let result = {
             let mut sync_conn = sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
+            if revision!=backup_guard(&sync_conn)? {return Err("预览后本机内容已变化，请重新对比".into())}
+            let checked=inspect_native_backup(Path::new(&zip_path),&paths).map_err(map_err)?;
+            if checked.fingerprint_matches==Some(false)||checked.data_fingerprint!=fingerprint{
+                return Err("备份内容已变化，请重新选择并核对".into())
+            }
+            if owner.is_some()&&load_cloud_session(&dir).map_err(map_err)?.map(|s|s.user_id)!=owner{
+                return Err("当前账号与预览时不一致，请重新下载备份".into())
+            }
             restore_native_backup_with_decisions(
                 &mut sync_conn,
                 Path::new(&zip_path),
@@ -703,12 +732,47 @@ fn companion_list_sessions(state: State<'_, StudioState>) -> Result<Vec<PlaySess
 }
 
 #[tauri::command]
+async fn reader_unpack(request: tauri::ipc::Request<'_>) -> Result<serde_json::Value,String> {
+    let tauri::ipc::InvokeBody::Raw(data)=request.body() else {return Err("请选择电子书".into())};
+    let bytes=data.clone();
+    tauri::async_runtime::spawn_blocking(move||animeow_core::reader::unpack(&bytes).map_err(map_err)).await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command]
+async fn reader_online(query:String,book:Option<String>,file:Option<String>,edition:Option<String>) -> Result<serde_json::Value,String> {
+    animeow_core::reader::online(query,book,file,edition).await.map_err(map_err)
+}
+
+#[tauri::command]
+fn reader_position(state:State<'_,StudioState>,id:i64,update:Option<serde_json::Value>) -> Result<serde_json::Value,String> {
+    let mut db=state.sync_db.lock().map_err(|_|"本地数据正忙，请稍后重试")?;
+    animeow_core::reader::position(&mut db,id,update).map_err(map_err)
+}
+
+#[tauri::command]
+fn rewatch_rounds(
+    state: State<'_, StudioState>, anime_id:i64, last_id:Option<String>,
+    action:Option<animeow_core::rewatch::Action>, episode:Option<i64>,
+) -> Result<Vec<animeow_core::rewatch::Round>, String> {
+    let mut db=state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
+    match action {
+        Some(action) => animeow_core::rewatch::append(&mut db,anime_id,last_id,action,episode),
+        None => animeow_core::rewatch::list(&db,anime_id),
+    }.map_err(map_err)
+}
+
+#[tauri::command]
 fn watch_records_list(
     state: State<'_, StudioState>,
     anime_id: Option<i64>,
 ) -> Result<Vec<WatchRecordRow>, String> {
     let sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
-    list_watch_records(&sync_conn, anime_id).map_err(map_err)
+    let mut records=list_watch_records(&sync_conn, anime_id).map_err(map_err)?;
+    if anime_id.is_none() {
+        records.extend(animeow_core::rewatch::calendar(&sync_conn).map_err(map_err)?);
+        records.sort_by(|a,b| b.normalized_date.cmp(&a.normalized_date));
+    }
+    Ok(records)
 }
 
 #[tauri::command]
@@ -742,8 +806,13 @@ fn watch_records_undo_backfill(
 fn watch_records_delete(
     state: State<'_, StudioState>,
     record_id: i64,
+    expected: Option<WatchRecordRow>,
 ) -> Result<bool, String> {
     let mut sync_conn = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
+    if let Some(row)=expected {
+        if row.id != record_id { return Err("记录已变化".into()); }
+        return animeow_core::watch_records::delete_confirmed(&mut sync_conn,&row).map_err(map_err);
+    }
     delete_watch_record(&mut sync_conn, record_id).map_err(map_err)
 }
 
@@ -937,11 +1006,14 @@ fn cloud_get_config(state: State<'_, StudioState>) -> CloudEndpointConfig {
 }
 
 #[tauri::command]
-fn cloud_set_config(
+async fn cloud_set_config(
     state: State<'_, StudioState>,
     api_base: String,
 ) -> Result<CloudEndpointConfig, String> {
-    save_cloud_endpoint_config(&state.studio_data_dir, &api_base).map_err(map_err)
+    let mut pending = state.bangumi_oauth.lock().await;
+    let config = save_cloud_endpoint_config(&state.studio_data_dir, &api_base).map_err(map_err)?;
+    *pending = None;
+    Ok(config)
 }
 
 #[tauri::command]
@@ -983,6 +1055,7 @@ fn cloud_session_status(state: State<'_, StudioState>) -> Result<PublicCloudSess
 async fn cloud_session_refresh(
     state: State<'_, StudioState>,
 ) -> Result<PublicCloudSessionInfo, String> {
+    let _guard = state.bangumi_oauth.lock().await;
     let dir = state.studio_data_dir.clone();
     cloud_refresh_session_profile(&dir).await.map_err(map_err)
 }
@@ -993,10 +1066,12 @@ async fn cloud_login(
     username: String,
     password: String,
 ) -> Result<PublicCloudSessionInfo, String> {
-    let dir = state.studio_data_dir.clone();
-    cloud_login_password(&dir, &username, &password)
+    let mut pending = state.bangumi_oauth.lock().await;
+    let session = cloud_login_password(&state.studio_data_dir, &username, &password)
         .await
-        .map_err(map_err)
+        .map_err(map_err)?;
+    *pending = None;
+    Ok(session)
 }
 
 #[tauri::command]
@@ -1005,27 +1080,36 @@ async fn cloud_register(
     username: String,
     password: String,
 ) -> Result<PublicCloudSessionInfo, String> {
+    let mut pending = state.bangumi_oauth.lock().await;
     let dir = state.studio_data_dir.clone();
     let roaming = state.appdata_roaming_dir.clone();
     let dev_id = ensure_device_registration_id(&dir, Some(&roaming)).map_err(map_err)?;
-    cloud_register_account(&dir, &username, &password, &dev_id)
+    let session = cloud_register_account(&dir, &username, &password, &dev_id)
         .await
-        .map_err(map_err)
+        .map_err(map_err)?;
+    *pending = None;
+    Ok(session)
 }
 
 #[tauri::command]
 async fn cloud_device_auth(
     state: State<'_, StudioState>,
 ) -> Result<PublicCloudSessionInfo, String> {
+    let mut pending = state.bangumi_oauth.lock().await;
     let dir = state.studio_data_dir.clone();
     let roaming = state.appdata_roaming_dir.clone();
     let dev_id = ensure_device_registration_id(&dir, Some(&roaming)).map_err(map_err)?;
-    cloud_login_device(&dir, &dev_id).await.map_err(map_err)
+    let session = cloud_login_device(&dir, &dev_id).await.map_err(map_err)?;
+    *pending = None;
+    Ok(session)
 }
 
 #[tauri::command]
-fn cloud_logout(state: State<'_, StudioState>) -> Result<(), String> {
-    clear_cloud_session(&state.studio_data_dir).map_err(map_err)
+async fn cloud_logout(state: State<'_, StudioState>) -> Result<(), String> {
+    let mut pending = state.bangumi_oauth.lock().await;
+    clear_cloud_session(&state.studio_data_dir).map_err(map_err)?;
+    *pending = None;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1166,8 +1250,21 @@ async fn cloud_publish_review(
 async fn bangumi_oauth_start(
     state: State<'_, StudioState>,
 ) -> Result<BangumiAuthorizeStart, String> {
-    let dir = state.studio_data_dir.clone();
-    bangumi_start_authorize(&dir).await.map_err(map_err)
+    let mut pending = state.bangumi_oauth.lock().await;
+    let session = load_cloud_session(&state.studio_data_dir)
+        .map_err(map_err)?
+        .ok_or("请先登录追番喵账号")?;
+    #[cfg(windows)]
+    bangumi_callback::register_protocol().map_err(|error| {
+        eprintln!("无法注册 AniMeow 授权回调：{error}");
+        "无法设置浏览器返回追番喵，请重新打开追番喵后再试".to_string()
+    })?;
+    let start = bangumi_start_authorize(&state.studio_data_dir).await.map_err(map_err)?;
+    *pending = Some(bangumi_callback::PendingBangumiOAuth {
+        state: start.state.clone(),
+        user_id: session.user_id,
+    });
+    Ok(start)
 }
 
 #[tauri::command]
@@ -1176,23 +1273,32 @@ async fn bangumi_oauth_complete(
     callback_or_ticket: String,
     expected_state: Option<String>,
 ) -> Result<PublicCloudSessionInfo, String> {
-    let dir = state.studio_data_dir.clone();
-    bangumi_complete_oauth(&dir, &callback_or_ticket, expected_state.as_deref())
-        .await
-        .map_err(map_err)
+    let mut pending = state.bangumi_oauth.lock().await;
+    let session = bangumi_complete_oauth(
+        &state.studio_data_dir,
+        &callback_or_ticket,
+        expected_state.as_deref(),
+    )
+    .await
+    .map_err(map_err)?;
+    *pending = None;
+    Ok(session)
 }
 
 #[tauri::command]
 async fn bangumi_oauth_unbind(
     state: State<'_, StudioState>,
 ) -> Result<PublicCloudSessionInfo, String> {
-    let dir = state.studio_data_dir.clone();
-    bangumi_unbind_account(&dir).await.map_err(map_err)
+    let mut pending = state.bangumi_oauth.lock().await;
+    let session = bangumi_unbind_account(&state.studio_data_dir).await.map_err(map_err)?;
+    *pending = None;
+    Ok(session)
 }
 
 #[tauri::command]
 async fn bangumi_sync_preview(
     state: State<'_, StudioState>,
+    expected_bangumi_id: i64,
 ) -> Result<Vec<BangumiDiffRow>, String> {
     let dir = state.studio_data_dir.clone();
     let local_animes = {
@@ -1201,7 +1307,7 @@ async fn bangumi_sync_preview(
             .prepare(
                 "SELECT id, title, status, watchedEpisodes, totalEpisodes, rating, externalId
                  FROM animes
-                 WHERE deletedAt IS NULL AND subjectType = 'anime' AND externalSource = 'bangumi'",
+                 WHERE deletedAt IS NULL AND subjectType IN ('anime', 'live_action') AND externalSource = 'bangumi'",
             )
             .map_err(map_err)?;
         let rows = stmt
@@ -1219,9 +1325,12 @@ async fn bangumi_sync_preview(
             .map_err(map_err)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(map_err)?;
-        rows
+        rows.into_iter().map(|(id,title,status,watched,total,rating,ext)| {
+            let fields = animeow_core::cloud::bangumi_fields::snapshot(&sync_conn,id).map_err(map_err)?;
+            Ok((id,title,status,watched,total,rating,ext,fields))
+        }).collect::<Result<Vec<_>,String>>()?
     };
-    bangumi_preview_diff(&dir, local_animes)
+    bangumi_preview_diff(&dir, local_animes, expected_bangumi_id)
         .await
         .map_err(map_err)
 }
@@ -1237,12 +1346,37 @@ fn bangumi_sync_pull(
 }
 
 #[tauri::command]
+async fn bangumi_media_read(state:State<'_,StudioState>,kind:i64,account:i64)->Result<Vec<serde_json::Value>,String>{
+    animeow_core::cloud::bangumi_media::read(&state.studio_data_dir,kind,account).await.map_err(map_err)
+}
+#[tauri::command]
+async fn bangumi_media_apply(state:State<'_,StudioState>,choice:animeow_core::cloud::bangumi_media::Choice,upload:bool,account:i64)->Result<(),String>{
+    let body={
+        let mut db=state.sync_db.lock().map_err(|_|"本地数据正忙，请稍后重试")?;
+        let local=state.local_db.lock().map_err(|_|"本地数据正忙，请稍后重试")?;
+        animeow_core::cloud::bangumi_media::prepare(&mut db,&local,choice,upload,account).map_err(map_err)?
+    };
+    if let Some(body)=body{animeow_core::cloud::bangumi_media::send(&state.studio_data_dir,body).await.map_err(map_err)?;}
+    Ok(())
+}
+
+#[tauri::command]
+async fn bangumi_sync_fields(state: State<'_, StudioState>, row: BangumiDiffRow, fields: Vec<String>, expected_bangumi_id: i64) -> Result<(), String> {
+    let values = {
+        let db = state.sync_db.lock().map_err(|_| "本地数据正忙，请稍后重试")?;
+        animeow_core::cloud::bangumi_fields::selected(&db, &row, &fields).map_err(map_err)?
+    };
+    animeow_core::cloud::bangumi_fields::upload(&state.studio_data_dir, &row, values, expected_bangumi_id).await.map_err(map_err)
+}
+
+#[tauri::command]
 async fn bangumi_sync_push_one(
     state: State<'_, StudioState>,
     subject_id: i64,
     local_status: String,
     local_watched_eps: i64,
     local_rating_100: Option<i64>,
+    expected_bangumi_id: i64,
 ) -> Result<(), String> {
     let dir = state.studio_data_dir.clone();
     bangumi_push_local_anime(
@@ -1251,6 +1385,7 @@ async fn bangumi_sync_push_one(
         &local_status,
         local_watched_eps,
         local_rating_100,
+        expected_bangumi_id,
     )
     .await
     .map_err(map_err)
@@ -2767,8 +2902,9 @@ pub fn run() {
     #[cfg(windows)]
     let builder = builder.manage(local_cast::CastSession::default());
     let app = builder
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             show_or_recreate_main_window(app);
+            bangumi_callback::receive(app, &args);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -2803,6 +2939,7 @@ pub fn run() {
                 media_server,
                 active_companion: Mutex::new(None),
                 pending_update: Mutex::new(None),
+                bangumi_oauth: tokio::sync::Mutex::new(None),
                 agent_runs: Arc::new(Mutex::new(HashMap::new())),
                 explicit_quit: AtomicBool::new(false),
                 minimize_to_tray: AtomicBool::new(initial_close_to_tray),
@@ -2848,6 +2985,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             studio_bootstrap,
+            collection_batch,
             curator_list,
             curator_create_item,
             curator_update_cell,
@@ -2868,6 +3006,7 @@ pub fn run() {
             legacy_import_copy,
             backup_inspect,
             backup_preview_diff,
+            backup_revision,
             backup_restore,
             backup_export,
             vault_mount_scan,
@@ -2882,6 +3021,8 @@ pub fn run() {
             companion_launch_game,
             companion_status,
             companion_list_sessions,
+            reader_unpack, reader_online, reader_position,
+            rewatch_rounds,
             watch_records_list,
             watch_records_change_date,
             watch_records_backfill,
@@ -2924,6 +3065,8 @@ pub fn run() {
             bangumi_oauth_unbind,
             bangumi_sync_preview,
             bangumi_sync_pull,
+            bangumi_media_read,bangumi_media_apply,
+            bangumi_sync_fields,
             bangumi_sync_push_one,
             review_export_markdown,
             calendar_fetch_bangumi,

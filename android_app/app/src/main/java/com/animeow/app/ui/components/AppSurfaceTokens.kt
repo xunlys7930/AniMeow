@@ -53,6 +53,19 @@ fun appHairlineBorder(role: AppSurfaceRole = AppSurfaceRole.PRIMARY_CARD): Borde
 }
 
 @Composable
+internal fun collectionCardColors(selected: Boolean, tracker: com.animeow.app.data.preferences.TrackerSettings) =
+    if (selected || tracker.cardSurfaceOpacity == 1f) appCardColors(selected)
+    else CardDefaults.elevatedCardColors(
+        containerColor = appSurfaceColor(AppSurfaceRole.PRIMARY_CARD).copy(alpha = tracker.cardSurfaceOpacity),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+    )
+
+@Composable
+internal fun collectionCardElevation(selected: Boolean, tracker: com.animeow.app.data.preferences.TrackerSettings) =
+    if (selected || tracker.cardSurfaceOpacity == 1f) CardDefaults.elevatedCardElevation()
+    else CardDefaults.elevatedCardElevation(defaultElevation = 0.dp)
+
+@Composable
 fun appCardColors(
     selected: Boolean = false,
     role: AppSurfaceRole = AppSurfaceRole.PRIMARY_CARD,

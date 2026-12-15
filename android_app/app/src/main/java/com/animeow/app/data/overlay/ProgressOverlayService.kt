@@ -111,6 +111,7 @@ class ProgressOverlayService : Service() {
                     plus.text = getString(R.string.overlay_add_one, unit)
                     plus.isEnabled = !busy && (anime.totalEpisodes <= 0 || anime.watchedEpisodes < anime.totalEpisodes)
                     undo.isEnabled = !busy && change != null
+                    active.value = id
                     startResult?.send(RESULT_STARTED, null)
                     startResult = null
                 }
@@ -342,12 +343,15 @@ class ProgressOverlayService : Service() {
     }
 
     override fun onDestroy() {
+        active.value = null
         scope.cancel()
         panel?.let { runCatching { windows.removeView(it) } }; panel = null
         super.onDestroy()
     }
 
     companion object {
+        private val active = kotlinx.coroutines.flow.MutableStateFlow<Long?>(null)
+        val activeId: kotlinx.coroutines.flow.StateFlow<Long?> get() = active
         const val EXTRA_ID = "overlay_anime_id"
         const val CHANNEL = "progress_overlay"
         const val RESULT_STARTED = 1

@@ -10,9 +10,8 @@ import com.animeow.app.data.CharacterWorkLink
 import com.animeow.app.data.local.AnimeEntity
 import com.animeow.app.data.local.CharacterEntity
 import com.animeow.app.data.local.CharacterGroupEntity
-import com.animeow.app.data.local.CharacterGroupMember
+import com.animeow.app.data.CharacterGroupSnapshot
 import com.animeow.app.data.local.CharacterGroupSummary
-import com.animeow.app.data.local.CharacterGroupWork
 import com.animeow.app.data.local.CharacterListItem
 import com.animeow.app.data.local.CharacterRelationItem
 import com.animeow.app.data.local.CharacterTagEntity
@@ -39,6 +38,9 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -50,10 +52,26 @@ data class RemoteCharacterSearchState(
     val error: String? = null,
 )
 
+internal data class CharacterDetailSnapshot(
+    val id: Long,
+    val item: CharacterListItem?,
+    val tags: List<CharacterTagEntity>,
+    val works: List<CharacterWorkItem>,
+    val relations: List<CharacterRelationItem>,
+)
+
+// One subscription per requested ID. Switching to a namesake cannot leave the previous
+// person's cast credits, relation endpoints, or tags attached to the newly rendered card.
+internal fun com.animeow.app.data.CharacterRepository.characterDetails(id: Long): Flow<CharacterDetailSnapshot> =
+    combine(observeCharacter(id), observeTagsForCharacter(id), observeWorksForCharacter(id), observeRelationsForCharacter(id)) {
+        item, tags, works, relations -> CharacterDetailSnapshot(id, item, tags, works, relations)
+    }
+
 data class CharacterToolsState(
     val isScanningDuplicates: Boolean = false,
     val duplicateGroups: List<List<CharacterListItem>> = emptyList(),
     val linkableWorks: List<AnimeEntity> = emptyList(),
+    val linkTargetId: Long? = null,
     val isLoadingWorks: Boolean = false,
 )
 
@@ -105,33 +123,20 @@ class CharacterManagementViewModel(application: Application) : AndroidViewModel(
         emptyList(),
     )
 
-    val characters: StateFlow<List<CharacterListItem>> = combine(
-        allCharacterItems,
-        allTags,
-        allTagLinks,
-        query,
-    ) { characters, tags, links, rawQuery ->
-        filterCharacters(characters, tags, links, rawQuery)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    internal val characters = combine(
+        allCharacterItems, allTags, allTagLinks, repository.observeCharacterSearchCredits(),
+    ) { characters, tags, links, credits ->
+        CharacterCatalogIndex(characters, tags, links, credits)
+    }.combine(query) { index, rawQuery -> index.search(rawQuery) }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val tags: StateFlow<List<CharacterTagEntity>> = allTags
     val selectedCharacterId: StateFlow<Long?> = selectedId
 
-    val selectedCharacter: StateFlow<CharacterListItem?> = selectedId
-        .flatMapLatest { id -> id?.let(repository::observeCharacter) ?: flowOf(null) }
+    internal val selectedDetails = selectedId
+        .flatMapLatest { id -> if (id == null) flowOf(null) else repository.characterDetails(id) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
-
-    val selectedTags: StateFlow<List<CharacterTagEntity>> = selectedId
-        .flatMapLatest { id -> id?.let(repository::observeTagsForCharacter) ?: flowOf(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
-
-    val selectedWorks: StateFlow<List<CharacterWorkItem>> = selectedId
-        .flatMapLatest { id -> id?.let(repository::observeWorksForCharacter) ?: flowOf(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
-
-    val selectedRelations: StateFlow<List<CharacterRelationItem>> = selectedId
-        .flatMapLatest { id -> id?.let(repository::observeRelationsForCharacter) ?: flowOf(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val groups: StateFlow<List<CharacterGroupSummary>> = repository.observeGroups().stateIn(
         viewModelScope,
@@ -145,18 +150,12 @@ class CharacterManagementViewModel(application: Application) : AndroidViewModel(
         emptyList(),
     )
 
-    val selectedGroup: StateFlow<CharacterGroupEntity?> = selectedGroupId
-        .flatMapLatest { id -> id?.let(repository::observeGroup) ?: flowOf(null) }
+    internal val selectedGroupDetails: StateFlow<CharacterGroupSnapshot?> = selectedGroupId
+        .flatMapLatest { id -> id?.let(repository::observeGroupSnapshot) ?: flowOf(null) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
-    val selectedGroupMembers: StateFlow<List<CharacterGroupMember>> = selectedGroupId
-        .flatMapLatest { id -> id?.let(repository::observeGroupMembers) ?: flowOf(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
-
-    val selectedGroupWorks: StateFlow<List<CharacterGroupWork>> = selectedGroupId
-        .flatMapLatest { id -> id?.let(repository::observeGroupWorks) ?: flowOf(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
-
+    private var remoteSearchJob: Job? = null
+    private var linkableWorksJob: Job? = null
     private val _remoteSearch = MutableStateFlow(RemoteCharacterSearchState())
     val remoteSearch: StateFlow<RemoteCharacterSearchState> = _remoteSearch
 
@@ -183,10 +182,7 @@ class CharacterManagementViewModel(application: Application) : AndroidViewModel(
     init {
         viewModelScope.launch {
             allCharacterItems.collect { items ->
-                val current = selectedId.value
-                if (current == null || items.none { it.character.id == current }) {
-                    selectedId.value = items.firstOrNull()?.character?.id
-                }
+                if (selectedId.value == null) selectedId.value = items.firstOrNull()?.character?.id
             }
         }
     }
@@ -230,13 +226,16 @@ class CharacterManagementViewModel(application: Application) : AndroidViewModel(
     fun searchRemote(value: String) {
         val clean = value.trim()
         if (clean.isEmpty()) return
-        viewModelScope.launch {
+        remoteSearchJob?.cancel()
+        remoteSearchJob = viewModelScope.launch {
             _remoteSearch.value = RemoteCharacterSearchState(query = clean, isSearching = true)
             runCatchingCancellable { repository.searchBangumi(clean) }
                 .onSuccess { results ->
+                    if (!isActive) return@launch
                     _remoteSearch.value = RemoteCharacterSearchState(query = clean, results = results)
                 }
                 .onFailure { error ->
+                    if (!isActive) return@launch
                     _remoteSearch.value = RemoteCharacterSearchState(
                         query = clean,
                         error = error.message ?: "Bangumi 角色搜索失败",
@@ -246,6 +245,7 @@ class CharacterManagementViewModel(application: Application) : AndroidViewModel(
     }
 
     fun clearRemoteSearch() {
+        remoteSearchJob?.cancel()
         _remoteSearch.value = RemoteCharacterSearchState()
     }
 
@@ -287,32 +287,35 @@ class CharacterManagementViewModel(application: Application) : AndroidViewModel(
         }
     }
 
-    fun prepareLinkWorks() {
-        val id = selectedId.value ?: return
-        viewModelScope.launch {
-            _tools.value = _tools.value.copy(isLoadingWorks = true)
+    fun prepareLinkWorks(id: Long) {
+        if (selectedId.value != id) return
+        linkableWorksJob?.cancel()
+        linkableWorksJob = viewModelScope.launch {
+            _tools.value = _tools.value.copy(isLoadingWorks = true, linkableWorks = emptyList(), linkTargetId = id)
             runCatchingCancellable { repository.getLinkableWorks(id) }
                 .onSuccess { works ->
+                    if (!isActive || selectedId.value != id) return@launch
                     _tools.value = _tools.value.copy(linkableWorks = works, isLoadingWorks = false)
                 }
                 .onFailure { error ->
+                    if (!isActive || selectedId.value != id) return@launch
                     _tools.value = _tools.value.copy(isLoadingWorks = false)
                     _events.emit(error.message ?: "可关联作品加载失败")
                 }
         }
     }
 
-    fun linkWorks(animeIds: Set<Long>, roleName: String?) {
-        val id = selectedId.value ?: return
+    fun linkWorks(id: Long, animeIds: Set<Long>, roleName: String?) {
+        if (id != selectedId.value || id != _tools.value.linkTargetId) return
         launchOperation("已关联 ${animeIds.size} 部作品") {
             repository.linkWorks(id, animeIds.map { animeId -> CharacterWorkLink(animeId, roleName) })
-            _tools.value = _tools.value.copy(linkableWorks = emptyList())
+            if (_tools.value.linkTargetId == id) _tools.value = _tools.value.copy(linkableWorks = emptyList(), linkTargetId = null)
         }
     }
 
-    fun unlinkWork(animeId: Long) {
-        val id = selectedId.value ?: return
-        launchOperation("已移除作品关联") { repository.unlinkWork(id, animeId) }
+    fun unlinkWork(characterId: Long, animeId: Long) {
+        if (characterId != selectedId.value) return
+        launchOperation("已移除作品关联") { repository.unlinkWork(characterId, animeId) }
     }
 
     suspend fun setVoiceActor(characterId: Long, animeId: Long, name: String) {
@@ -472,7 +475,7 @@ class CharacterManagementViewModel(application: Application) : AndroidViewModel(
         viewModelScope.launch {
             if (_groupPublishing.value.busyGroupId != null) return@launch
             _groupPublishing.value = _groupPublishing.value.copy(busyGroupId = groupId)
-            val removedCommunityId = selectedGroup.value?.takeIf { it.id == groupId }?.communityId
+            val removedCommunityId = selectedGroupDetails.value?.group?.takeIf { it.id == groupId }?.communityId
             runCatchingCancellable { repository.deletePublishedGroup(groupId, session) }
                 .onSuccess {
                     _groupPublishing.value = _groupPublishing.value.copy(
@@ -673,17 +676,4 @@ internal fun filterCharacters(
     tags: List<CharacterTagEntity>,
     links: List<CharacterTagLinkEntity>,
     rawQuery: String,
-): List<CharacterListItem> {
-    val query = rawQuery.trim().lowercase(java.util.Locale.ROOT)
-    if (query.isEmpty()) return characters
-    val tagNames = tags.associate { it.id to it.name.lowercase(java.util.Locale.ROOT) }
-    val tagsByCharacter = links.groupBy(CharacterTagLinkEntity::characterId)
-    return characters.filter { item ->
-        val character = item.character
-        character.name.lowercase(java.util.Locale.ROOT).contains(query) ||
-            character.nameCn.orEmpty().lowercase(java.util.Locale.ROOT).contains(query) ||
-            tagsByCharacter[character.id].orEmpty().any { link ->
-                tagNames[link.tagId].orEmpty().contains(query)
-            }
-    }
-}
+): List<CharacterListItem> = CharacterCatalogIndex(characters, tags, links).search(rawQuery).map { it.item }

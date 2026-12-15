@@ -6,7 +6,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.drawable.AdaptiveIconDrawable
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.graphics.asAndroidBitmap
@@ -33,21 +35,27 @@ import java.io.File
 class BrandingAssetsTest {
     @get:Rule val compose = createComposeRule()
 
-    @Test fun originalDefaultAndOptionalAdaptiveAssetsMatchManifest() {
+    @Test fun iconAssetsMatchManifestAndPreviews() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         assertEquals(R.drawable.app_icon, context.applicationInfo.icon)
         LauncherIcon.entries.forEach { icon ->
             val component = ComponentName(context.packageName, "${BuildConfig.APP_NAMESPACE}.${icon.aliasName}")
             val activity = context.packageManager.getActivityInfo(component, PackageManager.MATCH_DISABLED_COMPONENTS)
-            val drawable = requireNotNull(context.getDrawable(activity.icon))
-            if (icon == LauncherIcon.DEFAULT) {
-                assertEquals(R.drawable.app_icon, activity.icon)
-                assertEquals(R.drawable.app_icon, icon.previewResource)
-            } else {
-                assertTrue(icon.displayName, drawable is AdaptiveIconDrawable)
-                if (android.os.Build.VERSION.SDK_INT >= 33) assertNotNull((drawable as AdaptiveIconDrawable).monochrome)
-            }
             assertNotNull(context.getDrawable(icon.previewResource))
+            val colorResource = icon.backgroundResource
+            if (colorResource == null) {
+                assertEquals(icon.previewResource, activity.icon)
+            } else {
+                val drawable = context.getDrawable(activity.icon) as AdaptiveIconDrawable
+                val expected = when (icon) {
+                    LauncherIcon.MINT_GREEN -> "#DDF2E7"
+                    LauncherIcon.MIST_BLUE -> "#DEECFA"
+                    LauncherIcon.LAVENDER -> "#EBE1F6"
+                    else -> error(icon.name)
+                }
+                assertEquals(Color.parseColor(expected), context.getColor(colorResource))
+                assertEquals(context.getColor(colorResource), (drawable.background as ColorDrawable).color)
+            }
         }
     }
 
@@ -57,7 +65,7 @@ class BrandingAssetsTest {
         val previous = preferences.snapshot().launcherIcon
         val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(context.packageName)
         try {
-            // Begin from the original even if an earlier run selected another icon.
+            // Begin from the default even if an earlier run selected another icon.
             preferences.setLauncherIcon(LauncherIcon.DEFAULT)
             LauncherIcon.entries.filterNot { it == LauncherIcon.DEFAULT }.plus(LauncherIcon.DEFAULT).forEach { icon ->
                 preferences.setLauncherIcon(icon)
@@ -70,6 +78,30 @@ class BrandingAssetsTest {
             }
         } finally {
             preferences.setLauncherIcon(previous)
+        }
+    }
+
+    @Test fun upgradeFromRetiredAliasKeepsALauncherEntry() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val preferences = BrandingPreferences(context)
+        val manager = LauncherIconManager(context)
+        val packageManager = context.packageManager
+        val retired = ComponentName(context.packageName, "${BuildConfig.APP_NAMESPACE}.icon_mint")
+        val default = ComponentName(context.packageName, "${BuildConfig.APP_NAMESPACE}.icon_default")
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(context.packageName)
+        try {
+            manager.reconcile(LauncherIcon.DEFAULT)
+            packageManager.setComponentEnabledSetting(retired, PackageManager.COMPONENT_ENABLED_STATE_ENABLED, PackageManager.DONT_KILL_APP)
+            packageManager.setComponentEnabledSetting(default, PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP)
+            val previous = packageManager.queryIntentActivities(launcherIntent, 0).single().activityInfo
+            assertEquals(retired.className, previous.name)
+            assertEquals(R.drawable.app_icon, previous.icon)
+
+            manager.reconcile(LauncherIcon.fromStorage("mint"))
+            val current = packageManager.queryIntentActivities(launcherIntent, 0).single().activityInfo
+            assertEquals(default.className, current.name)
+        } finally {
+            manager.reconcile(preferences.snapshot().launcherIcon)
         }
     }
 

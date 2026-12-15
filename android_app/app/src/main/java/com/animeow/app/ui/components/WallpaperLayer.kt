@@ -1,12 +1,13 @@
 package com.animeow.app.ui.components
 
 import android.os.Build
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -25,13 +26,14 @@ fun WallpaperLayer(
     blurDp: Int,
     modifier: Modifier = Modifier,
 ) {
-    if (imageFile == null || !imageFile.exists() || opacity <= 0f) return
+    if (imageFile == null || opacity <= 0f) return
 
     val context = LocalContext.current
     val request = remember(context, imageFile) {
         ImageRequest.Builder(context)
             .data(imageFile)
             .precision(Precision.INEXACT)
+            .crossfade(false)
             .allowRgb565(true)
             .build()
     }
@@ -49,15 +51,13 @@ fun WallpaperLayer(
         } else Modifier
     }
 
-    Box(modifier = modifier.fillMaxSize()) {
+    Box(modifier = modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         AsyncImage(
             model = request,
             contentDescription = null,
             contentScale = contentScale,
-            modifier = Modifier
-                .fillMaxSize()
-                .then(blurModifier)
-                .alpha(opacity.coerceIn(0f, 1f)),
+            alpha = opacity.coerceIn(0f, 1f),
+            modifier = Modifier.fillMaxSize().then(blurModifier),
         )
     }
 }

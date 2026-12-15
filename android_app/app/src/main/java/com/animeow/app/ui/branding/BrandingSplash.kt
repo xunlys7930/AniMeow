@@ -9,6 +9,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.wrapContentSize
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import com.animeow.app.ui.icons.AppIcon as Icon
@@ -23,7 +30,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
@@ -66,34 +73,82 @@ fun BrandingSplash(
         verticalBias = settings.splashFocalY * 2f - 1f,
     )
 
-    LaunchedEffect(imageReady, settings.splashDurationMillis) {
-        if (!imageReady) return@LaunchedEffect
-        delay(settings.splashDurationMillis.toLong())
-        onFinished()
-    }
-
-    Box(modifier = modifier.fillMaxSize().background(background)) {
+    SplashLayer(imageReady, settings, motionLevel, background, onFinished, modifier) { finish ->
         AsyncImage(
             model = imageFile,
             contentDescription = "自定义启动封面",
-            modifier = Modifier.fillMaxSize().alpha(imageAlpha),
+            modifier = Modifier.fillMaxSize().graphicsLayer { alpha = imageAlpha },
             contentScale = contentScale,
             alignment = alignment,
             onSuccess = { imageReady = true },
-            onError = { onFinished() },
+            onError = { finish() },
         )
-        if (!imageReady) {
-            CircularProgressIndicator(
-                modifier = Modifier.fillMaxSize().wrapContentSize(),
-                color = MaterialTheme.colorScheme.primary,
-            )
+    }
+}
+
+// Keep the preloaded library out of the accessibility tree until the cover is dismissed.
+internal fun Modifier.behindSplash(covered: Boolean) =
+    if (covered) clearAndSetSemantics { } else this
+
+@Composable
+internal fun SplashLayer(
+    imageReady: Boolean,
+    settings: BrandingSettings,
+    motionLevel: MotionLevel,
+    background: Color,
+    onFinished: () -> Unit,
+    modifier: Modifier = Modifier,
+    image: @Composable (finish: () -> Unit) -> Unit,
+) {
+    val latestFinish by rememberUpdatedState(onFinished)
+    val finish = remember {
+        var finished = false
+        {
+            if (!finished) {
+                finished = true
+                latestFinish()
+            }
+        }
+    }
+    var showLoading by remember { mutableStateOf(false) }
+    LaunchedEffect(imageReady, settings.splashDurationMillis) {
+        if (imageReady) {
+            delay(settings.splashDurationMillis.toLong())
+        } else {
+            // A local image should normally decode before a spinner is useful.
+            delay(200)
+            showLoading = true
+            delay(2800)
+        }
+        finish()
+    }
+    Box(modifier = modifier.fillMaxSize().background(background).pointerInput(Unit) {
+        // The library is already rendered below the splash. Never pass touches through.
+        awaitPointerEventScope {
+            while (true) awaitPointerEvent().changes.forEach { it.consume() }
+        }
+    }) {
+        image(finish)
+        if (!imageReady && showLoading) {
+            val indicator = Modifier.fillMaxSize().wrapContentSize().semantics { contentDescription = "正在加载启动封面" }
+            val ink = when (background) {
+                Color.Black -> Color.White
+                Color.White -> Color.Black
+                MaterialTheme.colorScheme.primaryContainer -> MaterialTheme.colorScheme.onPrimaryContainer
+                else -> MaterialTheme.colorScheme.onBackground
+            }
+            if (motionLevel == MotionLevel.FULL) {
+                CircularProgressIndicator(modifier = indicator, color = ink)
+            } else {
+                Text("正在加载", modifier = indicator, color = ink)
+            }
         }
         if (settings.tapToSkip) {
             Surface(
-                onClick = onFinished,
+                onClick = finish,
                 modifier = Modifier
                     .align(androidx.compose.ui.Alignment.BottomEnd)
-                    .padding(20.dp),
+                    .navigationBarsPadding().displayCutoutPadding().padding(20.dp),
                 color = Color.Black.copy(alpha = 0.52f),
                 contentColor = Color.White,
                 shape = RoundedCornerShape(24.dp),

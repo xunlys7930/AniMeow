@@ -1,7 +1,14 @@
 package com.animeow.app.ui.agent
 
 import android.app.Application
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.CompositionLocalProvider
@@ -39,6 +46,33 @@ import org.robolectric.annotation.Config
 class AgentVisualInteractionTest {
     @get:Rule
     val compose = createComposeRule()
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun assistantPulseChangesPixelsWithoutRecomposingTheHost() {
+        val pulse = mutableFloatStateOf(0f)
+        var commits = 0
+        lateinit var view: android.view.View
+        compose.setContent {
+            view = androidx.compose.ui.platform.LocalView.current
+            SideEffect { commits++ }
+            Box(Modifier.size(30.dp).background(Color.White).agentPulse(Color.Black, pulse))
+        }
+        fun sample(value: Float): Int {
+            compose.runOnIdle { pulse.floatValue = value }
+            compose.mainClock.advanceTimeByFrame()
+            return compose.runOnIdle {
+                val bitmap = android.graphics.Bitmap.createBitmap(view.width, view.height, android.graphics.Bitmap.Config.ARGB_8888)
+                view.draw(android.graphics.Canvas(bitmap))
+                android.graphics.Color.red(bitmap.getPixel(30, 30)).also { bitmap.recycle() }
+            }
+        }
+        assertEquals(255, sample(0f))
+        val initial = commits
+        assertEquals(128.0, sample(0.5f).toDouble(), 1.0)
+        assertEquals(0, sample(1f))
+        assertEquals(initial, commits)
+    }
 
     @Test
     fun modelRowsSwitchDefaultWithoutOpeningEditorAndExposeConnectionReuse() {

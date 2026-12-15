@@ -41,6 +41,8 @@ interface EditorDraft {
   mediaFormat: string
   studioOrCircle: string
   releaseDate: string
+  watchStartDate: string
+  watchFinishDate: string
   seriesName: string
   seriesRole: string
   coverUrl: string
@@ -61,6 +63,8 @@ function draftFromItem(item: CuratorItem): EditorDraft {
     mediaFormat: item.mediaFormat ?? '',
     studioOrCircle: item.studioOrCircle ?? '',
     releaseDate: item.releaseDate ?? '',
+    watchStartDate: item.watchStartDate ?? '',
+    watchFinishDate: item.watchFinishDate ?? '',
     seriesName: item.seriesName ?? '',
     seriesRole: item.seriesRole ?? '',
     coverUrl: item.coverUrl ?? '',
@@ -82,6 +86,8 @@ function isSameDraft(a: EditorDraft, b: EditorDraft): boolean {
     a.mediaFormat.trim() === b.mediaFormat.trim() &&
     a.studioOrCircle.trim() === b.studioOrCircle.trim() &&
     a.releaseDate.trim() === b.releaseDate.trim() &&
+    a.watchStartDate.trim() === b.watchStartDate.trim() &&
+    a.watchFinishDate.trim() === b.watchFinishDate.trim() &&
     a.seriesName.trim() === b.seriesName.trim() &&
     a.seriesRole.trim() === b.seriesRole.trim() &&
     a.coverUrl.trim() === b.coverUrl.trim() &&
@@ -289,7 +295,13 @@ export function WorkEditorWindow({
           patch.mediaFormat = draft.mediaFormat.trim()
         }
       }
-      if (item.kind === 'anime' || item.kind === 'book') {
+      if (item.kind === 'anime' || item.kind === 'book' || item.kind === 'live_action') {
+        if (draft.watchStartDate.trim() !== baseline.watchStartDate.trim()) {
+          patch.watchStartDate = draft.watchStartDate.trim()
+        }
+        if (draft.watchFinishDate.trim() !== baseline.watchFinishDate.trim()) {
+          patch.watchFinishDate = draft.watchFinishDate.trim()
+        }
         if (draft.seriesName.trim() !== baseline.seriesName.trim()) {
           patch.seriesName = draft.seriesName.trim()
         }
@@ -314,6 +326,8 @@ export function WorkEditorWindow({
         rawRating: normalizedRating,
         studioOrCircle: draft.studioOrCircle.trim(),
         releaseDate: draft.releaseDate.trim(),
+        watchStartDate: draft.watchStartDate.trim(),
+        watchFinishDate: draft.watchFinishDate.trim(),
         coverUrl: draft.coverUrl.trim(),
         mediaFormat: draft.mediaFormat.trim(),
         seriesName: draft.seriesName.trim(),
@@ -660,7 +674,7 @@ export function WorkEditorWindow({
               maxMenuWidth={220}
               options={statusOptionsFor(item.kind, draft.status, watchStatuses).map((st) => {
                 const ws =
-                  item.kind === 'anime' || item.kind === 'book'
+                  item.kind === 'anime' || item.kind === 'book' || item.kind === 'live_action'
                     ? watchStatuses.find((w) => w.name === st)
                     : undefined
                 return {
@@ -798,7 +812,58 @@ export function WorkEditorWindow({
           </label>
         </div>
 
-        {(item.kind === 'anime' || item.kind === 'book') && (
+        {(item.kind === 'anime' || item.kind === 'book' || item.kind === 'live_action') && (
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4 }}>
+                <span style={{ color: 'var(--text-secondary)', fontSize: '0.8846rem' }}>
+                  {item.kind === 'book' ? '开始阅读日期' : '开始观看日期'}
+                </span>
+                {draft.watchStartDate && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ height: 18, padding: '0 4px', fontSize: '0.7692rem' }}
+                    onClick={() => patchDraft('watchStartDate', '')}
+                  >
+                    清除
+                  </button>
+                )}
+              </div>
+              <input
+                className="inline-input tabular"
+                type="date"
+                value={draft.watchStartDate}
+                onChange={(e) => patchDraft('watchStartDate', e.target.value)}
+              />
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4 }}>
+                <span style={{ color: 'var(--text-secondary)', fontSize: '0.8846rem' }}>
+                  {item.kind === 'book' ? '完成阅读日期' : '完成观看日期'}
+                </span>
+                {draft.watchFinishDate && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ height: 18, padding: '0 4px', fontSize: '0.7692rem' }}
+                    onClick={() => patchDraft('watchFinishDate', '')}
+                  >
+                    清除
+                  </button>
+                )}
+              </div>
+              <input
+                className="inline-input tabular"
+                type="date"
+                value={draft.watchFinishDate}
+                onChange={(e) => patchDraft('watchFinishDate', e.target.value)}
+              />
+            </div>
+          </div>
+        )}
+
+        {(item.kind === 'anime' || item.kind === 'book' || item.kind === 'live_action') && (
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
             <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
               <span style={{ color: 'var(--text-secondary)', fontSize: '0.8846rem' }}>所属系列</span>
@@ -921,7 +986,7 @@ export function WorkEditorWindow({
           </div>
         </div>
 
-        {(item.kind === 'anime' || item.kind === 'book') && (
+        {(item.kind === 'anime' || item.kind === 'book' || item.kind === 'live_action') && (
           <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
             <span style={{ color: 'var(--text-secondary)', fontSize: '0.8846rem' }}>
               私人备注（随备份同步，不公开）

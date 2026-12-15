@@ -132,6 +132,7 @@ internal fun BangumiSyncSection(
     bangumi: com.animeow.app.data.cloud.BangumiBinding? = null,
     onBindRequested: () -> Unit = {},
     onUploadRequested: () -> Unit = {},
+    onAddMissing: () -> Unit = {},
     onImportRequested: () -> Unit = {},
 ) {
     fun save(
@@ -180,7 +181,7 @@ internal fun BangumiSyncSection(
                 }
             } else {
                 Text(
-                    "日常修改进度、状态与评分可自动上报；已有的本机历史收藏可通过下方「同步本机收藏到 Bangumi」批量对比上传。",
+                    "日常修改进度、状态与评分可自动上报；已有的本机历史收藏可通过下方「Bangumi 收藏同步」逐项或批量双向合并。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -193,9 +194,9 @@ internal fun BangumiSyncSection(
                     .padding(vertical = 4.dp),
             ) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("同步本机收藏到 Bangumi", fontWeight = FontWeight.SemiBold)
+                    Text("Bangumi 收藏同步", fontWeight = FontWeight.SemiBold)
                     Text(
-                        "对比本机与 Bangumi 收藏差异，批量上传状态、评分与进度",
+                        "上传或采用状态、评分、进度、标签及短评",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -206,6 +207,9 @@ internal fun BangumiSyncSection(
                     fontWeight = FontWeight.SemiBold,
                     style = MaterialTheme.typography.bodyMedium,
                 )
+            }
+            androidx.compose.material3.TextButton(onClick = onAddMissing) {
+                Text("补齐本机缺少的收藏 · 不上传")
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             Row(
@@ -233,7 +237,7 @@ internal fun BangumiSyncSection(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("自动同步进度与状态", fontWeight = FontWeight.SemiBold)
-                    Text("看过的集数与「看完」等状态自动上报，看完自动标记「看过」", style = MaterialTheme.typography.bodySmall)
+                    Text("本机 → Bangumi，自动上报收藏状态。仅动画同步分集，书籍和真人影视不写分集。自动上报不指定可见性，请在 Bangumi 核对公开范围。", style = MaterialTheme.typography.bodySmall)
                 }
                 Switch(
                     checked = settings.bangumiProgressSync,

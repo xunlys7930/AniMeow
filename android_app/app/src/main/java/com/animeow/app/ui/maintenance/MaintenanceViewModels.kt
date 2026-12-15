@@ -71,15 +71,16 @@ class CacheViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(isClearing = true, message = null, isError = false) }
             runCatchingCancellable { manager.clear(ids) }
                 .onSuccess { result ->
-                    val snapshot = manager.scan()
+                    val snapshot = result.snapshot
                     _state.value = CacheUiState(
                         categories = snapshot.categories,
                         persistentDataBytes = snapshot.persistentDataBytes,
                         isScanning = false,
-                        message = if (result.failedPaths == 0) {
+                        isError = result.failedCategories.isNotEmpty(),
+                        message = if (result.failedCategories.isEmpty()) {
                             "已释放 ${formatBytes(result.clearedBytes)}"
                         } else {
-                            "已释放 ${formatBytes(result.clearedBytes)}，${result.failedPaths} 个正在使用的项目稍后再清理"
+                            "已释放 ${formatBytes(result.clearedBytes)}，${result.failedCategories.joinToString("、")}未完全清理，请稍后重试"
                         },
                     )
                 }
@@ -127,18 +128,19 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
     private val preferences = MaintenancePreferences(application)
     private val _state = MutableStateFlow(UpdateUiState())
     val state: StateFlow<UpdateUiState> = _state.asStateFlow()
+    private var autoCheckJob: Job? = null
     private var downloadMonitor: Job? = null
     private var downloadPreparation: Job? = null
 
     init {
         viewModelScope.launch {
-            val settings = preferences.snapshot()
             val trackedDownload = withContext(Dispatchers.IO) { service.trackedDownload() }
             // InProgress 状态不自动弹窗，静默监控即可；只有 Ready/Failed 才恢复弹窗
             val restoredDialog = when (trackedDownload?.state) {
                 is UpdateDownloadState.InProgress -> null
                 else -> trackedDownload?.toDialogState()
             }
+            val settings = preferences.snapshot()
             _state.update {
                 it.copy(
                     autoCheckUpdates = settings.autoCheckUpdates,
@@ -155,13 +157,13 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
                     UpdateDownloadState.Ready -> Unit
                 }
             }
-            if (settings.autoCheckUpdates && trackedDownload == null) check(silent = true)
+            if (_state.value.autoCheckUpdates && trackedDownload == null) check(silent = true)
         }
     }
 
     fun check(silent: Boolean = false) {
-        if (_state.value.isChecking) return
-        viewModelScope.launch {
+        if (_state.value.isChecking || (silent && !_state.value.autoCheckUpdates)) return
+        val job = viewModelScope.launch {
             _state.update { it.copy(isChecking = true, dialog = if (silent) it.dialog else null) }
             runCatchingCancellable { service.check() }
                 .onSuccess { info ->
@@ -177,6 +179,7 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
                             isChecking = false,
                             lastCheckedAt = Instant.now().toString(),
                             dialog = when {
+                                silent && !it.autoCheckUpdates -> it.dialog
                                 newer && (!silent || !ignored || info.isForceUpdate) -> UpdateDialogState.Available(info)
                                 !silent -> UpdateDialogState.Latest(BuildConfig.VERSION_NAME)
                                 else -> it.dialog
@@ -194,13 +197,21 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
         }
+        if (silent) autoCheckJob = job
     }
 
     fun setAutoCheckUpdates(enabled: Boolean) {
+        if (!enabled && autoCheckJob?.isActive == true) {
+            autoCheckJob?.cancel()
+            _state.update { it.copy(isChecking = false) }
+        }
+        _state.update { it.copy(autoCheckUpdates = enabled) }
         viewModelScope.launch {
-            val current = preferences.snapshot().copy(autoCheckUpdates = enabled)
-            preferences.save(current)
-            _state.update { it.copy(autoCheckUpdates = enabled) }
+            runCatchingCancellable { preferences.setAutoCheckUpdates(enabled) }.onFailure {
+                val saved = preferences.snapshot()
+                _state.update { it.copy(autoCheckUpdates = saved.autoCheckUpdates,
+                    dialog = UpdateDialogState.Error("无法保存启动检查设置，请重试")) }
+            }
         }
     }
 
@@ -208,16 +219,14 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
         val info = (_state.value.dialog as? UpdateDialogState.Available)?.info ?: return
         if (info.isForceUpdate) return
         viewModelScope.launch {
-            val current = preferences.snapshot().copy(ignoredUpdateVersion = info.versionName)
-            preferences.save(current)
+            preferences.setIgnoredVersion(info.versionName)
             _state.update { it.copy(ignoredUpdateVersion = info.versionName, dialog = null) }
         }
     }
 
     fun clearIgnoredVersion() {
         viewModelScope.launch {
-            val current = preferences.snapshot().copy(ignoredUpdateVersion = "")
-            preferences.save(current)
+            preferences.setIgnoredVersion("")
             _state.update { it.copy(ignoredUpdateVersion = "") }
         }
     }

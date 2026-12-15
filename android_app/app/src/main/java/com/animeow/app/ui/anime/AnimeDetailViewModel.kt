@@ -20,6 +20,7 @@ import com.animeow.app.data.remote.WorkCharacterCatalog
 import com.animeow.app.util.runCatchingCancellable
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withTimeoutOrNull
+import com.animeow.app.data.local.readingStatusLabels
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -92,6 +93,9 @@ class AnimeDetailViewModel(
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = emptyList(),
     )
+    val readingLabels = repository.observeWatchStatuses().map(::readingStatusLabels)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+
     val statuses: StateFlow<List<WatchStatusEntity>> = combine(
         repository.observeWatchStatuses(), com.animeow.app.data.preferences.TrackerPreferences(application).settings,
     ) { statuses, settings -> com.animeow.app.data.preferences.visibleWatchStatuses(statuses, settings.hiddenActionStatusIds) }.stateIn(
@@ -166,9 +170,7 @@ class AnimeDetailViewModel(
         repository.incrementProgress(it.id, autoCompleteStatus, completionStatus)
     }
 
-    suspend fun restoreProgress(change: ProgressChange) {
-        repository.restoreProgress(change)
-    }
+    suspend fun restoreProgress(change: ProgressChange): Boolean = repository.restoreProgress(change)
 
     suspend fun setProgress(progress: Int) {
         repository.setProgress(animeId, progress)

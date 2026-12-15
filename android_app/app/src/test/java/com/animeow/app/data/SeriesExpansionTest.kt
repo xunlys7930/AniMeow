@@ -1,6 +1,10 @@
 package com.animeow.app.data
 
 import android.app.Application
+import com.animeow.app.ui.search.SearchTerms
+import com.animeow.app.ui.search.rankedSearch
+import com.animeow.app.ui.search.searchSeriesSuggestions
+import com.animeow.app.ui.statistics.calculateStatistics
 import androidx.room.Room
 import com.animeow.app.data.local.*
 import com.animeow.app.data.remote.*
@@ -15,6 +19,43 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [36])
 class SeriesExpansionTest {
+    @Test fun sameTitleAcrossMediaKeepsIdsSeriesSearchAndTotalsThroughTrashAndRestore() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), AniMeowDatabase::class.java).build()
+        try {
+            val repo = LibraryRepository(db)
+            val title = "同名样本"
+            val ids = listOf("anime", "live_action", "book").associateWith { type ->
+                repo.saveAnime(AnimeEntity(title = title, subjectType = type), emptySet())
+            }
+            val series = repo.saveSeries(SeriesEntity(name = "三种载体"))
+            repo.assignSeriesToAnimes(ids.values.toSet(), series)
+            val terms = SearchTerms(title)
+            suspend fun checkLibrary(expected: Map<String, Long>) {
+                val active = db.libraryDao().getActiveAnimes()
+                val found = active.rankedSearch { terms.rank(it.title, *it.allTitles().toTypedArray()) }
+                assertEquals(expected.size, found.size)
+                assertEquals(expected, found.associate { it.subjectType to it.id })
+                assertTrue(found.all { it.seriesId == series })
+                if (found.isNotEmpty()) {
+                    val related = searchSeriesSuggestions(found.take(1), active.groupBy { requireNotNull(it.seriesId) })
+                    assertEquals(found.drop(1).map { it.id }.toSet(), related.getValue(found.first().id).map { it.id }.toSet())
+                }
+                val stats = calculateStatistics(active, emptyList(), emptyList(), emptyList())
+                assertEquals(expected.size, stats.totalAnime)
+                assertEquals(if ("anime" in expected) 1 else 0, stats.animeCount)
+                assertEquals(if ("book" in expected) 1 else 0, stats.bookCount)
+                assertEquals(if ("live_action" in expected) 1 else 0, stats.liveActionCount)
+            }
+            checkLibrary(ids)
+            for ((type, id) in ids) {
+                assertEquals(id, repo.deleteAnime(id)?.id)
+                checkLibrary(ids - type)
+                assertEquals(id, repo.restoreAnime(id)?.id)
+                checkLibrary(ids)
+            }
+        } finally { db.close() }
+    }
+
     @Test fun sourceRelationsKeepDifferentTitlesTypesAndDirectionsWithoutImportingUnsupportedKinds() {
         val rows = parseSeriesSourceWorks("""[{"id":1,"name":"Original","name_cn":"原作甲","type":1,"relation":"原作"},
             {"id":2,"name_cn":"不同名字的动画乙","type":2,"relation":"动画"},
@@ -22,7 +63,7 @@ class SeriesExpansionTest {
             {"id":4,"name":"游戏丁","type":4,"relation":"游戏"},
             {"id":1,"name":"重复","type":1},{"id":0,"name":"非法"}]""")
         assertEquals(listOf("1", "2", "3", "4"), rows.map { it.id })
-        assertEquals(listOf("book", "anime", null, null), rows.map { it.subjectType })
+        assertEquals(listOf("book", "anime", "live_action", null), rows.map { it.subjectType })
         assertEquals("原作", rows.first().relation)
         assertEquals("https://bgm.tv/subject/3", rows[2].url)
         assertEquals("真人影视", rows[2].typeLabel)

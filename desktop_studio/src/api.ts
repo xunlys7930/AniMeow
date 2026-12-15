@@ -103,7 +103,8 @@ import type {
   ChangeWatchRecordDateInput,
   BackfillWatchRecordsInput,
   BackfillWatchRecordsResult,
-  UndoBackfillWatchRecordsInput
+  UndoBackfillWatchRecordsInput,
+  GuardedAnimeProgressResult
 } from './types'
 
 export const studioApi = {
@@ -111,9 +112,20 @@ export const studioApi = {
   listCurator: (): Promise<CuratorItem[]> => invoke('curator_list'),
   createItem: (input: NewCuratorItemInput): Promise<number> =>
     invoke('curator_create_item', { input }),
-  updateCell: (patch: CellPatch): Promise<void> => invoke('curator_update_cell', { patch }),
-  updateAnimeProgressGuarded: (patch: CellPatch, expectedProgress: number, expectedStatus: string, expectedTitle: string): Promise<boolean> =>
-    invoke('curator_update_anime_progress_guarded', { patch, expectedProgress, expectedStatus, expectedTitle }),
+  updateCell: (patch: CellPatch): Promise<number | null> => invoke('curator_update_cell', { patch }),
+  updateAnimeProgressGuarded: (
+    patch: CellPatch,
+    expectedProgress: number,
+    expectedStatus: string,
+    expectedTitle: string,
+    removeRecord?: number|null
+  ): Promise<GuardedAnimeProgressResult> =>
+    invoke('curator_update_anime_progress_guarded', {
+      patch,
+      expectedProgress,
+      expectedStatus,
+      expectedTitle, removeRecord
+    }),
   batchStatus: (targets: [MediaCarrier, number][], status: string): Promise<number> =>
     invoke('curator_batch_status', { targets, status }),
   batchSeries: (
@@ -142,13 +154,15 @@ export const studioApi = {
   inspectBackup: (zipPath: string): Promise<BackupSummary> => invoke('backup_inspect', { zipPath }),
   previewBackupDiff: (zipPath: string): Promise<BackupDiffEntry[]> =>
     invoke('backup_preview_diff', { zipPath }),
+  backupRevision: ():Promise<string>=>invoke('backup_revision'),
   restoreBackup: (
     zipPath: string,
     strategy: 'REPLACE' | 'MERGE_KEEP_LOCAL',
+    guard:{revision:string;fingerprint:string;owner:number|null},
     itemDecisions?: Record<string, import('./types').MergeItemDecision>
   ): Promise<RestoreResult> =>
     invoke('backup_restore', {
-      zipPath,
+      ...guard,zipPath,
       strategy,
       itemDecisions: itemDecisions ?? null
     }),
@@ -244,8 +258,8 @@ export const studioApi = {
     invoke('watch_records_backfill', { input }),
   undoBackfillWatchRecords: (input: UndoBackfillWatchRecordsInput): Promise<boolean> =>
     invoke('watch_records_undo_backfill', { input }),
-  deleteWatchRecord: (recordId: number): Promise<boolean> =>
-    invoke('watch_records_delete', { recordId }),
+  deleteWatchRecord: (recordId: number, expected?: WatchRecordRow): Promise<boolean> =>
+    invoke('watch_records_delete', { recordId, expected }),
   getCloudConfig: (): Promise<CloudEndpointConfig> => invoke('cloud_get_config'),
   setCloudConfig: (apiBase: string): Promise<CloudEndpointConfig> =>
     invoke('cloud_set_config', { apiBase }),
@@ -292,20 +306,25 @@ export const studioApi = {
       expectedState: expectedState ?? null
     }),
   unbindBangumiOAuth: (): Promise<PublicCloudSessionInfo> => invoke('bangumi_oauth_unbind'),
-  previewBangumiSync: (): Promise<BangumiDiffRow[]> => invoke('bangumi_sync_preview'),
+  pushBangumiFields: (row: BangumiDiffRow, fields: string[], expectedBangumiId: number): Promise<void> =>
+    invoke('bangumi_sync_fields', { row, fields, expectedBangumiId }),
+  previewBangumiSync: (expectedBangumiId: number): Promise<BangumiDiffRow[]> =>
+    invoke('bangumi_sync_preview', { expectedBangumiId }),
   pullBangumiSync: (rows: BangumiDiffRow[], preferRemoteOnConflict: boolean): Promise<number> =>
     invoke('bangumi_sync_pull', { rows, preferRemoteOnConflict }),
   pushOneBangumiAnime: (
     subjectId: number,
     localStatus: string,
     localWatchedEps: number,
-    localRating100?: number | null
+    localRating100: number | null,
+    expectedBangumiId: number
   ): Promise<void> =>
     invoke('bangumi_sync_push_one', {
       subjectId,
       localStatus,
       localWatchedEps,
-      localRating100: localRating100 ?? null
+      localRating100,
+      expectedBangumiId
     }),
   openHttpsUrl: (url: string): Promise<void> => invoke('system_open_https_url', { url }),
   getAutostart: (): Promise<boolean> => invoke('system_get_autostart'),
@@ -1120,6 +1139,8 @@ export function formatCarrierLabel(kind: MediaCarrier): string {
       return '动画'
     case 'book':
       return '书籍'
+    case 'live_action':
+      return '真人影视'
     case 'game':
       return '游戏'
     case 'audio':
@@ -1145,7 +1166,7 @@ export function formatArchiveCode(item: CuratorItem): string {
     if (rj) return rj.toUpperCase()
     return `AUD-${String(item.id).padStart(3, '0')}`
   }
-  const prefix = item.kind === 'anime' ? 'ANM' : item.kind === 'book' ? 'BOK' : 'GAM'
+  const prefix = { anime: 'ANM', book: 'BOK', live_action: 'LIV', game: 'GAM' }[item.kind]
   return `${prefix}-${String(item.id).padStart(3, '0')}`
 }
 

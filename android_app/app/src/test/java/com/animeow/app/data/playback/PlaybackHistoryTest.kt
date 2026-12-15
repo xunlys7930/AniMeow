@@ -21,27 +21,35 @@ import org.robolectric.annotation.Config
 @Config(manifest = Config.NONE, application = Application::class, sdk = [36])
 class PlaybackHistoryTest {
     @Test fun completedActionsRequireKnownEndAndAContiguousMatchingSourceEpisode() {
-        val checkpoint = PlaybackCheckpoint("seven", "work", "1", 99_000, 100_000)
+        val checkpoint = PlaybackCheckpoint("source-b", "work", "1", 99_000, 100_000)
         val first = com.animeow.app.data.remote.PlaybackEpisode("1", "01", 1)
         val second = com.animeow.app.data.remote.PlaybackEpisode("2", "02", 2)
-        val association = PlaybackAssociation("seven", com.animeow.app.data.remote.PlaybackWork("work", "作品", ""), "line",
+        val association = PlaybackAssociation("source-b", com.animeow.app.data.remote.PlaybackWork("work", "作品", ""), "line",
             listOf(com.animeow.app.data.remote.PlaybackLine("line", "线路", listOf(first, second))))
         assertTrue(playbackCompleted(checkpoint))
         assertFalse(playbackCompleted(checkpoint.copy(positionMs = 98_999)))
         assertFalse(playbackCompleted(checkpoint.copy(durationMs = 0)))
         assertFalse(playbackCompleted(checkpoint.copy(positionMs = 0)))
         assertEquals(second, completedPlaybackNext(checkpoint, association))
-        assertNull(completedPlaybackNext(checkpoint.copy(source = "giri"), association))
+        assertNull(completedPlaybackNext(checkpoint.copy(source = "source-a"), association))
         assertNull(completedPlaybackNext(checkpoint.copy(workId = "other"), association))
         assertNull(completedPlaybackNext(checkpoint, association.copy(lines = listOf(association.lines.first().copy(episodes = listOf(first, second.copy(number = 3)))))))
         assertNull(completedPlaybackNext(checkpoint, association.copy(lines = listOf(association.lines.first().copy(episodes = listOf(first, second.copy(number = null)))))))
+    }
+
+    @Test fun delimitedEpisodeIdsCannotBorrowAnotherSourcesCoverage() {
+        val history = PlaybackHistory(RuntimeEnvironment.getApplication())
+        val checkpoint = PlaybackCheckpoint("source", "a:b", "c", repeatAnchor = "event", repeatRanges = listOf(0L..95_000L))
+        history.save("collision-test", checkpoint)
+        assertEquals(checkpoint, history.readEpisode("collision-test", "source", "a:b", "c"))
+        assertNull(history.readEpisode("collision-test", "source", "a", "b:c"))
     }
 
     @Test fun removingHistoryClearsAllEpisodePositionsAndLateFlushCannotResurrectIt() {
         val context = RuntimeEnvironment.getApplication()
         val history = PlaybackHistory(context)
         val anime = AnimeEntity(id = 88, title = "历史保护", createdAt = "2026-10-20")
-        val first = PlaybackCheckpoint("giri", "123", "01", 30000, 100000)
+        val first = PlaybackCheckpoint("source-a", "123", "01", 30000, 100000)
         history.describe("history-a", anime, "第01集")
         history.save("history-a", first)
         history.save("history-a", first.copy(episodeId = "02"))
@@ -49,8 +57,8 @@ class PlaybackHistoryTest {
         history.remove("history-a")
         history.save("history-a", first) // A previously paused player may flush after this screen closes.
         assertNull(history.read("history-a"))
-        assertNull(history.readEpisode("history-a", "giri", "123", "01"))
-        assertNull(history.readEpisode("history-a", "giri", "123", "02"))
+        assertNull(history.readEpisode("history-a", "source-a", "123", "01"))
+        assertNull(history.readEpisode("history-a", "source-a", "123", "02"))
         assertNotNull(history.read("history-b"))
         assertTrue(history.entries().none { it.key == "history-a" })
         history.importExisting("history-a", anime, "第01集")
@@ -72,20 +80,47 @@ class PlaybackHistoryTest {
         assertFalse(playbackComplete(listOf(0L..10_000L), 0))
         assertFalse(playbackComplete(listOf(0L..10_000L), 10_000))
     }
+    @Test fun restoredOverlapsAndOutOfBoundsRangesDoNotInventCoverage() {
+        assertFalse(playbackComplete(listOf(0L..50_000L, 0L..50_000L), 100_000))
+        assertFalse(playbackComplete(listOf(0L..20_000L, 90_000L..210_000L), 100_000))
+        assertFalse(playbackComplete(listOf(0L..90_000L), 100_001))
+        assertTrue(playbackComplete(listOf(50_000L..90_001L, 0L..60_000L), 100_001))
+        assertFalse(playbackComplete(listOf(0L..100_000L), Long.MAX_VALUE))
+        val history = PlaybackHistory(RuntimeEnvironment.getApplication())
+        history.save("overlaps", PlaybackCheckpoint("s", "w", "e", 40_000, 100_000,
+            listOf(20_000L..55_000L, 0L..35_000L, 0L..45_000L)))
+        assertEquals(listOf(0L..55_000L), history.read("overlaps")!!.ranges)
+    }
+
+    @Test fun rapidPlaybackAndSeekingAgreeWithIndependentCoverageBitmap() {
+        val random = kotlin.random.Random(124)
+        val seen = BooleanArray(100_000)
+        var intervals = emptyList<LongRange>()
+        repeat(600) {
+            val from = random.nextInt(0, 100_000)
+            val end = (from + random.nextInt(1, 3500)).coerceAtMost(seen.size)
+            seen.fill(true, from, end)
+            intervals = mergePlaybackRanges(intervals, from.toLong(), end.toLong())
+            val expected = seen.count { it }
+            assertEquals(expected.toLong(), intervals.sumOf { it.last - it.first })
+            assertEquals(expected >= 90_000, playbackComplete(intervals, seen.size.toLong()))
+        }
+    }
+
     @Test fun checkpointsSurviveReopeningAndKeepSeparateEpisodePositionsAndUndoSuppression() {
         val context = RuntimeEnvironment.getApplication()
         context.getSharedPreferences("playback_history_v1", 0).edit().clear().commit()
         val anime = AnimeEntity(id = 10, title = "示例动画", createdAt = "2026-10-18")
         val key = playbackHistoryKey(anime)
-        val first = PlaybackCheckpoint("giri", "123", "1-1", 40_000, 100_000, listOf(0L..40_000L), handled = true)
+        val first = PlaybackCheckpoint("source-a", "123", "1-1", 40_000, 100_000, listOf(0L..40_000L), handled = true)
         PlaybackHistory(context).save(key, first)
         val second = first.copy(episodeId = "1-2", positionMs = 5000, ranges = listOf(0L..5000L), handled = false)
         PlaybackHistory(context).save(key, second)
         val reopened = PlaybackHistory(context)
         assertEquals(second, reopened.read(key))
-        assertEquals(first, reopened.readEpisode(key, "giri", "123", "1-1"))
+        assertEquals(first, reopened.readEpisode(key, "source-a", "123", "1-1"))
         assertNull(reopened.read(playbackHistoryKey(anime.copy(title = "恢复后不同的作品"))))
-        assertNull(reopened.readEpisode(key, "seven", "123", "1-1"))
+        assertNull(reopened.readEpisode(key, "source-b", "123", "1-1"))
     }
     @Test fun autoProgressUsesExpectedEpisodeAndUndoDoesNotClobberLaterUserEdits() = runBlocking {
         val context = RuntimeEnvironment.getApplication()

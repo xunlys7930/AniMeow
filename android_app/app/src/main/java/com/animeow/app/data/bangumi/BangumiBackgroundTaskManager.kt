@@ -34,6 +34,7 @@ import com.animeow.app.ui.importer.privateImportFallbackWarning
 import com.animeow.app.util.runCatchingCancellable
 import com.animeow.app.util.withDataTransferLock
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -146,7 +147,10 @@ internal class BangumiUploadSessionManager(
     private val service: BangumiUploadService,
     private val scope: CoroutineScope,
     private val enableNotifications: Boolean = true,
+    private val currentOwner: () -> Long? = { runCatching { SecureCloudSessionStore(context).load()?.userId }.getOrNull() },
+    private val readLastReport: (Long) -> String? = service::lastReport,
 ) {
+    private val refreshGeneration = AtomicLong()
     private val mutable = MutableStateFlow(BangumiUploadState())
     val state: StateFlow<BangumiUploadState> = mutable.asStateFlow()
     private var readingJob: Job? = null
@@ -157,15 +161,19 @@ internal class BangumiUploadSessionManager(
     }
 
     fun refreshSession() {
-        val userId = runCatching { SecureCloudSessionStore(context).load()?.userId }.getOrNull()
-        val previousOwner = mutable.value.preview?.account?.userId ?: mutable.value.report?.let { JSONObject(it).optLong("user_id") }
-        if (!mutable.value.busy && previousOwner != null && previousOwner != userId) {
-            mutable.value = BangumiUploadState(kind = mutable.value.kind)
+        val generation = refreshGeneration.incrementAndGet()
+        val userId = currentOwner()
+        mutable.update { state ->
+            val owner = state.preview?.account?.userId ?: state.report?.let { JSONObject(it).optLong("user_id") }
+            if (!state.busy && owner != null && owner != userId) BangumiUploadState(kind = state.kind) else state
         }
-        if (mutable.value.report == null) {
-            scope.launch(Dispatchers.IO) {
-                val report = service.lastReport(userId)
-                mutable.update { if (it.report == null && it.preview == null && !it.busy) it.copy(report = report) else it }
+        if (userId == null || mutable.value.let { it.busy || it.report != null || it.preview != null }) return
+        scope.launch(Dispatchers.IO) {
+            val report = readLastReport(userId) ?: return@launch
+            if (currentOwner() != userId) return@launch
+            mutable.update {
+                if (refreshGeneration.get() == generation && it.report == null && it.preview == null && !it.busy)
+                    it.copy(report = report) else it
             }
         }
     }
@@ -174,7 +182,7 @@ internal class BangumiUploadSessionManager(
         if (!state.value.busy) mutable.update { it.copy(kind = kind, preview = null, choices = emptyMap(), error = null) }
     }
 
-    fun read() {
+    fun read(allowAuto: Boolean = false) {
         if (state.value.busy) return
         val kind = state.value.kind
         mutable.update { it.copy(reading = true, preview = null, choices = emptyMap(), error = null, progress = "正在核对绑定账号") }
@@ -203,7 +211,13 @@ internal class BangumiUploadSessionManager(
                 }
             }.fold(
                 onSuccess = { preview ->
-                    mutable.update { it.copy(reading = false, preview = preview, progress = "", report = null) }
+                    val history = BangumiFieldHistory(context, preview.account)
+                    val auto = if (allowAuto) history.auto else emptySet()
+                    val chosen = if (auto.isEmpty()) emptyMap() else preview.rows.associate {
+                        it.local.id to history.automatic(it, auto)
+                    }.filterValues { it.selected }
+                    mutable.update { it.copy(reading = false, preview = preview, choices = chosen, progress = "", report = null) }
+                    if (chosen.isNotEmpty()) upload(privateNew = true)
                     if (enableNotifications) {
                         BangumiTaskNotificationHelper.cancel(context, BangumiTaskNotificationHelper.UPLOAD_NOTIFICATION_ID)
                     }
@@ -219,6 +233,26 @@ internal class BangumiUploadSessionManager(
                             msg,
                         )
                     }
+                },
+            )
+        }
+    }
+
+    fun checkUncertain() {
+        val current = state.value
+        val report = current.report ?: return
+        if (current.busy || current.preview != null) return
+        mutable.update { it.copy(reading = true, error = null, progress = "正在核对本批次账号") }
+        readingJob = scope.launch {
+            runCatchingCancellable {
+                service.checkUncertain(report) { index, total ->
+                    mutable.update { it.copy(progress = "只读核对待确认作品 $index / $total") }
+                }
+            }.fold(
+                onSuccess = { checked -> mutable.update { it.copy(reading = false, report = checked, progress = "") } },
+                onFailure = { error ->
+                    val message = bangumiUploadFailureMessage(error, "核对未完成，原批次保留，可读取完整收藏对比")
+                    mutable.update { it.copy(reading = false, progress = "", error = message) }
                 },
             )
         }
@@ -361,10 +395,11 @@ internal class BangumiUploadSessionManager(
         }
     }
 
-    fun importRemote(subjectId: Long, includeProgress: Boolean) {
+    fun importRemote(subjectIds: Set<Long>, includeProgress: Boolean) {
         val preview = state.value.preview ?: return
         if (state.value.busy) return
-        mutable.update { it.copy(uploading = true, error = null, report = null) }
+        if (subjectIds.isEmpty()) return
+        mutable.update { it.copy(adding = true, error = null, report = null) }
         if (enableNotifications) {
             BangumiTaskNotificationHelper.showProgress(
                 context,
@@ -374,22 +409,22 @@ internal class BangumiUploadSessionManager(
             )
         }
         scope.launch {
-            runCatchingCancellable { service.importRemote(preview, subjectId, includeProgress) }.fold(
-                onSuccess = { report ->
-                    mutable.update { it.copy(uploading = false, stopping = false, preview = null, choices = emptyMap(), report = report) }
+            runCatchingCancellable { service.importRemoteBatch(preview, subjectIds, includeProgress) }.fold(
+                onSuccess = { result ->
+                    mutable.update { it.copy(adding = false, preview = result.preview, report = result.report) }
                     if (enableNotifications) {
                         BangumiTaskNotificationHelper.showFinished(
                             context,
                             BangumiTaskNotificationHelper.UPLOAD_NOTIFICATION_ID,
                             "Bangumi 收藏添加完成",
-                            "已添加到本机藏品库",
+                            "已添加 ${result.added} 部到本机，另有 ${subjectIds.size - result.added} 部未添加",
                         )
                     }
                 },
                 onFailure = { error ->
                     val report = withContext(Dispatchers.IO) { service.lastReport(preview.account.userId) }
                     val msg = bangumiUploadFailureMessage(error, "添加结果需要核实，请重新读取；不会自动重复添加")
-                    mutable.update { it.copy(uploading = false, stopping = false, preview = null, choices = emptyMap(), report = report, error = msg) }
+                    mutable.update { it.copy(adding = false, preview = null, choices = emptyMap(), report = report, error = msg) }
                     if (enableNotifications) {
                         BangumiTaskNotificationHelper.showFinished(
                             context,
@@ -403,13 +438,44 @@ internal class BangumiUploadSessionManager(
         }
     }
 
+    fun restoreLatest() {
+        val report = state.value.report ?: return
+        if (state.value.busy) return
+        mutable.update { it.copy(uploading = true, error = null) }
+        scope.launch {
+            runCatchingCancellable { service.restore(report) }.fold(
+                onSuccess = { mutable.update { it.copy(uploading = false, report = null, progress = "本机已恢复，请重新对比") } },
+                onFailure = { e -> mutable.update { it.copy(uploading = false, error = bangumiUploadFailureMessage(e, "恢复失败")) } }
+            )
+        }
+    }
+
+    fun selectPlan(ids: Set<Long>, mode: String) {
+        mutable.update { current ->
+            if (current.busy) return@update current
+            val choices = current.choices.toMutableMap()
+            current.preview?.rows?.filter { it.local.id in ids && it.changes.isNotEmpty() }?.forEach { row ->
+                val previous = choices[row.local.id] ?: BangumiUploadChoice()
+                val choice = when (mode) {
+                    "sendTags" -> row.sanitize(previous.copy(tags = true, downloadTags = false))
+                    "takeTags" -> row.sanitize(previous.copy(tags = false, downloadTags = true))
+                    "sendComment" -> row.sanitize(previous.copy(comment = true, downloadComment = false))
+                    "takeComment" -> row.sanitize(previous.copy(comment = false, downloadComment = true))
+                    else -> row.plan(mode)
+                }
+                if (choice.selected) choices[row.local.id] = choice else choices.remove(row.local.id)
+            }
+            current.copy(choices = choices)
+        }
+    }
+
     fun upload(privateNew: Boolean) {
         val current = state.value
         if (current.busy || current.selectedCount == 0) return
         val preview = current.preview ?: return
         val totalSelected = current.selectedCount
         stop.set(false)
-        mutable.update { it.copy(uploading = true, stopping = false, error = null, report = null) }
+        mutable.update { it.copy(uploading = true, stopping = false, paused = false, error = null, report = null) }
         if (enableNotifications) {
             BangumiTaskNotificationHelper.showProgress(
                 context,
@@ -422,7 +488,7 @@ internal class BangumiUploadSessionManager(
         }
         scope.launch {
             runCatchingCancellable {
-                service.execute(preview, current.choices, privateNew, stop::get) { report ->
+                service.execute(preview, current.choices, privateNew, stop::get, { state.value.paused }) { report ->
                     mutable.update { it.copy(report = report) }
                     if (enableNotifications) {
                         val done = runCatching {
@@ -443,18 +509,28 @@ internal class BangumiUploadSessionManager(
                 }
             }.fold(
                 onSuccess = { report ->
-                    mutable.update { it.copy(uploading = false, stopping = false, preview = null, choices = emptyMap(), report = report) }
+                    mutable.update { it.copy(uploading = false, stopping = false, paused = false, preview = null, choices = emptyMap(), report = report) }
                     if (enableNotifications) {
                         val result = JSONObject(report)
                         val items = result.getJSONArray("items")
                         val skipped = (0 until items.length()).count { items.getJSONObject(it).optString("state") == "skipped" }
+                        val failed = (0 until items.length()).count { items.getJSONObject(it).optString("state") == "failed" }
+                        val uncertain = (0 until items.length()).count { items.getJSONObject(it).optString("state") == "uncertain" }
+                        val review = (0 until items.length()).count { items.getJSONObject(it).optBoolean("needs_review") }
                         val finished = result.optString("state") == "finished"
                         BangumiTaskNotificationHelper.showFinished(
                             context,
                             BangumiTaskNotificationHelper.UPLOAD_NOTIFICATION_ID,
-                            if (finished) "Bangumi 收藏合并已完成" else "Bangumi 收藏合并未全部完成",
+                            when {
+                                !finished -> "Bangumi 收藏合并未全部完成"
+                                failed > 0 || uncertain > 0 -> "Bangumi 收藏合并已完成（部分失败）"
+                                review > 0 -> "Bangumi 本机记录需要核对"
+                                else -> "Bangumi 收藏合并已完成"
+                            },
                             when {
                                 !finished -> "点击查看已处理项目和未完成原因"
+                                uncertain > 0 || failed > 0 -> "失败 $failed 项，跳过 $skipped 项，待核实 $uncertain 项，点击查看详情"
+                                review > 0 -> "有 $review 项修改已确认，本机记录需重新对比"
                                 skipped > 0 -> "已跳过 $skipped 项，点击查看原因"
                                 else -> "本次共处理 $totalSelected 项收藏，点击查看结果"
                             },
@@ -463,7 +539,7 @@ internal class BangumiUploadSessionManager(
                 },
                 onFailure = { error ->
                     val msg = bangumiUploadFailureMessage(error, "操作未完成，请重新读取对比；已发出的修改可能需要核实")
-                    mutable.update { it.copy(uploading = false, stopping = false, preview = null, choices = emptyMap(), error = msg) }
+                    mutable.update { it.copy(uploading = false, stopping = false, paused = false, preview = null, choices = emptyMap(), error = msg) }
                     if (enableNotifications) {
                         BangumiTaskNotificationHelper.showFinished(
                             context,
@@ -477,9 +553,13 @@ internal class BangumiUploadSessionManager(
         }
     }
 
+    fun togglePause() {
+        mutable.update { if (it.uploading && !it.stopping) it.copy(paused = !it.paused) else it }
+    }
+
     fun stopAfterCurrent() {
         stop.set(true)
-        mutable.update { it.copy(stopping = true) }
+        mutable.update { it.copy(stopping = true, paused = false) }
     }
 
     fun export(uri: Uri) {
@@ -521,13 +601,14 @@ internal class BangumiImportSessionManager(
     }
 
     fun inspect(username: String) {
+        if (_state.value is BangumiImportUiState.Importing || _state.value is BangumiImportUiState.Loading) return
         val cleanUsername = normalizeBangumiUsername(username)
         if (cleanUsername.isEmpty()) {
             _state.value = BangumiImportUiState.Error("请输入 Bangumi 用户名或 UID")
             return
         }
+        _state.value = BangumiImportUiState.Loading(cleanUsername)
         scope.launch {
-            _state.value = BangumiImportUiState.Loading(cleanUsername)
             if (enableNotifications) {
                 BangumiTaskNotificationHelper.showProgress(
                     context,
@@ -551,9 +632,10 @@ internal class BangumiImportSessionManager(
     }
 
     fun inspectMine() {
+        if (_state.value is BangumiImportUiState.Importing || _state.value is BangumiImportUiState.Loading) return
+        val username = _boundAccount.value.orEmpty()
+        _state.value = BangumiImportUiState.Loading(username, ownCollection = true)
         scope.launch {
-            val username = _boundAccount.value.orEmpty()
-            _state.value = BangumiImportUiState.Loading(username)
             val resolved = username.ifEmpty {
                 val name = runCatchingCancellable { accountService.fetchProfile() }
                     .getOrNull()?.bangumi?.username.orEmpty()
@@ -571,7 +653,7 @@ internal class BangumiImportSessionManager(
                     context,
                     BangumiTaskNotificationHelper.IMPORT_NOTIFICATION_ID,
                     "Bangumi 收藏读取中",
-                    "正在读取 @$resolved 的动画收藏",
+                    "正在读取 @$resolved 的动画与真人影视收藏",
                 )
             }
             _state.value = runCatchingCancellable {
@@ -608,8 +690,8 @@ internal class BangumiImportSessionManager(
                 }
                 BangumiSyncRoute.RELAY -> {
                     val relayed = runCatchingCancellable {
-                        importer.previewSelfVia(username) { offset, limit ->
-                            relayService.fetchMyAnimeCollectionsPage(offset, limit)
+                        importer.previewSelfVia(username) { subjectType, offset, limit ->
+                            relayService.fetchMyAnimeCollectionsPage(offset, limit, subjectType)
                         }
                     }
                     if (relayed.isSuccess) {
@@ -675,6 +757,11 @@ internal class BangumiImportSessionManager(
         _state.value = current.copy(importTags = enabled)
     }
 
+    fun setImportPersonalRating(enabled: Boolean) {
+        val current = _state.value as? BangumiImportUiState.Ready ?: return
+        _state.value = current.copy(importPersonalRating = enabled)
+    }
+
     fun confirmImport() {
         val current = _state.value as? BangumiImportUiState.Ready ?: return
         val selectedPreview = current.preview.copy(
@@ -682,9 +769,9 @@ internal class BangumiImportSessionManager(
         )
         if (selectedPreview.candidates.isEmpty()) return
         val count = selectedPreview.candidates.size
+        val request = current.copy(preview = selectedPreview, message = null)
+        if (!_state.compareAndSet(current, BangumiImportUiState.Importing(request))) return
         scope.launch {
-            val request = current.copy(preview = selectedPreview, message = null)
-            _state.value = BangumiImportUiState.Importing(request)
             if (enableNotifications) {
                 BangumiTaskNotificationHelper.showProgress(
                     context,
@@ -694,8 +781,12 @@ internal class BangumiImportSessionManager(
                 )
             }
             _state.value = runCatchingCancellable {
+                if (selectedPreview.viaToken || current.strategy == BangumiImportConflictStrategy.PREFER_MINE) {
+                    val owner = accountService.fetchProfile().bangumi
+                    check(selectedPreview.viaToken && owner?.username == selectedPreview.username) { "账号已变化，请重新读取" }
+                }
                 withDataTransferLock {
-                    importer.applyImport(selectedPreview, current.strategy, current.importTags)
+                    importer.applyImport(selectedPreview, current.strategy, current.importTags, current.importPersonalRating)
                 }
             }.fold(
                 onSuccess = { summary ->
@@ -726,6 +817,7 @@ internal class BangumiImportSessionManager(
     }
 
     fun reset() {
+        if (_state.value is BangumiImportUiState.Importing || _state.value is BangumiImportUiState.Loading) return
         _state.value = BangumiImportUiState.Idle
     }
 }

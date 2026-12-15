@@ -62,6 +62,7 @@ internal fun NavGraphBuilder.libraryRoutes(
             onSearchRequested = { navController.navigate(GLOBAL_SEARCH_ROUTE) },
             onAnalysisRequested = { navController.navigate(ANIME_ANALYSIS_ROUTE) },
             onTagIndexRequested = { navController.navigate(TAG_INDEX_ROUTE) },
+            onLibrarySelected = { metric -> navController.navigate("statistics/library/${metric.storageKey}") },
             onStatusSelected = { status ->
                 val routeValue = if (status.isBlank()) UNCLASSIFIED_STATUS_ROUTE_TOKEN else Uri.encode(status)
                 navController.navigate("statistics/status/$routeValue")
@@ -69,6 +70,16 @@ internal fun NavGraphBuilder.libraryRoutes(
             onTagSelected = { tagId -> navController.navigate("tags/$tagId") },
         )
     }
+    }
+    composable(
+        route = STATISTICS_LIBRARY_ROUTE,
+        arguments = listOf(navArgument("metricKey") { type = NavType.StringType }),
+    ) {
+        StatusAnimeScreen(
+            settings = settings,
+            onBack = navController::navigateUp,
+            onAnimeClick = { navController.navigate("anime/$it") },
+        )
     }
     composable(
         route = STATUS_COLLECTION_ROUTE,

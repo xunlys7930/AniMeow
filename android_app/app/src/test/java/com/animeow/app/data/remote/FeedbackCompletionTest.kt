@@ -6,6 +6,9 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import com.animeow.app.data.LibraryRepository
 import com.animeow.app.data.local.*
+import com.animeow.app.data.mergeBangumiCollection
+import com.animeow.app.data.toAnimeEntity
+import com.animeow.app.ui.screens.cardRatingLabel
 import com.animeow.app.ui.tags.matchingTagAnimes
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -20,6 +23,45 @@ import java.util.UUID
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [36])
 class FeedbackCompletionTest {
+    @Test
+    fun liveActionCollectionsKeepTheirTypeAndProgress() {
+        val item = BangumiService().parseCollectionPage(
+            """{"data":[{"subject_type":6,"type":3,"ep_status":12,"subject":{"id":11304,"name_cn":"迪迦奥特曼","eps":52}}]}""",
+        ).items.single()
+        assertEquals("live_action", item.subjectType)
+        assertEquals(12, item.watchedEpisodes)
+        assertEquals(52, item.totalEpisodes)
+    }
+
+    @Test fun cardRatingUsesOnlyTheSelectedRatingAndKeepsLegacyPersonalScoresOnImport() {
+        val item = BangumiService().parseCollectionPage(
+            """{"data":[{"type":2,"rate":7,"comment":"感想","subject":{"id":253,"name":"作品","score":8.5,"rank":120,"short_summary":"简介","images":{"small":"//lain.bgm.tv/cover.jpg"}}}]}""",
+            fallbackLimit = 30,
+        ).items.single()
+        val now = "2026-12-09T00:00:00Z"
+        val imported = item.toAnimeEntity(now, importOwnRating = true)
+
+        assertEquals("7.0", cardRatingLabel(imported, showBangumiRating = false))
+        assertEquals("8.5", cardRatingLabel(imported, showBangumiRating = true))
+        assertEquals("https://lain.bgm.tv/cover.jpg", imported.coverUrl)
+        assertEquals("简介", imported.synopsis)
+        assertEquals("感想", imported.review)
+        assertEquals(120, imported.publicRating()!!.getInt("rank"))
+        assertEquals("", cardRatingLabel(imported.copy(externalId = "254"), showBangumiRating = true))
+        assertEquals("", cardRatingLabel(item.toAnimeEntity(now), showBangumiRating = false))
+        assertEquals("", cardRatingLabel(item.copy(userRate = null).toAnimeEntity(now, importOwnRating = true), showBangumiRating = false))
+        val otherSource = imported.copy(
+            externalSource = "anilist",
+            sourceRatingJson = """{"source":"anilist","id":"253","score":8.5}""",
+        )
+        assertEquals("", cardRatingLabel(otherSource, showBangumiRating = true))
+
+        val legacy = imported.copy(rating = 90, sourceRatingJson = null, externalSource = "Bangumi")
+        val merged = mergeBangumiCollection(legacy, item, now, importOwnRating = true)
+        assertEquals("9.0", cardRatingLabel(merged, showBangumiRating = false))
+        assertEquals("8.5", cardRatingLabel(merged, showBangumiRating = true))
+    }
+
     @Test fun ratingCountsAreIndependentFromPopularityAndPersonalRatings() {
         val result = BangumiService().parseSearchResponse("""{"data":[{"id":253,"name":"作品","rating":{"score":8.5,"total":2,"rank":0},"collection":{"wish":100,"collect":200}}]}""").single()
         assertEquals(2, result.ratingCount); assertNull(result.sourceRank); assertEquals(300, result.popularity)

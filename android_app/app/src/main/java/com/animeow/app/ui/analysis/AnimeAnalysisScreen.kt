@@ -253,7 +253,7 @@ private fun IntroCard() {
             Icon(AppIcons.Sparkles, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("一份不冒犯隐私的看番画像", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                Text("只发送汇总统计，不包含评价正文、封面地址、API Key 或完整作品清单。")
+                Text("统计在库动画、书籍和真人影视，排除回收站、游戏和音声。发送汇总数据，包括常用标签、制作公司和活动日期，不含个人备注、评价正文、封面地址或作品清单。")
             }
         }
     }
@@ -270,7 +270,7 @@ private fun StatsPreviewCard(state: AnimeAnalysisUiState) {
                 MiniMetric("看完", preview.completedEntries.toString(), Modifier.weight(1f))
                 MiniMetric("集数", preview.watchedEpisodes.toString(), Modifier.weight(1f))
             }
-            preview.averageRating?.let { Text("平均评分 %.1f / 10".format(it)) }
+            preview.averageRating?.let { Text("平均评分 %.1f / 10（只计正数评分）".format(it)) }
             if (preview.topTags.isNotEmpty()) {
                 Text(
                     "偏好标签：${preview.topTags.joinToString(" · ") { "${it.first} ${it.second}" }}",

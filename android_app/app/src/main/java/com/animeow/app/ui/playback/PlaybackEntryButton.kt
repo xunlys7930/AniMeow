@@ -1,6 +1,8 @@
 @file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 package com.animeow.app.ui.playback
 
+import com.animeow.app.data.local.supportsPlayback
+
 import android.util.Log
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -35,7 +37,7 @@ import com.animeow.app.ui.icons.AppIcons
 
 @Composable
 internal fun PlaybackEntryButton(anime: AnimeEntity) {
-    if (normalizeSubjectType(anime.subjectType) != "anime") return
+    if (!anime.subjectType.supportsPlayback()) return
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val history = remember { PlaybackHistory(context) }
@@ -113,7 +115,9 @@ internal fun PlaybackEntryButton(anime: AnimeEntity) {
                 Text("讨论", softWrap = false)
             }
         }
-        if (stack) {
+        if (normalizeSubjectType(anime.subjectType) != "anime") {
+            main(Modifier.fillMaxWidth())
+        } else if (stack) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 main(Modifier.fillMaxWidth())
                 discussion()

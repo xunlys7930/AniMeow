@@ -1,5 +1,6 @@
 package com.animeow.app.data
 
+import com.animeow.app.data.reader.BookReadingStateEntity
 import com.animeow.app.data.local.sourceReferences
 import com.animeow.app.data.local.encodeAnimeSourceReferences
 import com.animeow.app.data.local.parseAnimeSourceReferences
@@ -19,17 +20,23 @@ internal class LibraryMergeOperations(
 ) {
     private val dao = database.libraryDao()
 
-    suspend fun mergeAnimes(targetId: Long, sourceIds: Set<Long>): AnimeMergeResult? {
+    suspend fun mergeAnimes(targetId: Long, sourceIds: Set<Long>, expected: List<AnimeEntity>? = null): AnimeMergeResult? {
         val duplicates = sourceIds.filterNot { it == targetId }
         if (duplicates.isEmpty()) return null
         val result = database.withTransaction {
             val items = dao.getAnimes(listOf(targetId) + duplicates)
+            require(expected == null || items.toSet() == expected.toSet()) {
+                "合并对象有变化，请重新核对资料"
+            }
             val target = items.firstOrNull { it.id == targetId && it.deletedAt == null }
                 ?: return@withTransaction null
-            val sources = items.filter { it.id != targetId && it.deletedAt == null }
+            val sources = items.filter { it.id != targetId && it.deletedAt == null }.sortedBy { it.id }
             require(sources.size == duplicates.size) { "所选作品已发生变化，请重新选择后合并" }
             require(sources.all { normalizeSubjectType(it.subjectType) == normalizeSubjectType(target.subjectType) }) {
-                "动画和书籍不能合并为同一个条目"
+                "不同类型的作品不能合并为同一个条目"
+            }
+            require(sources.none { dao.rewatchEvents(it.id).isNotEmpty() }) {
+                "待合并作品有独立重看记录，请将有记录的作品选为保留项。多份重看历史暂不能合并。"
             }
             val actualSourceIds = sources.map(AnimeEntity::id)
             val merged = mergeAnimeMetadata(target, sources).withNormalizedSubjectType()
@@ -59,48 +66,54 @@ internal class LibraryMergeOperations(
         if (sourceIds.isEmpty()) return
         val bookDao = database.bookReadingDao()
         val states = bookDao.getStates(listOf(targetId) + sourceIds).associateBy { it.animeId }
-        val sourceStates = sourceIds.mapNotNull(states::get)
-        if (sourceStates.isNotEmpty()) {
-            val targetState = states[targetId]
-            val localWinner = (listOfNotNull(targetState) + sourceStates)
-                .filter { !it.localFileUri.isNullOrBlank() || it.progressPermille > 0 || it.chapterIndex > 0 }
-                .maxWithOrNull(compareBy({ !it.localFileUri.isNullOrBlank() }, { it.progressPermille }, { it.chapterIndex }))
-                ?: targetState
-                ?: sourceStates.first()
-            val legadoWinner = (listOfNotNull(targetState) + sourceStates)
-                .filter { !it.legadoBookUrl.isNullOrBlank() }
-                .maxByOrNull { it.legadoChapterIndex ?: -1 }
-            val mergedState = (targetState ?: localWinner).copy(
+        val target = states[targetId]
+        val all = (listOf(targetId) + sourceIds).mapNotNull(states::get)
+        val binding = target?.takeIf { it.hasLocalIdentity() }
+            ?: all.filter { it.hasLocalIdentity() }.maxWithOrNull(
+                compareBy<BookReadingStateEntity>({ it.hasLocalBook }, { it.progressPermille }, { it.chapterIndex }),
+            )
+        val compatible = all.filter { binding == null || binding.sameDocument(it) }
+        if (all.any { it.animeId != targetId }) {
+            // A paragraph index is only meaningful within one edition. Copy the entire
+            // position from one record instead of taking independent maxima for each field.
+            val position = compatible.maxWithOrNull(
+                compareBy<BookReadingStateEntity>({ it.progressPermille }, { it.chapterIndex }, { it.blockIndex }, { it.charOffset }),
+            ) ?: target ?: all.first()
+            val linked = all.filter { it.hasLegadoLink }
+            val link = target?.takeIf { it.hasLegadoLink } ?: linked.maxByOrNull { it.legadoChapterIndex ?: -1 }
+            val remote = linked.filter { it.legadoBookUrl == link?.legadoBookUrl }
+                .maxByOrNull { it.legadoChapterIndex ?: -1 } ?: target ?: position
+            val local = binding ?: position
+            val readable = compatible.firstOrNull { it.hasLocalBook } ?: local
+            val mergedState = position.copy(
                 animeId = targetId,
-                localFileUri = targetState?.localFileUri?.takeIf(String::isNotBlank) ?: localWinner.localFileUri,
-                localFileName = targetState?.localFileName?.takeIf(String::isNotBlank) ?: localWinner.localFileName,
-                fileFormat = targetState?.fileFormat?.takeIf(String::isNotBlank) ?: localWinner.fileFormat,
-                fileFingerprint = targetState?.fileFingerprint?.takeIf(String::isNotBlank) ?: localWinner.fileFingerprint,
-                charsetName = targetState?.charsetName?.takeIf(String::isNotBlank) ?: localWinner.charsetName,
-                chapterIndex = maxOf(targetState?.chapterIndex ?: 0, localWinner.chapterIndex),
-                chapterTitle = if ((localWinner.chapterIndex) >= (targetState?.chapterIndex ?: 0)) localWinner.chapterTitle ?: targetState?.chapterTitle else targetState?.chapterTitle,
-                totalChapters = maxOf(targetState?.totalChapters ?: 0, localWinner.totalChapters),
-                blockIndex = if (localWinner.progressPermille > (targetState?.progressPermille ?: -1)) localWinner.blockIndex else (targetState?.blockIndex ?: 0),
-                charOffset = if (localWinner.progressPermille > (targetState?.progressPermille ?: -1)) localWinner.charOffset else (targetState?.charOffset ?: 0),
-                progressPermille = maxOf(targetState?.progressPermille ?: 0, localWinner.progressPermille),
-                lastReadAt = listOfNotNull(targetState?.lastReadAt, localWinner.lastReadAt).maxOrNull(),
-                legadoBookUrl = targetState?.legadoBookUrl?.takeIf(String::isNotBlank) ?: legadoWinner?.legadoBookUrl,
-                legadoOriginName = targetState?.legadoOriginName?.takeIf(String::isNotBlank) ?: legadoWinner?.legadoOriginName,
-                legadoAuthor = targetState?.legadoAuthor?.takeIf(String::isNotBlank) ?: legadoWinner?.legadoAuthor,
-                legadoChapterIndex = listOfNotNull(targetState?.legadoChapterIndex, legadoWinner?.legadoChapterIndex).maxOrNull(),
-                legadoChapterTitle = legadoWinner?.legadoChapterTitle ?: targetState?.legadoChapterTitle,
-                legadoTotalChapters = listOfNotNull(targetState?.legadoTotalChapters, legadoWinner?.legadoTotalChapters).maxOrNull(),
-                legadoLastReadAt = listOfNotNull(targetState?.legadoLastReadAt, legadoWinner?.legadoLastReadAt).maxOrNull(),
-                syncProgressToMain = targetState?.syncProgressToMain ?: localWinner.syncProgressToMain,
+                localFileUri = readable.localFileUri,
+                localFileName = readable.localFileName ?: local.localFileName,
+                fileFormat = readable.fileFormat ?: local.fileFormat,
+                fileFingerprint = local.fileFingerprint ?: readable.fileFingerprint,
+                charsetName = readable.charsetName ?: local.charsetName,
+                lastReadAt = compatible.mapNotNull { it.lastReadAt }.maxOrNull(),
+                legadoBookUrl = link?.legadoBookUrl ?: remote.legadoBookUrl,
+                legadoOriginName = link?.legadoOriginName ?: remote.legadoOriginName,
+                legadoAuthor = link?.legadoAuthor ?: remote.legadoAuthor,
+                legadoChapterIndex = remote.legadoChapterIndex,
+                legadoChapterTitle = remote.legadoChapterTitle,
+                legadoTotalChapters = remote.legadoTotalChapters,
+                legadoLastReadAt = remote.legadoLastReadAt,
+                syncProgressToMain = target?.syncProgressToMain ?: local.syncProgressToMain,
                 updatedAt = Instant.now().toString(),
             )
             bookDao.upsertState(mergedState)
         }
+        val compatibleIds = sourceIds.filter { id ->
+            binding == null || states[id]?.let(binding::sameDocument) == true
+        }
+        if (compatibleIds.isEmpty()) return
         val existingBookmarks = bookDao.getBookmarks(targetId)
-        val existingKeys = existingBookmarks.map { "${it.chapterIndex}|${it.blockIndex}|${it.charOffset}" }.toMutableSet()
-        val copiedBookmarks = bookDao.getBookmarksForAnimes(sourceIds).mapNotNull { bookmark ->
-            val key = "${bookmark.chapterIndex}|${bookmark.blockIndex}|${bookmark.charOffset}"
-            if (!existingKeys.add(key)) null else bookmark.copy(id = 0, animeId = targetId)
+        val existingKeys = existingBookmarks.mapTo(mutableSetOf()) { it.copy(id = 0, animeId = targetId, createdAt = "") }
+        val copiedBookmarks = bookDao.getBookmarksForAnimes(compatibleIds).mapNotNull { bookmark ->
+            val copy = bookmark.copy(id = 0, animeId = targetId)
+            if (!existingKeys.add(copy.copy(createdAt = ""))) null else copy
         }
         if (copiedBookmarks.isNotEmpty()) {
             bookDao.insertBookmarks(copiedBookmarks)
@@ -109,12 +122,21 @@ internal class LibraryMergeOperations(
 
 }
 
+private fun BookReadingStateEntity.hasLocalIdentity() = hasLocalBook || !fileFingerprint.isNullOrBlank()
+
+private fun BookReadingStateEntity.sameDocument(other: BookReadingStateEntity): Boolean = when {
+    animeId == other.animeId -> true
+    !fileFingerprint.isNullOrBlank() && !other.fileFingerprint.isNullOrBlank() ->
+        fileFingerprint == other.fileFingerprint
+    else -> hasLocalBook && localFileUri == other.localFileUri
+}
+
 internal fun mergeAnimeMetadata(
     target: AnimeEntity,
     sources: List<AnimeEntity>,
 ): AnimeEntity {
     val all = listOf(target) + sources
-    require(all.map { normalizeSubjectType(it.subjectType) }.distinct().size == 1) { "动画和书籍不能合并为同一个条目" }
+    require(all.map { normalizeSubjectType(it.subjectType) }.distinct().size == 1) { "不同类型的作品不能合并为同一个条目" }
     val progressWinner = all.maxWithOrNull(
         compareBy<AnimeEntity>(AnimeEntity::watchedEpisodes)
             .thenBy { mergeStatusPriority(it.status) }

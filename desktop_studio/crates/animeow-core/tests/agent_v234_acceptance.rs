@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 fn mk_hit(kind: &str, id: &str, title: &str, orig: &str, date: &str, eps: i64) -> RemoteCatalogHit {
     RemoteCatalogHit {
+        tags: Vec::new(),
         kind: kind.into(),
         external_source: "bangumi".into(),
         external_id: id.into(),

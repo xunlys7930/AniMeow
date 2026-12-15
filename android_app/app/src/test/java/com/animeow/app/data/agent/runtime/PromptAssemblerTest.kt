@@ -80,7 +80,7 @@ class PromptAssemblerTest {
 
     @Test
     fun `thought_signature 400 is classified separately and redacts api key`() {
-        val secret = "sk-test-secret-1234567890"
+        val secret = "sk-test-" + "0".repeat(20)
         val err = classifyLlmHttpError(
             statusCode = 400,
             rawBody = """{"error":{"message":"Function call is missing a thought_signature in functionCall parts. key=$secret"}}""",

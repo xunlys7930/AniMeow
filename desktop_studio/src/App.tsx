@@ -1,10 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {useStudioWindow} from './hooks/useStudioWindow'
+import { Folders, PersonalDesk, matchesRule, type Rule } from './components/PersonalDesk'
+import { LayoutEditor } from './layout/LayoutEditor'
+import { DeferredPane } from './components/DeferredPane'
+import { lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useAgentWindowState } from './hooks/useAgentWindowState'
 import { createPortal } from 'react-dom'
+import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { setDefaultMediaBaseUrl, studioApi } from './api'
 import appIconUrl from './assets/app-icon.png'
-import { AnalyticsYearbookTab } from './components/AnalyticsYearbookTab'
 import {
   IconPanelRight,
   IconSearch,
@@ -12,25 +16,19 @@ import {
   IconSpark,
   IconUser
 } from './components/agent/AgentIcons'
-import { BroadcastCalendarTab } from './components/BroadcastCalendarTab'
 import type { CommandPaletteTab } from './components/CommandPaletteModal'
-import { CompanionTab } from './components/CompanionTab'
 import { CuratorSheet, formatProgressText } from './components/CuratorSheet'
 import { FeedbackModal } from './components/FeedbackModal'
 import { InspectorDrawer } from './components/InspectorDrawer'
-import { IpUniverseTab } from './components/IpUniverseTab'
 import {
   LibraryMaintenanceModal,
   type MaintenanceSection
 } from './components/LibraryMaintenanceModal'
 import { LoadingSpinner } from './components/LoadingIndicator'
-import { LocalPlayerTab } from './components/LocalPlayerTab'
-import { ReviewStudioTab } from './components/ReviewStudioTab'
 import { SettingsModal, type SettingsSection } from './components/SettingsModal'
 import { useStudioDialog } from './components/StudioDialog'
 import { StudioSidebar } from './components/StudioSidebar'
 import { UserManualModal } from './components/UserManualModal'
-import { VaultAndSyncTab } from './components/VaultAndSyncTab'
 import { deriveTitleAlignTopbarBadge } from './hooks/titleAlignLogic'
 import { useSlidingIndicator } from './hooks/useSlidingIndicator'
 import type { InspectorMorphOrigin } from './utils/continuityMotion'
@@ -42,13 +40,15 @@ import {
   type ManualJumpTarget
 } from './manualData'
 import {
-  CLOUD_SESSION_CHANGED_EVENT
+  CLOUD_SESSION_CHANGED_EVENT,
+  emitCloudSessionChanged
 } from './utils/cloudSessionEvent'
 import {
   buildAgentFilterLabel,
   computeLibraryCounts,
   filterCuratorItems,
   hasExtraCuratorFilters,
+  isFilmGroup,
   type CarrierFilter,
   type RatingFilter,
   type SmartFilter
@@ -108,6 +108,7 @@ interface UndoAction {
   message: string
   revertPatch: CellPatch
   guard?: { progress: number; status: string; title: string }
+  watchRecordId?: number | null
 }
 
 const EMPTY_DISCOVERY: LegacyDiscovery = {
@@ -131,12 +132,28 @@ const WELCOME_THEME_OPTIONS = STUDIO_THEMES.map((t) => ({
   swatchAccent: t.swatchAccent
 }))
 
+const AnalyticsYearbookTab = lazy(() => import('./components/AnalyticsYearbookTab').then(m => ({default:m.AnalyticsYearbookTab})))
+const BroadcastCalendarTab = lazy(() => import('./components/BroadcastCalendarTab').then(m => ({default:m.BroadcastCalendarTab})))
+const CompanionTab = lazy(() => import('./components/CompanionTab').then(m => ({default:m.CompanionTab})))
+const IpUniverseTab = lazy(() => import('./components/IpUniverseTab').then(m => ({default:m.IpUniverseTab})))
+const LocalPlayerTab = lazy(() => import('./components/LocalPlayerTab').then(m => ({default:m.LocalPlayerTab})))
+const ReviewStudioTab = lazy(() => import('./components/ReviewStudioTab').then(m => ({default:m.ReviewStudioTab})))
+const VaultAndSyncTab = lazy(() => import('./components/VaultAndSyncTab').then(m => ({default:m.VaultAndSyncTab})))
+
 export function App() {
+  useStudioWindow()
   const [studioDataDir, setStudioDataDir] = useState<string>('')
   const [mediaBaseUrl, setMediaBaseUrl] = useState<string>('')
   const [legacyDiscovery, setLegacyDiscovery] = useState<LegacyDiscovery>(EMPTY_DISCOVERY)
   const [items, setItems] = useState<CuratorItem[]>([])
   const [bootLoaded, setBootLoaded] = useState<boolean>(false)
+  useEffect(() => {
+    if (!bootLoaded) return
+    let id = requestAnimationFrame(() => {
+      id = requestAnimationFrame(() => { delete document.documentElement.dataset.startup })
+    })
+    return () => cancelAnimationFrame(id)
+  }, [bootLoaded])
   const [cloudSession, setCloudSession] = useState<PublicCloudSessionInfo | null>(null)
   const [vaultActionRequest, setVaultActionRequest] = useState<{
     action: 'focus_account' | 'import_zip'
@@ -403,9 +420,19 @@ export function App() {
   )
   const handleCuratorSubViewChange = useCallback(
     (view: CuratorSubView) => {
-      updateDesktopSettings({ defaultSubView: view })
+      if(desktopSettingsRef.current.defaultSubView===view)return
+      // A library view change needs no theme broadcast or tray reconfiguration.
+      const next={...desktopSettingsRef.current,defaultSubView:view}
+      desktopSettingsRef.current=next
+      setDesktopSettings(next)
+      setCuratorSubView(view)
+      persistLocalDesktopSettings(next)
+      try{localStorage.setItem('animeow.studio.curatorView',view)}
+      catch(err){console.warn('[App] 无法缓存收藏视图',err)}
+      void studioApi.saveDesktopSettings(next as unknown as Record<string,unknown>)
+        .catch(err=>console.warn('[App] 无法保存收藏视图',err))
     },
-    [updateDesktopSettings]
+    []
   )
   const [reviewTabs, setReviewTabs] = useState<OpenReviewTab[]>([])
 
@@ -444,6 +471,10 @@ export function App() {
 
   const openCommandPalette = useCallback(
     (tab: CommandPaletteTab = 'local') => {
+      if(tab==='online'||tab==='bangumi'){
+        const carrier=isFilmGroup(carrierFilter)?'live_action':carrierFilter.startsWith('book')?'book':carrierFilter
+        if(carrier==='book'||carrier==='anime'||carrier==='game'||carrier==='audio'||carrier==='live_action')tab=carrier
+      }
       void focusPopoutIfOpenSafe(COMMAND_PALETTE_POPOUT_LABEL)
         .then((focused) => {
           if (focused) {
@@ -456,7 +487,7 @@ export function App() {
           showAgentToast(err instanceof Error ? err.message : '打开独立检索窗口失败')
         })
     },
-    [showAgentToast]
+    [showAgentToast,carrierFilter]
   )
 
   const requestOpenQuickCapture = useCallback(() => {
@@ -521,7 +552,7 @@ export function App() {
   const focusWorkInCanvas = useCallback((target: CuratorItem) => {
     const preferredMode: UniverseMode = target.seriesName
       ? 'ip'
-      : target.kind === 'anime' || target.kind === 'book'
+      : target.kind === 'anime' || target.kind === 'book' || target.kind === 'live_action'
         ? 'characters'
         : 'seiyuu'
     setUniverseRequestedMode((prev) => ({
@@ -540,6 +571,10 @@ export function App() {
 
   const [undoAction, setUndoAction] = useState<UndoAction | null>(null)
   const undoTimerRef = useRef<number | null>(null)
+  const [watchRecordsRevision, setWatchRecordsRevision] = useState(0)
+  const bumpWatchRecordsRevision = useCallback(() => {
+    setWatchRecordsRevision((v) => v + 1)
+  }, [])
 
   const tabStripRef = useRef<HTMLElement | null>(null)
   const tabIndicator = useSlidingIndicator(
@@ -747,6 +782,7 @@ export function App() {
       setVaultRoots(boot.vaultRoots)
       setActiveCompanion(boot.activeCompanion)
       setVaultRevision((v) => v + 1)
+      bumpWatchRecordsRevision()
       setBootError(null)
       void refreshTaxonomy()
       if (diskSettings && Object.keys(diskSettings).length > 0) {
@@ -790,6 +826,30 @@ export function App() {
       window.removeEventListener(CLOUD_SESSION_CHANGED_EVENT, onSessionChanged)
     }
   }, [])
+
+  useEffect(() => {
+    let disposed = false
+    const subscription = listen<{ Ok: PublicCloudSessionInfo } | { Err: string }>(
+      'studio://bangumi-oauth-result',
+      ({ payload }) => {
+        if (disposed) return
+        if ('Err' in payload) {
+          showAgentToast(`Bangumi 绑定未完成：${payload.Err}`)
+          return
+        }
+        emitCloudSessionChanged(payload.Ok)
+        showAgentToast(`Bangumi 账号已绑定：${payload.Ok.bangumi?.nickname || payload.Ok.bangumi?.username || '已连接'}`)
+      },
+      { target: 'main' }
+    )
+    void subscription.catch((err) => {
+      console.warn('[App] 监听 Bangumi 授权结果失败:', err)
+    })
+    return () => {
+      disposed = true
+      void subscription.then((unlisten) => unlisten(), () => undefined)
+    }
+  }, [showAgentToast])
 
   const refreshItemsOnly = useCallback(async () => {
     const list = await studioApi.listCurator()
@@ -843,6 +903,23 @@ export function App() {
           filterLabel: snap.filterLabel,
           filteredWorkKeys: snap.filteredWorkKeys
         })
+      }
+      if(payload.deskCommand){
+        const name=payload.deskCommand
+        if(['calendar','player','yearbook','curator'].includes(name)){setActiveTab(name);setDesk(false)}
+        if(name==='home'){setDesk(true);setActiveTab('curator')}
+        if(name==='sync')setActiveTab('vault')
+        if(name==='manual')setManualOpen(true)
+        if(name==='trash'){setMaintenanceSection('trash');setMaintenanceOpen(true)}
+        if(name==='reader'){setDesk(false);setCarrierFilter('book');setActiveTab('curator')}
+        if(name==='layout')document.querySelector<HTMLButtonElement>('[data-open-layout]')?.click()
+        if(name==='migrate'){
+          setActiveTab('curator');setDesk(false)
+          requestAnimationFrame(()=>document.querySelector<HTMLButtonElement>('[data-open-import]')?.click())
+        }
+        if(['settings','shortcuts','update'].includes(name)){
+          setSettingsSection(name==='shortcuts'?'shortcuts':name==='update'?'storage':'appearance');setSettingsOpen(true)
+        }
       }
       if (payload.domain === 'ui-action' && payload.uiAction) {
         agentUiActionHandlerRef.current?.(payload.uiAction)
@@ -907,11 +984,14 @@ export function App() {
 
   const handleUpdateCell = useCallback(
     async (patch: CellPatch) => {
-      await studioApi.updateCell(patch)
+      const watchRecordId = await studioApi.updateCell(patch)
+      if (watchRecordId != null || patch.recordWatchHistory) {
+        bumpWatchRecordsRevision()
+      }
       await refreshItemsOnly()
       await emitPopoutSync({ domain: 'items' })
     },
-    [refreshItemsOnly]
+    [bumpWatchRecordsRevision, refreshItemsOnly]
   )
 
   const handleBatchStatus = useCallback(
@@ -938,6 +1018,10 @@ export function App() {
         status: item.status,
         progressPrimary: item.progressPrimary
       }
+      if (item.kind === 'anime' || item.kind === 'book' || item.kind === 'live_action') {
+        revertPatch.watchStartDate = item.watchStartDate ?? ''
+        revertPatch.watchFinishDate = item.watchFinishDate ?? ''
+      }
       const nextPatch: CellPatch = {
         kind: item.kind,
         id: item.id
@@ -959,47 +1043,66 @@ export function App() {
       } else {
         const unit = item.kind === 'game' ? 30 : item.kind === 'audio' ? 300 : 1
         let nextVal = Math.max(0, item.progressPrimary + deltaSign * unit)
-        if ((item.kind === 'anime' || item.kind === 'book' || item.kind === 'audio') && item.progressTotal > 0) {
+        if ((item.kind === 'anime' || item.kind === 'book' || item.kind === 'live_action' || item.kind === 'audio') && item.progressTotal > 0) {
           nextVal = Math.min(nextVal, item.progressTotal)
         }
         if (nextVal === item.progressPrimary) return
         nextPatch.progressPrimary = nextVal
+        if ((item.kind === 'anime'||item.kind === 'live_action') && deltaSign === 1) {
+          nextPatch.recordWatchHistory = true
+        }
       }
 
-      await studioApi.updateCell(nextPatch)
+      const video=item.kind==='anime'||item.kind==='live_action'
+      const result=video?await studioApi.updateAnimeProgressGuarded(nextPatch,item.progressPrimary,item.status,item.title):null
+      if(result&&!result.updated){showAgentToast('进度已变化，请刷新再试');return}
+      const watchRecordId = result?result.watchRecordId:await studioApi.updateCell(nextPatch)
+      if (watchRecordId != null) {
+        bumpWatchRecordsRevision()
+      }
       const list = await studioApi.listCurator()
       setItems(list)
 
       const updated = list.find((it) => it.kind === item.kind && it.id === item.id)
-      const summary = updated ? formatProgressText(updated) : ''
+      if(!updated||video&&updated.progressPrimary!==nextPatch.progressPrimary)return
+      const summary = formatProgressText(updated)
 
       if (undoTimerRef.current != null) {
         window.clearTimeout(undoTimerRef.current)
       }
       setUndoAction({
         message: `已更新《${item.title}》进度 → ${summary}`,
-        revertPatch
+        revertPatch,
+        guard:video?{progress:updated.progressPrimary,status:updated.status,title:item.title}:undefined,
+        watchRecordId
       })
       undoTimerRef.current = window.setTimeout(() => {
         setUndoAction(null)
       }, 4500)
     },
-    []
+    [bumpWatchRecordsRevision]
   )
 
   const handleUndoClick = async () => {
     if (!undoAction) return
     const patch = undoAction.revertPatch
+    const recordIdToDelete = undoAction.watchRecordId
     setUndoAction(null)
     if (undoTimerRef.current != null) {
       window.clearTimeout(undoTimerRef.current)
     }
     if (undoAction.guard) {
-      const restored = await studioApi.updateAnimeProgressGuarded(patch, undoAction.guard.progress, undoAction.guard.status, undoAction.guard.title)
-      if (!restored) {
+      const res = await studioApi.updateAnimeProgressGuarded(
+        patch,
+        undoAction.guard.progress,
+        undoAction.guard.status,
+        undoAction.guard.title, recordIdToDelete
+      )
+      if (!res.updated) {
         showAgentToast('进度已变化，无法撤销本次记录')
         return
       }
+      if (recordIdToDelete != null) bumpWatchRecordsRevision()
       await refreshItemsOnly()
     } else {
       await handleUpdateCell(patch)
@@ -1021,28 +1124,37 @@ export function App() {
 
   const handleSyncAnimeEpisodeWithUndo = useCallback(
     async (animeId: number, targetEpisode: number, automatic = false) => {
-      const target = items.find((it) => it.kind === 'anime' && it.id === animeId)
+      const target = items.find((it) => (it.kind === 'anime' || it.kind === 'live_action') && it.id === animeId)
       if (!target) return
       const revertPatch: CellPatch = {
-        kind: 'anime',
+        kind: target.kind,
         id: animeId,
         status: target.status,
-        progressPrimary: target.progressPrimary
+        progressPrimary: target.progressPrimary,
+        watchStartDate: target.watchStartDate ?? '',
+        watchFinishDate: target.watchFinishDate ?? ''
       }
       const boundedEp =
         target.progressTotal > 0 ? Math.min(targetEpisode, target.progressTotal) : targetEpisode
       const nextStatus = computeAutoProgressStatus(
-        'anime',
+        target.kind,
         target.status,
         target.progressTotal > 0 && boundedEp >= target.progressTotal
       )
-      const patch = { kind: 'anime' as const, id: animeId, status: nextStatus, progressPrimary: boundedEp }
-      if (automatic) {
-        if (boundedEp !== target.progressPrimary + 1) return
-        const marked = await studioApi.updateAnimeProgressGuarded(patch, target.progressPrimary, target.status, target.title)
-        if (!marked) return
-      } else {
-        await studioApi.updateCell(patch)
+      const patch = {
+        kind: target.kind,
+        id: animeId,
+        status: nextStatus,
+        progressPrimary: boundedEp,
+        recordWatchHistory: true
+      }
+      let watchRecordId: number | null = null
+      if (automatic && boundedEp !== target.progressPrimary + 1) return
+      const res = await studioApi.updateAnimeProgressGuarded(patch, target.progressPrimary, target.status, target.title)
+      if (!res.updated) return
+      watchRecordId = res.watchRecordId
+      if (watchRecordId != null) {
+        bumpWatchRecordsRevision()
       }
       await refreshItemsOnly()
       if (undoTimerRef.current != null) {
@@ -1051,13 +1163,14 @@ export function App() {
       setUndoAction({
         message: `已同步《${target.title}》进度 → 第 ${boundedEp} 集（${nextStatus}）`,
         revertPatch,
-        guard: automatic ? { progress: boundedEp, status: nextStatus, title: target.title } : undefined
+        guard: { progress: boundedEp, status: nextStatus, title: target.title },
+        watchRecordId
       })
       undoTimerRef.current = window.setTimeout(() => {
         setUndoAction(null)
       }, 5000)
     },
-    [items, refreshItemsOnly]
+    [bumpWatchRecordsRevision, items, refreshItemsOnly]
   )
 
   const openReviewStudio = useCallback((item: CuratorItem) => {
@@ -1094,7 +1207,7 @@ export function App() {
   )
 
   const handleWatchAnimeOnline = useCallback((item: CuratorItem) => {
-    if (item.kind !== 'anime') return
+    if (item.kind !== 'anime' && item.kind !== 'live_action') return
     setOnlineWatchAnimeId(item.id)
     setPlayerPreferredMode('online')
     setActiveTab('player')
@@ -1105,9 +1218,11 @@ export function App() {
     [items, carrierFilter, watchStatuses, tagMetaList]
   )
 
+  const [folder,setFolder]=useState<Rule|null>(null)
+  const [desk,setDesk]=useState(()=>localStorage.getItem('studio.startDesk')==='yes')
   const filteredItems = useMemo(
     () =>
-      filterCuratorItems(items, {
+      filterCuratorItems(folder?items.filter(it=>matchesRule(it,folder)):items, {
         carrierFilter,
         smartFilter,
         seriesFilter,
@@ -1117,7 +1232,7 @@ export function App() {
         searchQuery
       }),
     [
-      items,
+      items, folder,
       carrierFilter,
       smartFilter,
       seriesFilter,
@@ -1133,7 +1248,7 @@ export function App() {
     [items, selectedKey]
   )
 
-  const animeItems = useMemo(() => items.filter((it) => it.kind === 'anime'), [items])
+  const animeItems = useMemo(() => items.filter((it) => it.kind === 'anime' || it.kind === 'live_action'), [items])
   const itemsRef = useRef<CuratorItem[]>(items)
   itemsRef.current = items
 
@@ -1151,6 +1266,7 @@ export function App() {
   useEffect(() => {
     const sc = desktopSettings.shortcuts
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented||document.querySelector('.layout-panel,dialog[open]'))return
       if (matchesShortcut(e, sc.commandPalette)) {
         e.preventDefault()
         openCommandPalette('local')
@@ -1413,8 +1529,14 @@ export function App() {
 
   const handleCollapseSidebar = useCallback(() => setShowSidebar(false), [])
   const handleSelectCarrier = useCallback((key: CarrierFilter) => {
+    setDesk(false);setFolder(null)
     setCarrierFilter(key)
     setSeriesFilter(null)
+    setActiveTab('curator')
+  }, [])
+  const handleSelectStatus = useCallback((status: string) => {
+    setDesk(false)
+    setStatusFilter(status)
     setActiveTab('curator')
   }, [])
   const handleToggleSmartFilter = useCallback((key: SmartFilter) => {
@@ -1444,6 +1566,8 @@ export function App() {
   const handleImportLocalBackup = useCallback(() => openSyncAction('import_zip'), [openSyncAction])
   const handleOpenDiscover = useCallback(() => setActiveTab('calendar'), [])
   const handleClearAllFilters = useCallback(() => {
+    setFolder(null)
+    setCarrierFilter(current => isFilmGroup(current) ? 'live_action' : current)
     setStatusFilter('all')
     setTagFilter('all')
     setRatingFilter('all')
@@ -1501,10 +1625,14 @@ export function App() {
       {/* 一体化双区主结构：左侧藏品筛选树，右侧顶栏可拖拽页签与主内容区 */}
       <div className="studio-workspace">
         <StudioSidebar
+          personal={<Folders items={items} active={folder} home={desk&&activeTab==='curator'} openHome={()=>{setDesk(!(desk&&activeTab==='curator'));setActiveTab('curator')}}
+            apply={rule=>{handleClearAllFilters();setCarrierFilter('all');setDesk(false);setFolder(rule);setActiveTab('curator')}}/>}
           showSidebar={showSidebar}
           hasBootstrapped={bootLoaded && !bootError}
           activeTab={activeTab}
           carrierFilter={carrierFilter}
+          statusFilter={statusFilter}
+          watchStatuses={watchStatuses}
           smartFilter={smartFilter}
           seriesFilter={seriesFilter}
           counts={counts}
@@ -1514,6 +1642,7 @@ export function App() {
           onDragMouseDown={handleDragMouseDown}
           onCollapseSidebar={handleCollapseSidebar}
           onSelectCarrier={handleSelectCarrier}
+          onSelectStatus={handleSelectStatus}
           onToggleSmartFilter={handleToggleSmartFilter}
           onResetSmartFilter={handleResetSmartFilter}
           onToggleSeriesFilter={handleToggleSeriesFilter}
@@ -1762,6 +1891,7 @@ export function App() {
                 </span>
               </button>
 
+              <LayoutEditor page={activeTab==='curator'&&desk?'home':activeTab} view={curatorSubView} category={carrierFilter} />
               <button
                 className={`btn topbar-icon-btn ${showInspector ? 'btn-primary' : ''}`}
                 onClick={() => setShowInspector((v) => !v)}
@@ -1928,10 +2058,22 @@ export function App() {
               <div style={{ position: 'relative', zIndex: 1, height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
               {/* 保活工作区：首次访问后保持挂载，切换页签不重新加载、不打断看番播放与筛选状态 */}
               {visitedTabs.has('curator') && (
-                <div className={`workspace-pane ${activeTab === 'curator' ? 'is-active' : 'is-hidden'}`}>
-                  <CuratorSheet
+                <div data-initial-pane={visitedTabs.size === 1 && activeTab === 'curator' ? true : undefined} className={`workspace-pane ${activeTab === 'curator' ? 'is-active' : 'is-hidden'}`}>
+                  {desk && <PersonalDesk items={items} pick={handleSelectCuratorItem} play={handleWatchAnimeOnline}
+                    add={()=>openCommandPalette('online')} settings={handleOpenSettings} discover={handleOpenDiscover} close={()=>setDesk(false)}/>}
+                  <div style={{display:desk?'none':'contents'}}>
+                  <div className="desk-chips">
+                    {folder&&<button onClick={()=>setFolder(null)}>{folder.name||'临时筛选'} ×</button>}
+                    {searchQuery&&<button onClick={()=>setSearchQuery('')}>搜索 · {searchQuery} ×</button>}
+                    {statusFilter!=='all'&&<button onClick={()=>setStatusFilter('all')}>{statusFilter} ×</button>}
+                    {tagFilter!=='all'&&<button onClick={()=>setTagFilter('all')}>标签 · {tagFilter} ×</button>}
+                    {ratingFilter!=='all'&&<button onClick={()=>setRatingFilter('all')}>评分筛选 ×</button>}
+                    {smartFilter!=='none'&&<button onClick={handleResetSmartFilter}>智能筛选 ×</button>}
+                  </div>
+                  <CuratorSheet allWorks={items} refreshWorks={refreshItemsOnly}
                     items={filteredItems}
                     totalLibraryCount={items.length}
+                    liveAction={carrierFilter === 'live_action' || isFilmGroup(carrierFilter)}
                     bootLoaded={bootLoaded}
                     theme={theme}
                     themes={WELCOME_THEME_OPTIONS}
@@ -1947,8 +2089,6 @@ export function App() {
                     searchQuery={searchQuery}
                     onSearchQueryChange={setSearchQuery}
                     statusFilter={statusFilter}
-                    onStatusFilterChange={setStatusFilter}
-                    availableStatuses={counts.availableStatuses}
                     watchStatuses={watchStatuses}
                     tagFilter={tagFilter}
                     onTagFilterChange={setTagFilter}
@@ -1958,7 +2098,7 @@ export function App() {
                     onRatingFilterChange={setRatingFilter}
                     activeSeriesFilter={seriesFilter}
                     onClearSeriesFilter={handleClearSeriesFilter}
-                    hasExtraFilters={hasExtraCuratorFilters({
+                    hasExtraFilters={isFilmGroup(carrierFilter) || hasExtraCuratorFilters({
                       smartFilter,
                       seriesFilter,
                       statusFilter,
@@ -1980,11 +2120,13 @@ export function App() {
                     onBatchSeries={handleBatchSeries}
                     onSoftDeleteItem={handleSoftDeleteItem}
                   />
+                  </div>
                 </div>
               )}
 
               {visitedTabs.has('calendar') && (
                 <div className={`workspace-pane ${activeTab === 'calendar' ? 'is-active' : 'is-hidden'}`}>
+                  <DeferredPane>
                   <BroadcastCalendarTab
                     items={items}
                     mediaBaseUrl={mediaBaseUrl}
@@ -1992,11 +2134,13 @@ export function App() {
                     onOpenOnlinePlay={handleCalendarOpenOnlinePlay}
                     onSelectWork={handleSelectWorkFromTab}
                   />
+                  </DeferredPane>
                 </div>
               )}
 
               {visitedTabs.has('player') && (
                 <div className={`workspace-pane ${activeTab === 'player' ? 'is-active' : 'is-hidden'}`}>
+                  <DeferredPane>
                   <LocalPlayerTab
                     ticket={playerTicket}
                     boundItem={playerBoundItem}
@@ -2006,7 +2150,7 @@ export function App() {
                     vaultRevision={vaultRevision}
                     onlineTargetAnime={
                       onlineWatchAnimeId != null
-                        ? items.find((it) => it.kind === 'anime' && it.id === onlineWatchAnimeId) ?? null
+                        ? items.find((it) => (it.kind === 'anime' || it.kind === 'live_action') && it.id === onlineWatchAnimeId) ?? null
                         : null
                     }
                     onlineSearchTitle={onlineSearchTitle}
@@ -2025,11 +2169,13 @@ export function App() {
                     onUpdateCell={handleUpdateCell}
                     onSyncAnimeEpisodeWithUndo={handleSyncAnimeEpisodeWithUndo}
                   />
+                  </DeferredPane>
                 </div>
               )}
 
               {visitedTabs.has('companion') && (
                 <div className={`workspace-pane ${activeTab === 'companion' ? 'is-active' : 'is-hidden'}`}>
+                  <DeferredPane>
                   <CompanionTab
                     items={items}
                     activeCompanion={activeCompanion}
@@ -2038,11 +2184,13 @@ export function App() {
                     onSyncAnimeEpisodeWithUndo={handleSyncAnimeEpisodeWithUndo}
                     onUpdateCell={handleUpdateCell}
                   />
+                  </DeferredPane>
                 </div>
               )}
 
               {visitedTabs.has('universe') && (
                 <div className={`workspace-pane ${activeTab === 'universe' ? 'is-active' : 'is-hidden'}`}>
+                  <DeferredPane>
                   <IpUniverseTab
                     items={items}
                     mediaBaseUrl={mediaBaseUrl}
@@ -2054,11 +2202,13 @@ export function App() {
                     onOpenSeriesManage={handleUniverseOpenSeriesManage}
                     onDataChanged={handleUniverseDataChanged}
                   />
+                  </DeferredPane>
                 </div>
               )}
 
               {visitedTabs.has('vault') && (
                 <div className={`workspace-pane ${activeTab === 'vault' ? 'is-active' : 'is-hidden'}`}>
+                  <DeferredPane>
                   <VaultAndSyncTab
                     studioDataDir={studioDataDir}
                     legacyDiscovery={legacyDiscovery}
@@ -2069,17 +2219,21 @@ export function App() {
                     onRefreshAll={refreshAll}
                     onPlayVaultFile={handlePlayVaultFile}
                   />
+                  </DeferredPane>
                 </div>
               )}
 
               {visitedTabs.has('yearbook') && (
                 <div className={`workspace-pane ${activeTab === 'yearbook' ? 'is-active' : 'is-hidden'}`}>
+                  <DeferredPane>
                   <AnalyticsYearbookTab
                     items={items}
                     mediaBaseUrl={mediaBaseUrl}
+                    watchRecordsRevision={watchRecordsRevision}
                     onSelectWork={handleSelectWorkFromTab}
                     onDataChanged={refreshItemsOnly}
                   />
+                  </DeferredPane>
                 </div>
               )}
 
@@ -2091,13 +2245,15 @@ export function App() {
                     key={rt.tabId}
                     className={`workspace-pane ${activeTab === rt.tabId ? 'is-active' : 'is-hidden'}`}
                   >
-                    <ReviewStudioTab
+                    <DeferredPane>
+                  <ReviewStudioTab
                       item={reviewItem}
                       mediaBaseUrl={mediaBaseUrl}
                       captureRevision={vaultRevision}
                       onUpdateCell={handleUpdateCell}
                       onOpenCloudAccount={() => setActiveTab('vault')}
                     />
+                  </DeferredPane>
                   </div>
                 )
               })}
@@ -2206,6 +2362,7 @@ export function App() {
         libraryStats={{
           total: counts.total,
           anime: counts.anime,
+          liveAction: counts.liveAction,
           book: counts.book,
           game: counts.game,
           audio: counts.audio

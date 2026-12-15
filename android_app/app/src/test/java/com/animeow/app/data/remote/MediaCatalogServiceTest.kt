@@ -30,7 +30,7 @@ class MediaCatalogServiceTest {
         for (url in listOf("http://cdn.test/a.mp4", "https://127.0.0.1/a", "https://localhost/a", "https://[::1]/a", "https://secret.internal/a", "https://name:password@cdn.test/a", "https://cdn.test:8443/a")) assertFalse(url, validPlaybackUrl(url))
     }
     @Test fun sourcesRequestUsesThePublicEndpointWithoutAccountCredentials() = fixture(200,
-        """{"status":"success","data":[{"id":"giri","name":"giriGiriLove"},{"id":"seven","name":"7sefun"}]}""") { service, request ->
+        """{"status":"success","data":[{"id":"source-a","name":"来源 A"},{"id":"source-b","name":"来源 B"}]}""") { service, request ->
         assertEquals(2, service.sources().size)
         assertTrue(request().startsWith("GET /api/playback/sources "))
         assertFalse(request().contains("Authorization:", true))
@@ -45,7 +45,7 @@ class MediaCatalogServiceTest {
     }
     @Test fun videoRequestsOnlyRetainMediaHeaders() = fixture(200,
         """{"status":"success","data":{"url":"https://cdn.test/a.mp4","mimeType":"video/mp4","headers":{"Referer":"https://source.test/","User-Agent":"AniMeow","Authorization":"secret","Cookie":"private"}}}""") { service, request ->
-        val stream = service.resolve("giri", "123", "1-1")
+        val stream = service.resolve("source-a", "123", "1-1")
         assertEquals(setOf("Referer", "User-Agent"), stream.headers.keys)
         assertTrue(request().contains("episodeId=1-1"))
     }

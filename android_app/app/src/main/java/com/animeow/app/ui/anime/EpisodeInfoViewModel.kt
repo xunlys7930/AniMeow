@@ -38,10 +38,10 @@ class EpisodeInfoViewModel(
         initialValue = null,
     )
 
-    val episodes: StateFlow<List<EpisodeDetailEntity>> = repository.observeEpisodeDetails(animeId).stateIn(
+    val episodes: StateFlow<List<EpisodeDetailEntity>?> = repository.observeEpisodeDetails(animeId).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = emptyList(),
+        initialValue = null,
     )
 
     /** 只读元数据：拿到连续集号时列表附带显示，保存的集号仍是本季集数。 */

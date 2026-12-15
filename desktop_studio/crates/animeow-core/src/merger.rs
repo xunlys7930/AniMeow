@@ -106,6 +106,7 @@ pub fn compute_data_fingerprint(
 pub fn normalize_subject_type(raw: Option<&str>) -> String {
     match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
         "book" | "manga" | "novel" => "book".to_string(),
+        "live_action" => "live_action".to_string(),
         _ => "anime".to_string(),
     }
 }
@@ -336,7 +337,7 @@ pub fn merge_native_snapshots(
     remote: &Row,
     include_core: bool,
     include_analysis: bool,
-) -> Row {
+) -> crate::Result<Row> {
     merge_native_snapshots_with_decisions(
         local,
         remote,
@@ -353,15 +354,15 @@ pub fn merge_native_snapshots_with_decisions(
     include_core: bool,
     include_analysis: bool,
     decisions: &HashMap<String, MergeItemDecision>,
-) -> Row {
+) -> crate::Result<Row> {
     let mut result = local.clone();
     if include_core {
-        merge_core_with_decisions(&mut result, remote, decisions);
+        merge_core_with_decisions(&mut result, remote, decisions)?;
     }
     if include_analysis {
         merge_analysis(&mut result, remote);
     }
-    result
+    Ok(result)
 }
 
 fn text(row: &Row, field: &str) -> Option<String> {
@@ -1087,7 +1088,7 @@ fn merge_core_with_decisions(
     result: &mut Row,
     remote: &Row,
     decisions: &HashMap<String, MergeItemDecision>,
-) {
+) -> crate::Result<()> {
     // 1. audio_works & games
     merge_simple_entity_table_filtered(
         result,
@@ -1419,6 +1420,23 @@ fn merge_core_with_decisions(
         },
     );
 
+    // Independent devices can append a different event at the same sequence.
+    // Abort before replacing any local tables instead of silently losing a round.
+    let mut invalid = false;
+    let mut conflict = false;
+    merge_composite_table(result, remote, "rewatch_events", |r| {
+        if text(r,"id").is_none() || text(r,"roundId").is_none() || positive_long(r,"sequence").is_none() {
+            invalid = true;
+            return false;
+        }
+        remap_required(r, "animeId", &anime_map)
+    }, |r| format!("{}:{}",long_value(r,"animeId"),long_value(r,"sequence")),
+    |a,b| {
+        conflict |= ["id","roundId","action","episode","total","recordedAt"].iter().any(|k| a.get(*k)!=b.get(*k));
+    });
+    if invalid || conflict {
+        return Err(crate::StudioError::InvalidInput("重看记录不完整或存在冲突，已停止合并，请保留两份备份并核对".into()));
+    }
     // 5. child & relation tables
     merge_id_entity_table(
         result,
@@ -1670,6 +1688,7 @@ fn merge_core_with_decisions(
         },
         |local, incoming| fill_missing_from(local, incoming, &["chapterTitle", "snippet", "note", "createdAt"]),
     );
+    Ok(())
 }
 
 fn merge_analysis(result: &mut Row, remote: &Row) {

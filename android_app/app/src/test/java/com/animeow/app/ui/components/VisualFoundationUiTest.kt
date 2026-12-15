@@ -12,6 +12,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.foundation.layout.width
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -81,7 +84,58 @@ class VisualFoundationUiTest {
                 }
             }
         }
-        compose.onNodeWithContentDescription("正在加载作品")
+        val placeholders = compose.onAllNodesWithContentDescription("正在加载作品")
+        placeholders.assertCountEquals(2)
+        placeholders[0].assertIsDisplayed()
+        placeholders[1].assertIsDisplayed()
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun loadingShimmerMovesInsideFixedBoundsAndStopsForReducedMotion() {
+        var level by mutableStateOf(MotionLevel.FULL)
+        lateinit var view: android.view.View
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            view = androidx.compose.ui.platform.LocalView.current
+            CompositionLocalProvider(com.animeow.app.ui.theme.LocalMotionLevel provides level) {
+                LibraryLoadingSkeleton(rows = 1, layout = LibrarySkeletonLayout.GRID, columns = 3)
+            }
+        }
+        val node = compose.onNodeWithContentDescription("正在加载作品")
+        fun sample(): List<Int> = compose.runOnIdle {
+            val bitmap = android.graphics.Bitmap.createBitmap(view.width, view.height, android.graphics.Bitmap.Config.ARGB_8888)
+            try {
+                view.draw(android.graphics.Canvas(bitmap))
+                (1..10).map { bitmap.getPixel(it * bitmap.width / 36, bitmap.height / 3) }
+            } finally { bitmap.recycle() }
+        }
+        compose.mainClock.advanceTimeBy(64)
+        val start = sample()
+        val bounds = node.getUnclippedBoundsInRoot()
+        compose.mainClock.advanceTimeBy(560)
+        assertTrue(start != sample())
+        assertEquals(bounds, node.getUnclippedBoundsInRoot())
+        compose.runOnIdle { level = MotionLevel.REDUCED }
+        compose.mainClock.advanceTimeBy(64)
+        val reduced = sample()
+        compose.mainClock.advanceTimeBy(520)
+        assertEquals(reduced, sample())
+    }
+
+    @Test
+    fun loadingGridUsesActualSixColumnsGapsAndNoGhostCaptionsUnderOverlays() {
+        compose.setContent {
+            CompositionLocalProvider(com.animeow.app.ui.theme.LocalMotionLevel provides MotionLevel.REDUCED) {
+                LibraryLoadingSkeleton(
+                    modifier = Modifier.width(340.dp), rows = 2, layout = LibrarySkeletonLayout.GRID,
+                    columns = 6, aspectRatio = 1f, columnGap = 8.dp, rowGap = 6.dp, showTitleLine = false, showInfoLine = false,
+                )
+            }
+        }
+        val bounds = compose.onNodeWithContentDescription("正在加载作品").getUnclippedBoundsInRoot()
+        assertEquals(340f, (bounds.right - bounds.left).value, 0.5f)
+        assertEquals(106f, (bounds.bottom - bounds.top).value, 0.5f)
     }
 
     @Test
@@ -129,6 +183,35 @@ class VisualFoundationUiTest {
         compose.waitForIdle()
         assertEquals("book", selected)
         compose.onNodeWithText("书籍").assertIsSelected()
+    }
+
+    @Test
+    fun indicatorContinuesWhenSelectedLabelRemeasuresMidFlight() {
+        var selected by mutableStateOf("a")
+        var first by mutableStateOf("甲")
+        compose.setContent {
+            CompositionLocalProvider(com.animeow.app.ui.theme.LocalMotionLevel provides MotionLevel.FULL) {
+                MediaCategoryTabs(listOf("a" to first, "b" to "乙", "c" to "丙"), selected, { selected = it })
+            }
+        }
+        val indicator = compose.onNodeWithTag("media_category_tab_indicator")
+        compose.waitForIdle()
+        val start = indicator.getUnclippedBoundsInRoot().left
+        compose.mainClock.autoAdvance = false
+        try {
+            fun frames(count: Int) = repeat(count) {
+                compose.mainClock.advanceTimeByFrame()
+                compose.waitForIdle() // Deliver Android layout/onPlaced before advancing the next animation tick.
+            }
+            compose.runOnIdle { selected = "c" }
+            frames(5)
+            compose.runOnIdle { first = "Wider label" }
+            frames(6)
+            val middle = indicator.getUnclippedBoundsInRoot().left
+            frames(24)
+            val end = indicator.getUnclippedBoundsInRoot().left
+            assertTrue("重新测量后仍应在过渡中 $start → $middle → $end", middle > start && middle < end)
+        } finally { compose.mainClock.autoAdvance = true }
     }
 
     @Test
@@ -184,9 +267,8 @@ class VisualFoundationUiTest {
         val base = AppearanceSettings(detailProgressMode = DetailProgressMode.COMBINED)
         val bunkobon = AppearanceSuite.BUNKOBON.apply(base)
         val sakuga = AppearanceSuite.SAKUGA.apply(base)
-        val halide = AppearanceSuite.HALIDE.apply(base)
 
-        listOf(bunkobon, sakuga, halide).forEach { applied ->
+        listOf(bunkobon, sakuga).forEach { applied ->
             assertNull(applied.themeColor)
             assertNotNull(applied.backgroundColor)
             assertEquals(DetailProgressMode.COMBINED, applied.detailProgressMode)

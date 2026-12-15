@@ -137,7 +137,7 @@ fn query_single_watch_record(conn: &Connection, record_id: i64) -> Result<WatchR
                 wr.recordDate, wr.status, wr.recordSyncId, wr.originalRecordDate, wr.recordDateEditedAt
          FROM watch_records wr
          INNER JOIN animes a ON a.id = wr.animeId
-         WHERE wr.id = ?1 AND a.deletedAt IS NULL AND COALESCE(a.subjectType, 'anime') = 'anime'",
+         WHERE wr.id = ?1 AND a.deletedAt IS NULL AND COALESCE(a.subjectType, 'anime') IN ('anime','live_action')",
         params![record_id],
         map_watch_record_row,
     )
@@ -152,7 +152,7 @@ pub fn list_watch_records(sync_conn: &Connection, anime_id: Option<i64>) -> Resu
                FROM watch_records wr
                INNER JOIN animes a ON a.id = wr.animeId
                WHERE a.deletedAt IS NULL
-                 AND COALESCE(a.subjectType, 'anime') = 'anime'
+                 AND COALESCE(a.subjectType, 'anime') IN ('anime','live_action')
                  AND (?1 IS NULL OR wr.animeId = ?1)
                ORDER BY COALESCE(SUBSTR(TRIM(wr.recordDate), 1, 10), '') DESC, wr.id DESC";
     let mut stmt = sync_conn.prepare(sql)?;
@@ -186,7 +186,7 @@ pub(crate) fn change_watch_record_date_at(
     let tx = sync_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let anime_exists: Option<i64> = tx
         .query_row(
-            "SELECT id FROM animes WHERE id = ?1 AND deletedAt IS NULL AND COALESCE(subjectType, 'anime') = 'anime'",
+            "SELECT id FROM animes WHERE id = ?1 AND deletedAt IS NULL AND COALESCE(subjectType, 'anime') IN ('anime','live_action')",
             params![input.expected_anime_id],
             |r| r.get(0),
         )
@@ -298,7 +298,7 @@ pub(crate) fn backfill_watch_records_at(
             "SELECT COALESCE(watchedEpisodes, 0), COALESCE(totalEpisodes, 0), COALESCE(status, ''),
                     watchStartDate, watchFinishDate, statusChangedAt
              FROM animes
-             WHERE id = ?1 AND deletedAt IS NULL AND COALESCE(subjectType, 'anime') = 'anime'",
+             WHERE id = ?1 AND deletedAt IS NULL AND COALESCE(subjectType, 'anime') IN ('anime','live_action')",
             params![input.anime_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
@@ -454,7 +454,7 @@ pub fn undo_backfill_watch_records(
         .query_row(
             "SELECT COALESCE(watchedEpisodes, 0), COALESCE(status, '')
              FROM animes
-             WHERE id = ?1 AND deletedAt IS NULL AND COALESCE(subjectType, 'anime') = 'anime'",
+             WHERE id = ?1 AND deletedAt IS NULL AND COALESCE(subjectType, 'anime') IN ('anime','live_action')",
             params![input.anime_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -466,7 +466,7 @@ pub fn undo_backfill_watch_records(
     for record_id in &input.inserted_record_ids {
         let owner: Option<i64> = tx
             .query_row(
-                "SELECT animeId FROM watch_records WHERE id = ?1",
+                "SELECT animeId FROM watch_records WHERE id = ?1 AND recordDateEditedAt IS NULL",
                 params![record_id],
                 |r| r.get(0),
             )
@@ -511,11 +511,80 @@ pub fn undo_backfill_watch_records(
 }
 
 /// 删除单条观看记录（不自动倒扣 `animes.watchedEpisodes`，与 Android 端保持一致）。
+pub fn delete_confirmed(sync_conn: &mut Connection, expected: &WatchRecordRow) -> Result<bool> {
+    let tx = sync_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if query_single_watch_record(&tx, expected.id)? != *expected {
+        return Err(StudioError::InvalidInput("记录已变化，请重新核对后删除".into()));
+    }
+    let affected = tx.execute("DELETE FROM watch_records WHERE id = ?1", [expected.id])?;
+    tx.commit()?;
+    Ok(affected == 1)
+}
+
 pub fn delete_watch_record(sync_conn: &mut Connection, record_id: i64) -> Result<bool> {
     let tx = sync_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let affected = tx.execute("DELETE FROM watch_records WHERE id = ?1", params![record_id])?;
     tx.commit()?;
     Ok(affected > 0)
+}
+
+/// 为动画单集推进写入一条本地观看记录；同日同集已存在记录时防重返回 `Ok(None)`。
+pub fn insert_anime_watch_record(
+    sync_conn: &Connection,
+    anime_id: i64,
+    episode: i64,
+    total_episodes: i64,
+) -> Result<Option<i64>> {
+    insert_anime_watch_record_at(sync_conn, anime_id, episode, total_episodes, Local::now())
+}
+
+pub(crate) fn insert_anime_watch_record_at(
+    sync_conn: &Connection,
+    anime_id: i64,
+    episode: i64,
+    total_episodes: i64,
+    recorded_at: chrono::DateTime<Local>,
+) -> Result<Option<i64>> {
+    if episode <= 0 {
+        return Ok(None);
+    }
+    let anime_exists: Option<i64> = sync_conn
+        .query_row(
+            "SELECT id FROM animes WHERE id = ?1 AND deletedAt IS NULL AND COALESCE(subjectType, 'anime') IN ('anime','live_action')",
+            params![anime_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if anime_exists.is_none() {
+        return Ok(None);
+    }
+
+    let today_str = recorded_at.date_naive().format("%Y-%m-%d").to_string();
+    let mut stmt = sync_conn.prepare(
+        "SELECT recordDate FROM watch_records WHERE animeId = ?1 AND episode = ?2",
+    )?;
+    let already_recorded_today = stmt
+        .query_map(params![anime_id, episode], |r| r.get::<_, Option<String>>(0))?
+        .filter_map(|res| res.ok())
+        .any(|raw| normalize_watch_record_date(raw.as_deref()).as_deref() == Some(today_str.as_str()));
+    drop(stmt);
+    if already_recorded_today {
+        return Ok(None);
+    }
+
+    let ep_status = if total_episodes > 0 && episode >= total_episodes {
+        "completed"
+    } else {
+        "watched"
+    };
+    let record_date = recorded_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    let sync_id = Uuid::new_v4().to_string();
+    sync_conn.execute(
+        "INSERT INTO watch_records (animeId, episode, status, recordDate, recordSyncId)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![anime_id, episode, ep_status, record_date, sync_id],
+    )?;
+    Ok(Some(sync_conn.last_insert_rowid()))
 }
 
 #[cfg(test)]
@@ -769,7 +838,7 @@ mod tests {
             desktop_snapshot.as_object().unwrap(),
             true,
             false,
-        );
+        ).unwrap();
         let merged_records: &Vec<Value> = merged["watch_records"].as_array().unwrap();
         assert_eq!(merged_records.len(), 1);
         let rec: &Map<String, Value> = merged_records[0].as_object().unwrap();
@@ -918,5 +987,45 @@ mod tests {
         let some_id = full_custom.inserted_record_ids[0];
         assert!(delete_watch_record(&mut conn, some_id).unwrap());
         assert!(!delete_watch_record(&mut conn, some_id).unwrap());
+    }
+
+    #[test]
+    fn insert_anime_watch_record_dedupes_same_day_marks_completed_and_skips_books() {
+        use chrono::TimeZone;
+
+        let conn = open_test_db();
+        insert_anime(&conn, 1, "电锯人", "在看", 0, 12, Some("anime"), None);
+        insert_anime(&conn, 2, "轻小说", "在看", 0, 12, Some("book"), None);
+
+        let day1 = Local.with_ymd_and_hms(2026, 12, 5, 20, 30, 0).unwrap();
+        let day2 = Local.with_ymd_and_hms(2026, 12, 6, 10, 0, 0).unwrap();
+
+        // 首次写入第 1 集 -> watched，返回新记录 ID
+        let id1 = insert_anime_watch_record_at(&conn, 1, 1, 12, day1).unwrap();
+        assert!(id1.is_some());
+
+        // 同日同集防重 -> 返回 None
+        let dup = insert_anime_watch_record_at(&conn, 1, 1, 12, day1).unwrap();
+        assert_eq!(dup, None);
+
+        // 跨日同集允许再记
+        let id1_next_day = insert_anime_watch_record_at(&conn, 1, 1, 12, day2).unwrap();
+        assert!(id1_next_day.is_some());
+
+        // 满集写入 -> status = completed
+        let id_last = insert_anime_watch_record_at(&conn, 1, 12, 12, day1).unwrap();
+        assert!(id_last.is_some());
+        let rows = list_watch_records(&conn, Some(1)).unwrap();
+        assert_eq!(rows.len(), 3);
+        let last_row = rows.iter().find(|r| r.id == id_last.unwrap()).unwrap();
+        assert_eq!(last_row.status.as_deref(), Some("completed"));
+        assert_eq!(last_row.normalized_date.as_deref(), Some("2026-12-05"));
+        assert!(last_row
+            .record_sync_id
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()));
+
+        // 书籍不写入 watch_records
+        assert_eq!(insert_anime_watch_record_at(&conn, 2, 1, 12, day1).unwrap(), None);
     }
 }

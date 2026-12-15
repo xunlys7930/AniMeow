@@ -1,11 +1,34 @@
 package com.animeow.app.ui.series
 
 import com.animeow.app.data.local.AnimeEntity
+import com.animeow.app.data.local.SeriesLinkedCrossMediaEntry
 import com.animeow.app.data.preferences.SeriesSort
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class SeriesFilteringTest {
+    @Test fun largeTextLimitsOnlyColumnsThatDoNotFit() {
+        assertEquals(5, seriesGridColumns(5, 296f, 10f, 1f))
+        assertEquals(2, seriesGridColumns(5, 296f, 10f, 1.4f))
+        assertEquals(5, seriesGridColumns(5, 720f, 10f, 1.4f))
+        assertEquals(2, seriesGridColumns(2, 720f, 10f, 1.4f))
+    }
+
+    @Test fun statusCountsUseMatchingMembersAcrossTypesWithoutConflatingEqualIds() {
+        val works = listOf(
+            AnimeEntity(id = 1, title = "第一季", originalTitle = "Summer", status = "在看"),
+            AnimeEntity(id = 2, title = "冬", status = "看完"),
+        )
+        val game = SeriesLinkedCrossMediaEntry("GAME", "same", 1, "Summer", "", "在玩")
+        val audio = game.copy(kind = "AUDIO", status = "在听")
+        val media = listOf(game, audio)
+        val all = seriesMemberMatches(works, media, " summer ", null)
+        assertEquals(mapOf("在看" to 1, "在玩" to 1, "在听" to 1), all.statusCounts)
+        assertEquals(listOf(game), seriesMemberMatches(works, media, "", "game").linked)
+        assertEquals(mapOf("在听" to 1), seriesMemberMatches(works, media, "", "audio").statusCounts)
+        assertEquals(emptyList<SeriesLinkedCrossMediaEntry>(), seriesMemberMatches(works, media, "", "anime").linked)
+    }
+
     @Test
     fun statusAndSearchWorkTogetherIncludingCustomStatusesAndOriginalTitles() {
         val items = listOf(

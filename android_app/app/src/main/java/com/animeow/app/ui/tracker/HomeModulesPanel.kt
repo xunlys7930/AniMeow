@@ -1,6 +1,11 @@
 @file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 package com.animeow.app.ui.tracker
 
+import com.animeow.app.ui.visual.visual
+import com.animeow.app.ui.visual.Part
+
+import com.animeow.app.data.local.supportsPlayback
+
 import android.content.Intent
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -20,19 +25,31 @@ import com.animeow.app.data.local.AnimeEntity
 import com.animeow.app.data.local.isBookSubjectType
 import com.animeow.app.data.preferences.*
 import com.animeow.app.ui.components.AniMeowCoverImage
+import com.animeow.app.ui.components.AnimeSharedOrigin
 import com.animeow.app.ui.components.AppSurfaceCard
 import com.animeow.app.ui.components.AppSurfaceRole
+import com.animeow.app.ui.components.LocalAnimeSharedTransitionState
+import com.animeow.app.ui.components.animeSharedCover
+import com.animeow.app.ui.components.animeSharedTitle
 import com.animeow.app.ui.theme.tabularNumbers
 
+internal fun showsPlaybackHistory(subjectType: String): Boolean =
+    subjectType == "all" || subjectType.supportsPlayback()
+
 @Composable
-internal fun HomeModulesPanel(sections: TrackerHomeSections, settings: TrackerSettings, onOpen: (Long) -> Unit, onEdit: (Long) -> Unit, onProgress: (AnimeEntity) -> Unit, progressLabel: String = "看过一集 +1", editLabel: String = "编辑资料") {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp)) {
+internal fun HomeModulesPanel(sections: TrackerHomeSections, settings: TrackerSettings, onOpen: (Long) -> Unit, onEdit: (Long) -> Unit, onProgress: (AnimeEntity) -> Unit, progressLabel: String = "看过一集 +1", editLabel: String = "编辑资料", subjectType: String = "all", sectionSpacing: com.animeow.app.ui.theme.SectionSpacing = com.animeow.app.ui.theme.SectionSpacing.COMPACT) {
+    val sharedTransitionState = LocalAnimeSharedTransitionState.current
+    val spacing = sectionSpacing.dpValue.dp
+    Column(verticalArrangement = Arrangement.spacedBy(spacing), modifier = Modifier.fillMaxWidth().visual(Part.MODULES).padding(vertical = spacing / 2)) {
         if (settings.showHomeCalendar && sections.todaySchedule.isNotEmpty()) {
             Text("今天 · ${sections.date}", style = MaterialTheme.typography.titleMedium)
         }
         settings.homeModuleOrder.filter(settings::shows).forEach { module ->
             if (module == HomeModule.PLAYBACK) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) { HomePlaybackModule(onOpen) }
+                if (!showsPlaybackHistory(subjectType)) return@forEach
+                androidx.compose.runtime.key(subjectType) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) { HomePlaybackModule(subjectType, onOpen) }
+                }
             }
             else if (module == HomeModule.RECAP) WeeklyRecapCard(sections.recap) else {
                 val animes = when (module) {
@@ -42,6 +59,13 @@ internal fun HomeModulesPanel(sections: TrackerHomeSections, settings: TrackerSe
                     HomeModule.CALENDAR -> sections.todaySchedule
                     else -> emptyList()
                 }
+                val moduleOrigin = when (module) {
+                    HomeModule.CONTINUE -> AnimeSharedOrigin.HOME_CONTINUE
+                    HomeModule.RECENT -> AnimeSharedOrigin.HOME_RECENT
+                    HomeModule.INCOMPLETE -> AnimeSharedOrigin.HOME_INCOMPLETE
+                    HomeModule.CALENDAR -> AnimeSharedOrigin.HOME_CALENDAR
+                    else -> null
+                }
                 if (animes.isNotEmpty()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(module.label, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
@@ -49,6 +73,10 @@ internal fun HomeModulesPanel(sections: TrackerHomeSections, settings: TrackerSe
                     }
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(animes.take(12), key = { it.id }) { anime ->
+                            val openAnime = {
+                                if (moduleOrigin != null) sharedTransitionState?.markOpening(anime.id, moduleOrigin)
+                                onOpen(anime.id)
+                            }
                             AppSurfaceCard(
                                 modifier = Modifier.width(300.dp),
                                 role = AppSurfaceRole.SECONDARY_CONTAINER,
@@ -60,14 +88,23 @@ internal fun HomeModulesPanel(sections: TrackerHomeSections, settings: TrackerSe
                                         contentDescription = null,
                                         modifier = Modifier
                                             .size(80.dp, 120.dp)
+                                            .animeSharedCover(anime.id, moduleOrigin, MaterialTheme.shapes.small)
                                             .clip(MaterialTheme.shapes.small)
-                                            .clickable { onOpen(anime.id) },
+                                            .clickable(onClick = openAnime),
                                         placeholderTitle = anime.title,
                                         subjectType = anime.subjectType,
                                         contentScale = ContentScale.Crop,
                                     )
                                     Column(Modifier.weight(1f)) {
-                                        Text(anime.title, modifier = Modifier.fillMaxWidth().clickable { onOpen(anime.id) }, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+                                        Text(
+                                            anime.title,
+                                            modifier = Modifier.fillMaxWidth()
+                                                .animeSharedTitle(anime.id, moduleOrigin)
+                                                .clickable(onClick = openAnime),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            style = MaterialTheme.typography.labelLarge,
+                                        )
                                         if (module == HomeModule.CALENDAR) Text("本机排期 · ${anime.reminderTime ?: "时间未设置"}", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall.tabularNumbers)
                                         else Text(if (anime.subjectType.isBookSubjectType()) "阅读进度 ${anime.watchedEpisodes} / ${anime.totalEpisodes.takeIf { it > 0 } ?: "?"}" else "${anime.watchedEpisodes} / ${anime.totalEpisodes.takeIf { it > 0 } ?: "?"} 集", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall.tabularNumbers, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         TextButton(onClick = {

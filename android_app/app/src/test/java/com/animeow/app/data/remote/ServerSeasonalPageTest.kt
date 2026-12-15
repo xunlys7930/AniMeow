@@ -16,6 +16,19 @@ class ServerSeasonalPageTest {
         "pagination":{"page":2,"total":25,"totalPages":2,"hasMore":false}
     }"""
 
+    @Test fun uncachedFilmsUseBangumiIdentityAndSkipMissingFields() {
+        val payload = response(false).replace("\"id\":123,", "")
+            .replace("\"anime\"", "\"live_action\"")
+            .replace("\"air_date\"", "\"tags\":null,\"format\":null,\"eps_breakdown\":\"日剧\",\"air_date\"")
+        val service = ServerCatalogService()
+        val film = service.parseSeasonalPage(payload).items.single()
+        assertEquals(RemoteCatalogSource.BANGUMI, film.source)
+        assertEquals("123", film.importId)
+        assertEquals("日剧", film.format)
+        assertTrue(film.tags.isEmpty())
+        assertTrue(service.parseSeasonalPage(payload.replace("\"api_id\":123", "\"api_id\":null")).items.isEmpty())
+    }
+
     @Test fun snapshotPreservesImportIdentityAndExactFilteredPagination() {
         val result = ServerCatalogService().parseSeasonalPage(response(false))
         assertEquals("bangumi", result.items.single().importSource)

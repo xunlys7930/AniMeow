@@ -5,6 +5,9 @@ import android.net.Uri
 import com.animeow.app.data.local.normalizeSubjectType
 import com.animeow.app.data.preferences.DiscoveryNetworkSettings
 import com.animeow.app.data.preferences.DiscoveryPreferences
+import com.animeow.app.util.runCatchingCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 class DiscoveryRepository internal constructor(
     context: Context,
@@ -27,19 +30,22 @@ class DiscoveryRepository internal constructor(
         if (!forceRefresh && cached != null && java.time.Duration.between(cached.updatedAt, java.time.Instant.now()).toMillis() < CACHE_DURATION_MS) return cached
         return try {
             val raw = loadBroadcastDay(date, zone) { page -> aniList.airingPage(date, zone, page) }
+            currentCoroutineContext().ensureActive()
             val day = localizeBroadcastDay(raw)
+            currentCoroutineContext().ensureActive()
             day.also {
                 synchronized(broadcastCache) { broadcastCache[key] = it }
             }
         } catch (error: kotlinx.coroutines.CancellationException) { throw error }
         catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
             cached?.copy(warnings = (cached.warnings + "暂时无法更新，显示上次加载的放送安排，请重试").distinct()) ?: throw error
         }
     }
 
     private suspend fun localizeBroadcastDay(raw: BroadcastDay): BroadcastDay {
         if (raw.entries.isEmpty()) return raw
-        val calendarItems = runCatching { broadcastCalendar() }.getOrNull().orEmpty()
+        val calendarItems = runCatchingCancellable { broadcastCalendar() }.getOrNull().orEmpty()
         if (calendarItems.isEmpty()) return raw
         fun normalizeKey(s: String?): String = s?.replace(Regex("[\\s·:：\\-_/\\\\~～!！?？\"'“”‘’()]"), "")?.lowercase().orEmpty()
         val mapping = mutableMapOf<String, RemoteAnime>()

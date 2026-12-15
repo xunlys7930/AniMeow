@@ -1,5 +1,7 @@
 package com.animeow.app.ui.preferences
 
+import com.animeow.app.ui.visual.VisualDraft
+import com.animeow.app.ui.visual.seedLayouts
 import android.app.Application
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
@@ -33,7 +35,6 @@ import com.animeow.app.ui.theme.CoverTitlePosition
 import com.animeow.app.ui.theme.CoverAspectRatio
 import com.animeow.app.ui.theme.DetailCardStyle
 import com.animeow.app.ui.theme.NavigationBarStyle
-import com.animeow.app.ui.theme.FrontendMode
 import com.animeow.app.ui.theme.ProfileSearchStyle
 import com.animeow.app.ui.theme.CalendarLayoutPreset
 import kotlinx.coroutines.flow.SharingStarted
@@ -63,9 +64,6 @@ class AppearanceViewModel(application: Application) : AndroidViewModel(applicati
         initialValue = AppearanceSettings(frontendModeChoiceMade = true),
     )
 
-    fun selectFrontendMode(mode: FrontendMode) = viewModelScope.launch {
-        preferences.setFrontendMode(mode)
-    }
 
     fun selectStyle(style: AppStyle) {
         viewModelScope.launch {
@@ -130,47 +128,57 @@ class AppearanceViewModel(application: Application) : AndroidViewModel(applicati
         preferences.setGridColumns(columns)
     }
 
-    fun setShowStatus(show: Boolean) = viewModelScope.launch {
+    private val trackerPreferences = com.animeow.app.data.preferences.TrackerPreferences(getApplication())
+
+    private fun editCard(change: suspend () -> Unit) = viewModelScope.launch {
+        if (trackerPreferences.snapshot().layoutCardStyles.isEmpty()) {
+            val appearance = preferences.snapshot()
+            trackerPreferences.update { VisualDraft(appearance, it).seedLayouts().tracker }
+        }
+        change()
+    }
+
+    fun setShowStatus(show: Boolean) = editCard {
         preferences.setShowStatus(show)
     }
 
-    fun setShowTitle(show: Boolean) = viewModelScope.launch {
+    fun setShowTitle(show: Boolean) = editCard {
         preferences.setShowTitle(show)
     }
 
-    fun setShowRating(show: Boolean) = viewModelScope.launch {
+    fun setShowRating(show: Boolean) = editCard {
         preferences.setShowRating(show)
     }
 
-    fun setShowProgress(show: Boolean) = viewModelScope.launch {
+    fun setShowProgress(show: Boolean) = editCard {
         preferences.setShowProgress(show)
     }
 
-    fun setCardInfoOrder(order: List<CardInfoField>) = viewModelScope.launch {
+    fun setCardInfoOrder(order: List<CardInfoField>) = editCard {
         preferences.setCardInfoOrder(order)
     }
 
-    fun setCoverBadgeStyle(style: CoverBadgeStyle) = viewModelScope.launch {
+    fun setCoverBadgeStyle(style: CoverBadgeStyle) = editCard {
         preferences.setCoverBadgeStyle(style)
     }
 
-    fun setRatingIconStyle(style: RatingIconStyle) = viewModelScope.launch {
+    fun setRatingIconStyle(style: RatingIconStyle) = editCard {
         preferences.setRatingIconStyle(style)
     }
 
-    fun setRatingBadgeColorStyle(style: RatingBadgeColorStyle) = viewModelScope.launch {
+    fun setRatingBadgeColorStyle(style: RatingBadgeColorStyle) = editCard {
         preferences.setRatingBadgeColorStyle(style)
     }
 
-    fun setRatingBadgeCustomColor(color: Long) = viewModelScope.launch {
+    fun setRatingBadgeCustomColor(color: Long) = editCard {
         preferences.setRatingBadgeCustomColor(color)
     }
 
-    fun setCoverTitlePosition(position: CoverTitlePosition) = viewModelScope.launch {
+    fun setCoverTitlePosition(position: CoverTitlePosition) = editCard {
         preferences.setCoverTitlePosition(position)
     }
 
-    fun setCoverAspectRatio(ratio: CoverAspectRatio) = viewModelScope.launch {
+    fun setCoverAspectRatio(ratio: CoverAspectRatio) = editCard {
         preferences.setCoverAspectRatio(ratio)
     }
 
@@ -401,7 +409,7 @@ class AppearanceViewModel(application: Application) : AndroidViewModel(applicati
         preferences.setClipboardShareDetection(enabled)
     }
 
-    fun setStatusChipFilled(filled: Boolean) = viewModelScope.launch {
+    fun setStatusChipFilled(filled: Boolean) = editCard {
         preferences.setStatusChipFilled(filled)
     }
 

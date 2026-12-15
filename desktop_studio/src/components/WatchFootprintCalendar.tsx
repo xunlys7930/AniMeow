@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { studioApi } from '../api'
 import type {
   BackfillWatchRecordsResult,
@@ -22,6 +22,7 @@ import { useStudioDialog } from './StudioDialog'
 interface WatchFootprintCalendarProps {
   items: CuratorItem[]
   mediaBaseUrl: string
+  watchRecordsRevision?: number
   onSelectWork: (kind: MediaCarrier, id: number) => void
   onDataChanged?: () => void | Promise<void>
 }
@@ -41,11 +42,12 @@ const WEEKDAY_LABELS = ['一', '二', '三', '四', '五', '六', '日']
 
 /**
  * 年鉴内置「个人追番足迹日历」：
- * 按月查看每日动画观看记录，支持单集修改观看日期、按日期补录多集（含撤销）与删除单条记录。
+ * 按月查看每日作品观看记录，支持单集修改观看日期、按日期补录多集（含撤销）与删除单条记录。
  */
 export function WatchFootprintCalendar({
   items,
   mediaBaseUrl,
+  watchRecordsRevision,
   onSelectWork,
   onDataChanged
 }: WatchFootprintCalendarProps) {
@@ -78,26 +80,33 @@ export function WatchFootprintCalendar({
   const [undoingBackfill, setUndoingBackfill] = useState<boolean>(false)
 
   const animeItems = useMemo(
-    () => items.filter((it) => it.kind === 'anime'),
+    () => items.filter((it) => it.kind === 'anime' || it.kind === 'live_action'),
     [items]
   )
 
+  const loadSequence=useRef(0)
   const loadRecords = useCallback(async () => {
+    const sequence=++loadSequence.current
     setLoading(true)
     setLoadError(null)
     try {
       const list = await studioApi.listWatchRecords()
-      setRecords(list)
+      if(sequence!==loadSequence.current)return
+      const ids=new Set(animeItems.map(a=>a.id))
+      setRecords(list.filter(row=>ids.has(row.animeId)))
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : String(err))
+      if(sequence===loadSequence.current)setLoadError(err instanceof Error ? err.message : String(err))
     } finally {
-      setLoading(false)
+      if(sequence===loadSequence.current)setLoading(false)
     }
-  }, [])
+  }, [animeItems])
 
   useEffect(() => {
     void loadRecords()
-  }, [loadRecords])
+    const reload=()=>void loadRecords()
+    window.addEventListener('studio:rewatch',reload)
+    return ()=>window.removeEventListener('studio:rewatch',reload)
+  }, [loadRecords, watchRecordsRevision])
 
   const groupedByDate = useMemo(() => groupWatchRecordsByDate(records), [records])
   const monthGrid = useMemo(
@@ -231,7 +240,7 @@ export function WatchFootprintCalendar({
 
     setDeletingId(row.id)
     try {
-      const deleted = await studioApi.deleteWatchRecord(row.id)
+      const deleted = await studioApi.deleteWatchRecord(row.id,row)
       if (deleted) {
         setRecords((prev) => prev.filter((r) => r.id !== row.id))
         if (editingRecordId === row.id) setEditingRecordId(null)
@@ -252,7 +261,7 @@ export function WatchFootprintCalendar({
 
   const handleSubmitBackfill = async () => {
     if (!selectedBackfillAnime) {
-      setFeedback({ message: '请先选择一部动画', tone: 'error' })
+      setFeedback({ message: '请先选择一部作品', tone: 'error' })
       return
     }
     const dateErr = validateWatchDateInput(backfillDate, todayIso)
@@ -376,7 +385,7 @@ export function WatchFootprintCalendar({
   })()
 
   return (
-    <section className="card-box" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+    <section className="card-box layout-diary" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
       {/* 顶栏 */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
         <div>
@@ -497,7 +506,7 @@ export function WatchFootprintCalendar({
           >
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <label style={{ fontSize: '0.8462rem', color: 'var(--text-secondary)' }}>
-                选择动画（输入关键词筛选）
+                选择作品（输入关键词筛选）
               </label>
               <div style={{ display: 'flex', gap: 6 }}>
                 <input
@@ -514,7 +523,7 @@ export function WatchFootprintCalendar({
                   onChange={(e) => handleBackfillAnimeChange(Number(e.target.value))}
                 >
                   {filteredAnimeChoices.length === 0 ? (
-                    <option value="">无匹配动画</option>
+                    <option value="">无匹配作品</option>
                   ) : (
                     filteredAnimeChoices.map((a) => (
                       <option key={a.id} value={a.id}>
@@ -773,11 +782,15 @@ export function WatchFootprintCalendar({
             >
               {selectedDate > todayIso
                 ? '这一天还在未来，暂无观看记录。'
-                : '这一天还没有记录过动画集数；可点击右上角「补录到此日」或在其他日期修改记录日期。'}
+                : '这一天还没有记录过作品集数；可点击右上角「补录到此日」或在其他日期修改记录日期。'}
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 360, overflowY: 'auto' }}>
               {selectedRecords.map((row) => {
+                if(row.id<0)return <div className="card-box" key={row.id} style={{padding:10}}>
+                  <strong>{row.animeTitle}</strong> · {row.status} · 第 {row.episode} 集
+                  <small>　可在作品详情管理重看轮次</small>
+                </div>
                 const isEditing = editingRecordId === row.id
                 const origShort = row.originalRecordDate
                   ? row.originalRecordDate.trim().slice(0, 10)
@@ -811,7 +824,7 @@ export function WatchFootprintCalendar({
                           background: 'var(--bg-canvas)',
                           cursor: 'pointer'
                         }}
-                        onClick={() => onSelectWork('anime', row.animeId)}
+                        onClick={() => onSelectWork(animeItems.find(a=>a.id===row.animeId)?.kind??'anime', row.animeId)}
                         title={`查看《${row.animeTitle}》详情`}
                       >
                         {row.animeCoverUrl ? (
@@ -834,7 +847,7 @@ export function WatchFootprintCalendar({
                             textOverflow: 'ellipsis',
                             whiteSpace: 'nowrap'
                           }}
-                          onClick={() => onSelectWork('anime', row.animeId)}
+                          onClick={() => onSelectWork(animeItems.find(a=>a.id===row.animeId)?.kind??'anime', row.animeId)}
                           title={`点击打开《${row.animeTitle}》详情`}
                         >
                           {row.animeTitle}

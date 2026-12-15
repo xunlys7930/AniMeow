@@ -1,5 +1,9 @@
 package com.animeow.app.ui
 
+import com.animeow.app.ui.theme.densityFor
+import com.animeow.app.ui.theme.LocalContentDensity
+import com.animeow.app.ui.navigation.LocalPageDensities
+import com.animeow.app.ui.navigation.rememberPageDensities
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import com.animeow.app.ui.icons.AppIcons
@@ -12,15 +16,11 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
-import androidx.compose.animation.expandHorizontally
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.shrinkHorizontally
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -58,12 +58,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -76,6 +78,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import com.animeow.app.ui.branding.behindSplash
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -97,13 +100,13 @@ import com.animeow.app.ui.components.AniMeowStandardEasing
 import com.animeow.app.ui.components.AnimeSharedTransitionState
 import com.animeow.app.ui.components.LocalAnimeSharedTransitionState
 import com.animeow.app.ui.components.LocalSharedTransitionScope
-import com.animeow.app.ui.components.StylePickerSheet
 import com.animeow.app.ui.components.animatedPressClick
 import com.animeow.app.ui.theme.LocalMotionLevel
 import com.animeow.app.ui.components.PageTransitions
 import com.animeow.app.ui.components.scaledMotionDurationMillis
 import com.animeow.app.ui.navigation.AppDestination
 import com.animeow.app.ui.navigation.FloatingNavigationBar
+import com.animeow.app.ui.navigation.navigationTabDrag
 import com.animeow.app.ui.navigation.LocalFloatingNavigationInset
 import com.animeow.app.ui.components.rememberGlassBackdrop
 import com.animeow.app.ui.components.glassBackdropSource
@@ -115,14 +118,15 @@ import androidx.compose.foundation.layout.calculateEndPadding
 import com.animeow.app.ui.community.CommunityInboxViewModel
 import com.animeow.app.ui.community.CommunityInboxScreen
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
+import com.animeow.app.ui.manual.allowsHomePrompts
 import androidx.lifecycle.repeatOnLifecycle
-import com.animeow.app.ui.legacy.LegacyNavigationBar
 import com.animeow.app.ui.navigation.CALENDAR_WATCH_DATE_ARG
+import com.animeow.app.ui.navigation.WATCH_EVENT_ARG
 import com.animeow.app.ui.navigation.calendarWatchDateRoutePattern
 import com.animeow.app.ui.screens.CalendarScreen
 import com.animeow.app.ui.screens.DiscoveryScreen
 import com.animeow.app.ui.screens.PersonalCenterScreen
-import com.animeow.app.ui.screens.ProfileScreen
 import com.animeow.app.ui.screens.SettingsScreen
 import com.animeow.app.ui.screens.TrackerScreen
 import com.animeow.app.ui.theme.AppStyle
@@ -134,7 +138,6 @@ import com.animeow.app.ui.theme.CoverTitlePosition
 import com.animeow.app.ui.theme.RatingBadgeColorStyle
 import com.animeow.app.ui.theme.DetailCardStyle
 import com.animeow.app.ui.theme.NavigationBarStyle
-import com.animeow.app.ui.theme.FrontendMode
 import com.animeow.app.ui.theme.HomeLayout
 import com.animeow.app.ui.theme.DetailLayout
 import com.animeow.app.ui.theme.MotionLevel
@@ -147,25 +150,23 @@ import com.animeow.app.ui.character.CharacterCommunityScreen
 import com.animeow.app.ui.community.CommunityScreen
 import com.animeow.app.ui.theme.CharacterLayout
 import com.animeow.app.ui.theme.CharacterImageAlignment
-import com.animeow.app.ui.cloud.CloudAccountScreen
 import com.animeow.app.ui.cloud.FeedbackPoolScreen
 import com.animeow.app.ui.maintenance.AppUpdateDialog
 import com.animeow.app.ui.maintenance.UpdateViewModel
-import com.animeow.app.ui.manual.DailyManualDialog
-import com.animeow.app.ui.manual.randomTipIndex
-import com.animeow.app.data.preferences.UserManualPreferences
+import com.animeow.app.ui.manual.dailyManualPromptPending
 import com.animeow.app.data.remote.CommunityLaunchRequest
-import com.animeow.app.ui.theme.isNavigationDestinationVisible
+import com.animeow.app.ui.navigation.mainDestinations
+import com.animeow.app.ui.navigation.launchDestination
+import com.animeow.app.ui.navigation.shouldSwitchMainPage
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import com.animeow.app.ui.navigation.*
+import com.animeow.app.ui.visual.visual
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalSharedTransitionApi::class)
 @Composable
 fun AniMeowApp(
     settings: AppearanceSettings,
-    onFrontendModeSelected: (FrontendMode) -> Unit,
-    onStyleSelected: (AppStyle) -> Unit,
     onThemeModeSelected: (ThemeMode) -> Unit,
     onPredictiveBackEnabledChanged: (Boolean) -> Unit,
     onExitBehaviorChanged: (com.animeow.app.ui.theme.ExitBehavior) -> Unit = {},
@@ -173,7 +174,6 @@ fun AniMeowApp(
     onHomeLayoutSelected: (HomeLayout) -> Unit,
     onDetailLayoutSelected: (DetailLayout) -> Unit,
     onContentDensitySelected: (ContentDensity) -> Unit,
-    onMotionLevelSelected: (MotionLevel) -> Unit,
     onFontScaleChanged: (Float) -> Unit,
     onCornerScaleChanged: (Float) -> Unit,
     onGridColumnsChanged: (Int) -> Unit,
@@ -203,7 +203,6 @@ fun AniMeowApp(
     onSwipeEndActionSelected: (SwipeAction) -> Unit,
     onAutoCompleteStatusChanged: (Boolean) -> Unit,
     onCompletionStatusSelected: (String) -> Unit,
-    onAccentColorSelected: (Long?) -> Unit,
     onNavigationOrderChanged: (List<String>) -> Unit,
     onStartDestinationSelected: (String) -> Unit,
     onCharacterLayoutSelected: (CharacterLayout) -> Unit,
@@ -234,7 +233,6 @@ fun AniMeowApp(
     val updateViewModel: UpdateViewModel = viewModel()
     val updateState by updateViewModel.state.collectAsStateWithLifecycle()
     val currentEntry by navController.currentBackStackEntryAsState()
-    val legacyMode = settings.frontendMode == FrontendMode.LEGACY
     val visibleDestinations = remember(
         settings.showDiscovery,
         settings.showCalendar,
@@ -243,9 +241,7 @@ fun AniMeowApp(
         settings.showAssistant,
         settings.navigationOrder,
     ) {
-        AppDestination.entries
-            .filter { destination -> settings.isNavigationDestinationVisible(destination.route) }
-            .sortedBy { destination -> settings.navigationOrder.indexOf(destination.route).takeIf { it >= 0 } ?: Int.MAX_VALUE }
+        settings.mainDestinations()
     }
     val mainRouteSet = remember(visibleDestinations) { visibleDestinations.map { it.route }.toSet() }
     val currentRoute = currentEntry?.destination?.route
@@ -255,10 +251,8 @@ fun AniMeowApp(
     val isMainDestination = currentDestination != null
     // Preference edits affect the next launch, not the back stack being edited now.
     val resolvedStartDestination = rememberSaveable {
-        settings.startDestination.takeIf { route -> visibleDestinations.any { it.route == route } }
-            ?: AppDestination.TRACKER.route
+        settings.launchDestination()
     }
-    var showStylePicker by rememberSaveable { mutableStateOf(false) }
     var collectionType by rememberSaveable { mutableStateOf("all") }
     val categoryContext = androidx.compose.ui.platform.LocalContext.current
     LaunchedEffect(categoryContext) { com.animeow.app.data.preferences.LibraryCategories.init(categoryContext) }
@@ -271,11 +265,8 @@ fun AniMeowApp(
     var fabOffsetY by rememberSaveable { mutableFloatStateOf(0f) }
     var predictiveBackProgress by remember { mutableFloatStateOf(0f) }
     var predictiveBackDirection by remember { mutableFloatStateOf(1f) }
-    var showDailyManual by remember { mutableStateOf(false) }
-    var dailyTipIndex by remember { mutableIntStateOf(0) }
     var showExitDialog by remember { mutableStateOf(false) }
     var doubleBackPressedAt by remember { mutableLongStateOf(0L) }
-    val userManualPreferences = remember { UserManualPreferences(navController.context) }
     val scope = rememberCoroutineScope()
     val actionFeedback = com.animeow.app.ui.components.LocalActionFeedback.current
     val inboxViewModel: CommunityInboxViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
@@ -285,8 +276,11 @@ fun AniMeowApp(
     }
     val announcements by announcementRepository.state.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
-    LaunchedEffect(isMainDestination, lifecycleOwner) {
+    val inboxVersion by com.animeow.app.data.cloud.CloudSessionSignals.sessionVersion.collectAsStateWithLifecycle()
+    LaunchedEffect(isMainDestination, lifecycleOwner, inboxVersion) {
         if (isMainDestination) lifecycleOwner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            // The first frame callback precedes drawing. Wait for the next frame before polling.
+            repeat(2) { androidx.compose.runtime.withFrameNanos { } }
             while (true) {
                 inboxViewModel.refreshSummary()
                 com.animeow.app.util.runCatchingCancellable { announcementRepository.refresh() }
@@ -298,12 +292,33 @@ fun AniMeowApp(
     val chromeAnimationDuration = scaledMotionDurationMillis(220, settings.motionLevel)
     val sharedTransitionState = remember { AnimeSharedTransitionState() }
 
-    fun isSharedDetailTransition(fromRoute: String?, toRoute: String?, animeId: Long?): Boolean {
-        if (!motionEnabled || settings.motionLevel != MotionLevel.FULL || legacyMode) return false
+    fun isSharedAnimeTransition(fromRoute: String?, toRoute: String?, animeId: Long?): Boolean {
         if (toRoute != DETAIL_ROUTE) return false
         val fromSupportsShared = fromRoute == AppDestination.TRACKER.route ||
-            fromRoute?.startsWith(GLOBAL_SEARCH_ROUTE) == true
+            fromRoute?.startsWith(GLOBAL_SEARCH_ROUTE) == true ||
+            fromRoute == SERIES_DETAIL_ROUTE ||
+            fromRoute == SERIES_SHELF_ROUTE
         return fromSupportsShared && sharedTransitionState.hasActiveOrigin(animeId)
+    }
+
+    fun isSharedSeriesTransition(fromRoute: String?, toRoute: String?, seriesId: Long?): Boolean {
+        if (toRoute != SERIES_DETAIL_ROUTE) return false
+        val fromSupportsShared = fromRoute == AppDestination.TRACKER.route ||
+            fromRoute == SERIES_SHELF_ROUTE
+        return fromSupportsShared && sharedTransitionState.hasActiveSeriesOrigin(seriesId)
+    }
+
+    fun isSharedDetailTransition(
+        from: androidx.navigation.NavBackStackEntry,
+        to: androidx.navigation.NavBackStackEntry,
+    ): Boolean {
+        if (!motionEnabled || settings.motionLevel != MotionLevel.FULL) return false
+        val fromRoute = from.destination.route
+        val toRoute = to.destination.route
+        val animeId = to.arguments?.getLong("animeId")
+        val seriesId = to.arguments?.getLong("seriesId")
+        return isSharedAnimeTransition(fromRoute, toRoute, animeId) ||
+            isSharedSeriesTransition(fromRoute, toRoute, seriesId)
     }
 
     fun mainRouteDirection(fromRoute: String?, toRoute: String?): Int? {
@@ -382,6 +397,7 @@ fun AniMeowApp(
                 navController.navigate(route) { launchSingleTop = true }
             }
             "series" -> {
+                cmd.seriesId?.let { sharedTransitionState.clearSeriesOrigin(it) }
                 val route = cmd.seriesId?.let { "series/$it" } ?: SERIES_SHELF_ROUTE
                 navController.navigate(route) { launchSingleTop = true }
             }
@@ -420,25 +436,23 @@ fun AniMeowApp(
         }
     }
 
-    LaunchedEffect(Unit) {
-        if (userManualPreferences.shouldShowToday()) {
-            dailyTipIndex = randomTipIndex()
-            showDailyManual = true
-            userManualPreferences.markShownToday()
-        }
-    }
-
     BoxWithConstraints {
-        val useNavigationRail = maxWidth >= 840.dp && !legacyMode
+        val useNavigationRail = maxWidth >= 840.dp
         val navigationBackdrop = rememberGlassBackdrop()
-        var floatingBarHeightPx by remember { mutableIntStateOf(0) }
+        var bottomBarHeightPx by remember { mutableIntStateOf(0) }
         val floatingBarStyle = !useNavigationRail && settings.activeNavigationBarStyle.isFloating
         val floatingNavigation = isMainDestination && floatingBarStyle
         val navigationImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-        val floatingInset = with(LocalDensity.current) { if (floatingBarStyle && !navigationImeVisible) floatingBarHeightPx.toDp() else 0.dp }
+        val floatingInset = with(LocalDensity.current) { if (floatingBarStyle && !navigationImeVisible) bottomBarHeightPx.toDp() else 0.dp }
         val density = LocalDensity.current.density
         val minFabOffsetX = -(maxWidth.value - 72f).coerceAtLeast(0f)
-        val minFabOffsetY = -(maxHeight.value - 180f).coerceAtLeast(72f)
+        val topSafe = WindowInsets.statusBars.getTop(LocalDensity.current) / density
+        val barHeight = if (useNavigationRail || navigationImeVisible) 0f else bottomBarHeightPx / density
+        val minFabOffsetY = -(maxHeight.value - topSafe - barHeight - 72f).coerceAtLeast(0f)
+        LaunchedEffect(minFabOffsetX, minFabOffsetY) {
+            fabOffsetX = fabOffsetX.coerceIn(minFabOffsetX, 0f)
+            fabOffsetY = fabOffsetY.coerceIn(minFabOffsetY, 0f)
+        }
         val chromeContainerColor = when (settings.appStyle) {
             AppStyle.MIUIX -> MaterialTheme.colorScheme.background
             AppStyle.ANIME_DYNAMIC -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.32f)
@@ -477,9 +491,12 @@ fun AniMeowApp(
             else -> !canPreviewTracker
         }
         val context = androidx.compose.ui.platform.LocalContext.current
-        val wallpaperAssetStore = remember(context) { com.animeow.app.data.background.WallpaperAssetStore(context) }
-        val wallpaperFile = remember(settings.backgroundImagePath) { wallpaperAssetStore.resolve(settings.backgroundImagePath) }
-        val hasCustomWallpaper = wallpaperFile != null && wallpaperFile.exists()
+        val wallpaperFile = remember(context, settings.backgroundImagePath) {
+            settings.backgroundImagePath?.takeIf(String::isNotBlank)?.let {
+                com.animeow.app.data.background.WallpaperAssetStore(context).resolve(it)
+            }
+        }
+        val hasCustomWallpaper = wallpaperFile != null && settings.backgroundImageOpacity > 0f && settings.backgroundDimOverlay < 1f
         val rootScaffoldContainerColor = if (hasCustomWallpaper) {
             MaterialTheme.colorScheme.background.copy(alpha = settings.backgroundDimOverlay.coerceIn(0f, 1f))
         } else {
@@ -498,16 +515,110 @@ fun AniMeowApp(
                 transparentPages = hasCustomWallpaper,
             )
         }
-    Box(modifier = Modifier.fillMaxSize()) {
+    com.animeow.app.ui.visual.VisualHost { visual ->
+    val activeSettings = visual.draft?.appearance ?: settings
+    val trackerPreferences = remember(context) { com.animeow.app.data.preferences.TrackerPreferences(context) }
+    val persistedTracker by trackerPreferences.settings.collectAsStateWithLifecycle(initialValue = com.animeow.app.data.preferences.TrackerSettings())
+    val activeTracker = visual.draft?.tracker ?: persistedTracker
+    val globalStyles = remember(activeTracker.visualStyles) { com.animeow.app.data.preferences.CardStyles.decode(activeTracker.visualStyles) }
+    val globalPositions = remember(activeTracker.visualOffsets, activeSettings.homeLayout) {
+        com.animeow.app.ui.visual.Positions(activeSettings.homeLayout.storageKey, activeTracker.visualOffsets)
+    }
+    val activeDestinations = remember(
+        activeSettings.showDiscovery,
+        activeSettings.showCalendar,
+        activeSettings.showCommunity,
+        activeSettings.showStatistics,
+        activeSettings.showAssistant,
+        activeSettings.navigationOrder,
+    ) {
+        activeSettings.mainDestinations()
+    }
+    val activeFloatingBarStyle = !useNavigationRail && activeSettings.activeNavigationBarStyle.isFloating
+    val activeFloatingNavigation = isMainDestination && activeFloatingBarStyle
+    val activeFloatingInset = with(LocalDensity.current) { if (activeFloatingBarStyle && !navigationImeVisible) bottomBarHeightPx.toDp() else 0.dp }
+    LaunchedEffect(currentRoute, collectionType, isMainDestination, visual.history) {
+        if (visual.history != null) {
+            visual.page = com.animeow.app.ui.visual.resolveVisualPage(currentRoute, collectionType)
+            visual.collectionTab = collectionType
+            visual.hasNavBar = isMainDestination
+        }
+    }
+    DisposableEffect(visual) {
+        visual.onSelectCollectionTab = { tab ->
+            collectionType = tab
+            if (navController.currentBackStackEntry?.destination?.route != AppDestination.TRACKER.route) {
+                navController.navigateForVisualEditor(AppDestination.TRACKER.route, isMainDestination = true)
+            }
+        }
+        visual.onNavigatePage = { targetPage ->
+            when (targetPage) {
+                com.animeow.app.ui.visual.VisualPage.TRACKER -> {
+                    if (collectionType == "game" || collectionType == "audio") collectionType = "all"
+                    navController.navigateForVisualEditor(AppDestination.TRACKER.route, isMainDestination = true)
+                }
+                com.animeow.app.ui.visual.VisualPage.GAME -> {
+                    collectionType = "game"
+                    navController.navigateForVisualEditor(AppDestination.TRACKER.route, isMainDestination = true)
+                }
+                com.animeow.app.ui.visual.VisualPage.AUDIO -> {
+                    collectionType = "audio"
+                    navController.navigateForVisualEditor(AppDestination.TRACKER.route, isMainDestination = true)
+                }
+                com.animeow.app.ui.visual.VisualPage.SERIES_SHELF -> {
+                    navController.navigateForVisualEditor(SERIES_SHELF_ROUTE, isMainDestination = false)
+                }
+                com.animeow.app.ui.visual.VisualPage.DISCOVERY -> {
+                    navController.navigateForVisualEditor(AppDestination.DISCOVERY.pageRoute, isMainDestination = false)
+                }
+                com.animeow.app.ui.visual.VisualPage.CALENDAR -> {
+                    navController.navigateForVisualEditor(AppDestination.CALENDAR.route, isMainDestination = true)
+                }
+                com.animeow.app.ui.visual.VisualPage.STATISTICS -> {
+                    navController.navigateForVisualEditor(AppDestination.STATISTICS.pageRoute, isMainDestination = false)
+                }
+                com.animeow.app.ui.visual.VisualPage.CHARACTER -> {
+                    navController.navigateForVisualEditor(CHARACTERS_ROUTE, isMainDestination = false)
+                }
+                com.animeow.app.ui.visual.VisualPage.COMMUNITY -> {
+                    navController.navigateForVisualEditor(AppDestination.COMMUNITY.pageRoute, isMainDestination = false)
+                }
+                com.animeow.app.ui.visual.VisualPage.PROFILE -> {
+                    navController.navigateForVisualEditor(AppDestination.PROFILE.route, isMainDestination = true)
+                }
+                else -> Unit
+            }
+        }
+        onDispose {
+            visual.onNavigatePage = null
+            visual.onSelectCollectionTab = null
+        }
+    }
+    Box(modifier = Modifier.fillMaxSize().behindSplash(!startupReady)) {
         if (hasCustomWallpaper) {
             com.animeow.app.ui.components.WallpaperLayer(
                 imageFile = wallpaperFile,
-                scaleMode = settings.backgroundScaleMode,
-                opacity = settings.backgroundImageOpacity,
-                blurDp = settings.backgroundImageBlur,
+                scaleMode = activeSettings.backgroundScaleMode,
+                opacity = activeSettings.backgroundImageOpacity,
+                blurDp = activeSettings.backgroundImageBlur,
             )
         }
         var trackerSelectionMode by remember { mutableStateOf(false) }
+        val promptBlocked = showExitDialog || quickAddPending ||
+            pendingCommunityRequest != null || pendingAnimeId != null || pendingShortcut != null ||
+            pendingBangumiOAuth != null || pendingReviewRequest || pendingLibraryRequest ||
+            pendingAnnouncementRequest || updateState.dialog != null
+        val promptsAllowed = startupReady && isMainDestination && !promptBlocked &&
+            currentEntry?.lifecycle?.currentStateAsState()?.value == androidx.lifecycle.Lifecycle.State.RESUMED &&
+            visual.allowsHomePrompts(trackerSelectionMode, navigationImeVisible)
+        val deferPromotion = dailyManualPromptPending(eligible = promptsAllowed) { title ->
+            navController.navigate("$USER_MANUAL_ROUTE?query=${Uri.encode(title)}") { launchSingleTop = true }
+        }
+        com.animeow.app.ui.promotion.PromotionPrompt(
+            onSupportRequested = { navController.navigate(SUPPORT_ROUTE) },
+            eligible = promptsAllowed,
+            blocked = deferPromotion,
+        )
         Scaffold(
             modifier = Modifier.graphicsLayer {
                 val progress = predictiveBackProgress.coerceIn(0f, 1f)
@@ -523,80 +634,79 @@ fun AniMeowApp(
             // stacking a second status-bar gap above nested top app bars.
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {},
+        // Keep the navigation footprint stable during the transition. Animating its
+        // measured size would relayout the destination and its lazy grid on every frame.
         bottomBar = {
             val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
             AnimatedVisibility(
                 visible = isMainDestination && !useNavigationRail && !imeVisible,
                 enter = if (!motionEnabled) EnterTransition.None else
                     fadeIn(tween(chromeAnimationDuration, easing = AniMeowEnterEasing)) +
-                        expandVertically(
+                        scaleIn(
                             animationSpec = tween(chromeAnimationDuration, easing = AniMeowEnterEasing),
-                            expandFrom = Alignment.Bottom,
+                            initialScale = if (settings.motionLevel == MotionLevel.FULL) 0.96f else 1f,
                         ),
                 exit = if (!motionEnabled) ExitTransition.None else
                     fadeOut(tween(chromeAnimationDuration, easing = AniMeowExitEasing)) +
-                        shrinkVertically(
+                        scaleOut(
                             animationSpec = tween(chromeAnimationDuration, easing = AniMeowExitEasing),
-                            shrinkTowards = Alignment.Bottom,
+                            targetScale = if (settings.motionLevel == MotionLevel.FULL) 0.96f else 1f,
                         ),
             ) {
-                if (legacyMode && !settings.activeNavigationBarStyle.isFloating) {
-                    LegacyNavigationBar(
-                        destinations = visibleDestinations,
-                        current = currentDestination,
-                        onSelected = navigateToMainDestination,
-                        labelMode = settings.navigationLabelMode,
-                    )
-                } else {
-                    val floating = settings.activeNavigationBarStyle.isFloating
-                    val barContent: @Composable () -> Unit = {
-                        NavigationBar(
-                            containerColor = if (floating) Color.Transparent else chromeContainerColor,
-                            tonalElevation = if (floating) 0.dp else 3.dp,
-                            windowInsets = if (floating) WindowInsets(0, 0, 0, 0) else NavigationBarDefaults.windowInsets,
-                        ) {
-                            visibleDestinations.forEach { destination ->
-                                val selected = currentDestination == destination
-                                val iconScale by animateFloatAsState(
-                                    targetValue = if (selected && motionEnabled) 1.08f else 1f,
-                                    animationSpec = tween(
-                                        durationMillis = chromeAnimationDuration,
-                                        easing = AniMeowStandardEasing,
-                                    ),
-                                    label = "${destination.route}_navigation_icon_scale",
-                                )
-                                NavigationBarItem(
-                                    selected = selected,
-                                    colors = com.animeow.app.ui.navigation.navigationAccentColors(),
-                                    onClick = {
-                                        navigateToMainDestination(destination)
-                                    },
-                                    icon = {
-                                        Icon(
-                                            icon = if (selected) {
-                                                destination.selectedIcon
-                                            } else {
-                                                destination.icon
-                                            },
-                                            contentDescription = destination.label,
-                                            modifier = Modifier.graphicsLayer {
-                                                scaleX = iconScale
-                                                scaleY = iconScale
-                                            },
-                                        )
-                                    },
-                                    label = if (settings.navigationLabelMode == com.animeow.app.ui.theme.NavigationLabelMode.ICONS_ONLY) null else { { Text(destination.label) } },
-                                    alwaysShowLabel = settings.navigationLabelMode == com.animeow.app.ui.theme.NavigationLabelMode.ALWAYS,
-                                )
-                            }
+                Box(Modifier.onSizeChanged { bottomBarHeightPx = it.height }.visual(com.animeow.app.ui.visual.Part.NAV_BAR)) {
+                val floating = activeSettings.activeNavigationBarStyle.isFloating
+                val barContent: @Composable () -> Unit = {
+                    NavigationBar(
+                        modifier = Modifier.navigationTabDrag(
+                            activeDestinations, currentDestination, navigateToMainDestination,
+                            insets = NavigationBarDefaults.windowInsets,
+                        ),
+                        containerColor = if (floating) Color.Transparent else chromeContainerColor,
+                        tonalElevation = if (floating) 0.dp else 3.dp,
+                        windowInsets = if (floating) WindowInsets(0, 0, 0, 0) else NavigationBarDefaults.windowInsets,
+                    ) {
+                        activeDestinations.forEach { destination ->
+                            val selected = currentDestination == destination
+                            val iconScale by animateFloatAsState(
+                                targetValue = if (selected && motionEnabled) 1.08f else 1f,
+                                animationSpec = tween(
+                                    durationMillis = chromeAnimationDuration,
+                                    easing = AniMeowStandardEasing,
+                                ),
+                                label = "${destination.route}_navigation_icon_scale",
+                            )
+                            NavigationBarItem(
+                                selected = selected,
+                                colors = com.animeow.app.ui.navigation.navigationAccentColors(),
+                                onClick = {
+                                    navigateToMainDestination(destination)
+                                },
+                                icon = {
+                                    Icon(
+                                        icon = if (selected) {
+                                            destination.selectedIcon
+                                        } else {
+                                            destination.icon
+                                        },
+                                        contentDescription = destination.label,
+                                        modifier = Modifier.graphicsLayer {
+                                            scaleX = iconScale
+                                            scaleY = iconScale
+                                        },
+                                    )
+                                },
+                                label = if (activeSettings.navigationLabelMode == com.animeow.app.ui.theme.NavigationLabelMode.ICONS_ONLY) null else { { Text(destination.label) } },
+                                alwaysShowLabel = activeSettings.navigationLabelMode == com.animeow.app.ui.theme.NavigationLabelMode.ALWAYS,
+                            )
                         }
                     }
-                    if (floating) {
-                        FloatingNavigationBar(settings, visibleDestinations, currentDestination, navigateToMainDestination,
-                            modifier = Modifier.onSizeChanged { floatingBarHeightPx = it.height }, backdrop = navigationBackdrop)
-                    } else {
-                        barContent()
-                    }
+                }
+                if (floating) {
+                    FloatingNavigationBar(activeSettings, activeDestinations, currentDestination, navigateToMainDestination,
+                        backdrop = navigationBackdrop)
+                } else {
+                    barContent()
+                }
                 }
             }
         },
@@ -644,7 +754,7 @@ fun AniMeowApp(
         val direction = LocalLayoutDirection.current
         val pagePadding = PaddingValues(
             start = innerPadding.calculateStartPadding(direction), top = innerPadding.calculateTopPadding(),
-            end = innerPadding.calculateEndPadding(direction), bottom = if (floatingBarStyle) 0.dp else innerPadding.calculateBottomPadding(),
+            end = innerPadding.calculateEndPadding(direction), bottom = if (activeFloatingBarStyle) 0.dp else innerPadding.calculateBottomPadding(),
         )
         val appBackNavigation = remember {
             AppBackNavigation(
@@ -682,19 +792,30 @@ fun AniMeowApp(
                     animationSpec = tween(if (motionEnabled) 160 else 0)) { value, _ -> predictiveBackProgress = value }
             },
         )
+        val baseDensity = LocalDensity.current
         CompositionLocalProvider(
-            LocalFloatingNavigationInset provides floatingInset,
+            LocalDensity provides androidx.compose.ui.unit.Density(
+                density = baseDensity.density,
+                fontScale = baseDensity.fontScale * (activeSettings.fontScale / settings.fontScale.coerceAtLeast(0.5f)),
+            ),
+            LocalFloatingNavigationInset provides activeFloatingInset,
+            com.animeow.app.ui.agent.LocalAgentPageColors provides
+                com.animeow.app.ui.agent.AgentPageColors(childScaffoldContainerColor, chromeContainerColor),
             LocalAnimeSharedTransitionState provides sharedTransitionState,
             LocalAppBackNavigation provides appBackNavigation,
-            com.animeow.app.ui.theme.LocalContentDensity provides (settings.pageDensities[currentRoute?.substringBefore('/')?.substringBefore('?')] ?: settings.contentDensity)) {
+            com.animeow.app.ui.visual.LocalFieldStyles provides globalStyles,
+            com.animeow.app.ui.visual.LocalPositions provides globalPositions,
+            LocalContentDensity provides activeSettings.contentDensity,
+            LocalPageDensities provides rememberPageDensities(activeSettings),
+        ) {
         Row(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(pagePadding)
                 .consumeWindowInsets(pagePadding)
-                .glassBackdropSource(navigationBackdrop, floatingNavigation && settings.activeNavigationBarStyle == NavigationBarStyle.LIQUID_GLASS)
+                .glassBackdropSource(navigationBackdrop, activeFloatingNavigation && activeSettings.activeNavigationBarStyle == NavigationBarStyle.LIQUID_GLASS)
                 .mainNavigationSwipe(
-                    enabled = isMainDestination && !useNavigationRail,
+                    enabled = isMainDestination && !useNavigationRail && !navigationImeVisible && visual.history == null && !showExitDialog,
                     onSwipeLeft = { navigateRelativeDestination(1) },
                     onSwipeRight = { navigateRelativeDestination(-1) },
                 ),
@@ -703,19 +824,19 @@ fun AniMeowApp(
                 visible = isMainDestination && useNavigationRail,
                 enter = if (!motionEnabled) EnterTransition.None else
                     fadeIn(tween(chromeAnimationDuration, easing = AniMeowEnterEasing)) +
-                        expandHorizontally(
+                        scaleIn(
                             animationSpec = tween(chromeAnimationDuration, easing = AniMeowEnterEasing),
-                            expandFrom = Alignment.Start,
+                            initialScale = if (settings.motionLevel == MotionLevel.FULL) 0.96f else 1f,
                         ),
                 exit = if (!motionEnabled) ExitTransition.None else
                     fadeOut(tween(chromeAnimationDuration, easing = AniMeowExitEasing)) +
-                        shrinkHorizontally(
+                        scaleOut(
                             animationSpec = tween(chromeAnimationDuration, easing = AniMeowExitEasing),
-                            shrinkTowards = Alignment.Start,
+                            targetScale = if (settings.motionLevel == MotionLevel.FULL) 0.96f else 1f,
                         ),
             ) {
                 NavigationRail(containerColor = chromeContainerColor) {
-                    visibleDestinations.forEach { destination ->
+                    activeDestinations.forEach { destination ->
                         val selected = currentDestination == destination
                         val iconScale by animateFloatAsState(
                             targetValue = if (selected && motionEnabled) 1.08f else 1f,
@@ -752,8 +873,7 @@ fun AniMeowApp(
             startDestination = resolvedStartDestination,
             modifier = Modifier.fillMaxSize(),
             enterTransition = {
-                val targetId = targetState.arguments?.getLong("animeId")
-                if (isSharedDetailTransition(initialState.destination.route, targetState.destination.route, targetId)) {
+                if (isSharedDetailTransition(initialState, targetState)) {
                     fadeIn(tween(280, easing = AniMeowEnterEasing))
                 } else {
                     val direction = mainRouteDirection(initialState.destination.route, targetState.destination.route)
@@ -761,8 +881,7 @@ fun AniMeowApp(
                 }
             },
             exitTransition = {
-                val targetId = targetState.arguments?.getLong("animeId")
-                if (isSharedDetailTransition(initialState.destination.route, targetState.destination.route, targetId)) {
+                if (isSharedDetailTransition(initialState, targetState)) {
                     fadeOut(tween(200, easing = AniMeowExitEasing))
                 } else {
                     val direction = mainRouteDirection(initialState.destination.route, targetState.destination.route)
@@ -770,8 +889,7 @@ fun AniMeowApp(
                 }
             },
             popEnterTransition = {
-                val initialId = initialState.arguments?.getLong("animeId")
-                if (isSharedDetailTransition(targetState.destination.route, initialState.destination.route, initialId)) {
+                if (isSharedDetailTransition(targetState, initialState)) {
                     fadeIn(tween(260, easing = AniMeowEnterEasing))
                 } else {
                     val direction = mainRouteDirection(initialState.destination.route, targetState.destination.route)
@@ -779,8 +897,7 @@ fun AniMeowApp(
                 }
             },
             popExitTransition = {
-                val initialId = initialState.arguments?.getLong("animeId")
-                if (isSharedDetailTransition(targetState.destination.route, initialState.destination.route, initialId)) {
+                if (isSharedDetailTransition(targetState, initialState)) {
                     fadeOut(tween(220, easing = AniMeowExitEasing))
                 } else {
                     val direction = mainRouteDirection(initialState.destination.route, targetState.destination.route)
@@ -792,19 +909,8 @@ fun AniMeowApp(
                 val pageActions = rememberPageActions(entry)
                 LaunchedEffect(collectionType) { pageActions.discardOtherCollections(collectionType) }
                 Scaffold(
-                    topBar = {
-                        if (legacyMode) com.animeow.app.ui.legacy.ClassicTopAppBar("收藏", "动画 · 书籍 · 游戏") {
-                            if (settings.showAgentEntryInHome) {
-                                com.animeow.app.ui.agent.AgentHomeEntry(agentApp.agentRunManager) {
-                                    navController.navigate(AGENT_CHAT_ROUTE)
-                                }
-                            }
-                            IconButton(onClick = { when (collectionType) { "game" -> navController.requestPageAction(PageAction.SEARCH_GAME); "audio" -> navController.requestPageAction(PageAction.SEARCH_AUDIO); else -> navController.navigate(GLOBAL_SEARCH_ROUTE) } }) { Icon(AppIcons.Search, when (collectionType) { "game" -> "搜索游戏"; "audio" -> "查找音声"; else -> "全局搜索" }) }
-                            if (collectionType != "audio") IconButton(onClick = { if (collectionType == "game") navController.requestPageAction(PageAction.CUSTOMIZE_GAME) else navController.requestPageAction(PageAction.CUSTOMIZE_TRACKER) }) { Icon(AppIcons.Tune, if (collectionType == "game") "游戏显示设置" else "定制收藏页") }
-                        }
-                    },
                     containerColor = childScaffoldContainerColor,
-                    contentWindowInsets = if (legacyMode) WindowInsets(0, 0, 0, 0) else WindowInsets.statusBars,
+                    contentWindowInsets = WindowInsets.statusBars,
                 ) { padding ->
                     Column(Modifier.padding(padding).fillMaxSize()) {
                         Row(
@@ -814,9 +920,9 @@ fun AniMeowApp(
                             Box(modifier = Modifier.weight(1f)) {
                                 com.animeow.app.ui.games.CollectionTypeTabs(collectionType, { collectionType = it }, visibleCategories)
                             }
-                            if (!legacyMode && settings.showAgentEntryInHome) {
+                            if (settings.showAgentEntryInHome) {
                                 com.animeow.app.ui.agent.AgentHomeEntry(
-                                    runManager = agentApp.agentRunManager,
+                                    busy = agentApp.agentBusy,
                                     modifier = Modifier.padding(end = 8.dp),
                                     onClick = { navController.navigate(AGENT_CHAT_ROUTE) },
                                 )
@@ -838,99 +944,87 @@ fun AniMeowApp(
                             modifier = Modifier.weight(1f).fillMaxWidth().clipToBounds(),
                             label = "collection_type_content",
                         ) { targetType ->
-                            collectionStates.SaveableStateProvider(targetType) {
-                                if (targetType == "game") {
-                                    com.animeow.app.ui.games.GameScreen(
-                                        settings,
-                                        Modifier.fillMaxSize(),
+                            val densityKey = com.animeow.app.ui.visual.resolveDensityKey(AppDestination.TRACKER.route, targetType)
+                            CompositionLocalProvider(LocalContentDensity provides activeSettings.densityFor(densityKey.orEmpty())) {
+                                collectionStates.SaveableStateProvider(targetType) {
+                                    if (targetType == "game") {
+                                        com.animeow.app.ui.games.GameScreen(
+                                            activeSettings,
+                                            Modifier.fillMaxSize(),
+                                            pageActions = pageActions,
+                                            onSelectionModeChanged = { trackerSelectionMode = it },
+                                            onSeriesOpen = { seriesId ->
+                                                sharedTransitionState.clearSeriesOrigin(seriesId)
+                                                navController.navigate("series/$seriesId")
+                                            },
+                                        )
+                                    } else if (targetType == "audio") {
+                                        com.animeow.app.ui.audio.AudioWorkScreen(
+                                            Modifier.fillMaxSize(),
+                                            pageActions = pageActions,
+                                            onSeriesOpen = { seriesId ->
+                                                sharedTransitionState.clearSeriesOrigin(seriesId)
+                                                navController.navigate("series/$seriesId")
+                                            },
+                                        )
+                                    } else TrackerScreen(
+                                        modifier = Modifier.fillMaxSize(),
+                                        collectionSubjectType = targetType,
+                                        settings = activeSettings,
                                         pageActions = pageActions,
+                                        onGlobalSearchRequested = { navController.navigate(if (targetType == "live_action") LIVE_SEARCH_ROUTE else GLOBAL_SEARCH_ROUTE) },
                                         onSelectionModeChanged = { trackerSelectionMode = it },
-                                        onSeriesOpen = { seriesId -> navController.navigate("series/$seriesId") },
+                                        onAddAnime = { navController.navigate(when (targetType) {
+                                            "live_action" -> LIVE_EDITOR_ROUTE
+                                            "book" -> BOOK_EDITOR_ROUTE
+                                            else -> EDITOR_ROUTE
+                                        }) },
+                                        onDiscoveryRequested = { navController.navigate(AppDestination.DISCOVERY.pageRoute) },
+                                        onImportRequested = { navController.navigate(PROFILE_TOOLS_ROUTE) },
+                                        onFollowListRequested = { navController.navigate(FOLLOW_LIST_ROUTE) },
+                                        onAnimeClick = { animeId -> navController.navigate("anime/$animeId") },
+                                        onSeriesClick = { seriesId -> navController.navigate("series/$seriesId") },
+                                        onHomeLayoutSelected = onHomeLayoutSelected,
+                                        onDetailLayoutSelected = onDetailLayoutSelected,
+                                        onContentDensitySelected = onContentDensitySelected,
+                                        onFontScaleChanged = onFontScaleChanged,
+                                        onCornerScaleChanged = onCornerScaleChanged,
+                                        onGridColumnsChanged = onGridColumnsChanged,
+                                        onCoverAspectRatioSelected = onCoverAspectRatioSelected,
+                                        onCoverTitlePositionSelected = onCoverTitlePositionSelected,
+                                        onShowTitleChanged = onShowTitleChanged,
+                                        onShowStatusChanged = onShowStatusChanged,
+                                        onShowRatingChanged = onShowRatingChanged,
+                                        onShowProgressChanged = onShowProgressChanged,
+                                        onCardInfoOrderChanged = onCardInfoOrderChanged,
+                                        onRatingBadgeColorStyleSelected = onRatingBadgeColorStyleSelected,
+                                        onRatingBadgeCustomColorSelected = onRatingBadgeCustomColorSelected,
+                                        onCardSwipeActionsEnabledChanged = onCardSwipeActionsEnabledChanged,
+                                        onSwipeStartActionSelected = onSwipeStartActionSelected,
+                                        onSwipeEndActionSelected = onSwipeEndActionSelected,
+                                        onAnimeEdit = { animeId -> navController.navigate("anime/edit?animeId=$animeId") },
+                                        onAutoCompleteStatusChanged = onAutoCompleteStatusChanged,
+                                        onCompletionStatusSelected = onCompletionStatusSelected,
                                     )
-                                } else if (targetType == "audio") {
-                                    com.animeow.app.ui.audio.AudioWorkScreen(
-                                        Modifier.fillMaxSize(),
-                                        pageActions = pageActions,
-                                        onSeriesOpen = { seriesId -> navController.navigate("series/$seriesId") },
-                                    )
-                                } else TrackerScreen(
-                                    modifier = Modifier.fillMaxSize(),
-                                    collectionSubjectType = targetType,
-                                    settings = settings,
-                                    pageActions = pageActions,
-                                    onGlobalSearchRequested = { navController.navigate(GLOBAL_SEARCH_ROUTE) },
-                                    onSelectionModeChanged = { trackerSelectionMode = it },
-                                    onAddAnime = { navController.navigate(EDITOR_ROUTE) },
-                                    onDiscoveryRequested = { navController.navigate(AppDestination.DISCOVERY.pageRoute) },
-                                    onImportRequested = { navController.navigate(PROFILE_TOOLS_ROUTE) },
-                                    onAnimeClick = { animeId -> navController.navigate("anime/$animeId") },
-                                    onSeriesClick = { seriesId -> navController.navigate("series/$seriesId") },
-                                    onHomeLayoutSelected = onHomeLayoutSelected,
-                                    onDetailLayoutSelected = onDetailLayoutSelected,
-                                    onContentDensitySelected = onContentDensitySelected,
-                                    onMotionLevelSelected = onMotionLevelSelected,
-                                    onFontScaleChanged = onFontScaleChanged,
-                                    onCornerScaleChanged = onCornerScaleChanged,
-                                    onGridColumnsChanged = onGridColumnsChanged,
-                                    onCoverAspectRatioSelected = onCoverAspectRatioSelected,
-                                    onCoverTitlePositionSelected = onCoverTitlePositionSelected,
-                                    onShowTitleChanged = onShowTitleChanged,
-                                    onShowStatusChanged = onShowStatusChanged,
-                                    onShowRatingChanged = onShowRatingChanged,
-                                    onShowProgressChanged = onShowProgressChanged,
-                                    onCardInfoOrderChanged = onCardInfoOrderChanged,
-                                    onRatingBadgeColorStyleSelected = onRatingBadgeColorStyleSelected,
-                                    onRatingBadgeCustomColorSelected = onRatingBadgeCustomColorSelected,
-                                    onCardSwipeActionsEnabledChanged = onCardSwipeActionsEnabledChanged,
-                                    onSwipeStartActionSelected = onSwipeStartActionSelected,
-                                    onSwipeEndActionSelected = onSwipeEndActionSelected,
-                                    onAnimeEdit = { animeId -> navController.navigate("anime/edit?animeId=$animeId") },
-                                    onAutoCompleteStatusChanged = onAutoCompleteStatusChanged,
-                                    onCompletionStatusSelected = onCompletionStatusSelected,
-                                )
+                                }
                             }
                         }
                     }
                 }
-                com.animeow.app.ui.tracker.QuickAddHost(pageActions) { navController.navigate(it) }
+                com.animeow.app.ui.tracker.QuickAddHost(pageActions, collectionType) { navController.navigate(it) }
             }
             listOf(AppDestination.DISCOVERY.route, AppDestination.DISCOVERY.pageRoute).forEach { route ->
             composable(route) { entry ->
                 val pageActions = rememberPageActions(entry)
                 val showBack = route == AppDestination.DISCOVERY.pageRoute
                 Scaffold(
-                    topBar = {
-                        if (legacyMode && !showBack) com.animeow.app.ui.legacy.ClassicTopAppBar("发现", "新番 · 榜单 · 作品探索") {
-                            IconButton(onClick = { navController.navigate(GLOBAL_SEARCH_ROUTE) }) { Icon(AppIcons.Search, "全局搜索") }
-                            IconButton(onClick = { navController.requestPageAction(PageAction.CUSTOMIZE_DISCOVERY) }) { Icon(AppIcons.Tune, "定制发现页") }
-                        } else if (legacyMode) TopAppBar(
-                            title = { Text("发现") },
-                            navigationIcon = {
-                                if (showBack) IconButton(onClick = { navController.navigateUp() }) {
-                                    Icon(AppIcons.Back, "返回")
-                                }
-                            },
-                            actions = {
-                                IconButton(onClick = { navController.navigate(GLOBAL_SEARCH_ROUTE) }) {
-                                    Icon(AppIcons.Search, contentDescription = "全局搜索")
-                                }
-                                IconButton(onClick = { navController.requestPageAction(PageAction.CUSTOMIZE_DISCOVERY) }) {
-                                    Icon(AppIcons.Tune, contentDescription = "定制发现页")
-                                }
-                            },
-                            colors = TopAppBarDefaults.topAppBarColors(
-                                containerColor = chromeContainerColor,
-                                scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                            ),
-                        )
-                    },
                     containerColor = childScaffoldContainerColor,
-                    contentWindowInsets = if (legacyMode) WindowInsets(0, 0, 0, 0) else WindowInsets.statusBars,
+                    contentWindowInsets = WindowInsets.statusBars,
                 ) { padding ->
                         DiscoveryScreen(
                             modifier = Modifier.padding(padding),
                             pageActions = pageActions,
-                            onBackRequested = if (showBack && !legacyMode) ({ navController.navigateUp(); Unit }) else null,
+                            onBackRequested = if (showBack) ({ navController.navigateUp(); Unit }) else null,
                             onGlobalSearchRequested = { navController.navigate(GLOBAL_SEARCH_ROUTE) },
                             onAnimeImported = { animeId -> navController.navigate("anime/$animeId") },
                             onImageSearchRequested = { navController.navigate(IMAGE_SEARCH_ROUTE) },
@@ -942,9 +1036,7 @@ fun AniMeowApp(
             listOf(AppDestination.CALENDAR.route, calendarWatchDateRoutePattern).forEach { route ->
             composable(
                 route,
-                arguments = if (route == calendarWatchDateRoutePattern) listOf(
-                    androidx.navigation.navArgument(CALENDAR_WATCH_DATE_ARG) { type = androidx.navigation.NavType.StringType },
-                ) else emptyList(),
+                arguments = if (route == calendarWatchDateRoutePattern) com.animeow.app.ui.navigation.calendarWatchArguments else emptyList(),
             ) { entry ->
                 val initialWatchDate = entry.arguments?.getString(CALENDAR_WATCH_DATE_ARG)?.let { value ->
                     runCatching { java.time.LocalDate.parse(value) }.getOrNull()
@@ -952,10 +1044,7 @@ fun AniMeowApp(
                 val pageActions = rememberPageActions(entry)
                 Scaffold(
                     topBar = {
-                        if (legacyMode) com.animeow.app.ui.legacy.ClassicTopAppBar("追番日历", "每周追番，一眼掌握") {
-                            IconButton(onClick = { navController.navigate(GLOBAL_SEARCH_ROUTE) }) { Icon(AppIcons.Search, "全局搜索") }
-                            IconButton(onClick = { navController.requestPageAction(PageAction.CUSTOMIZE_CALENDAR) }) { Icon(AppIcons.Tune, "定制追番日历页") }
-                        } else TopAppBar(
+                        TopAppBar(
                             title = { Text("日历") },
                             actions = {
                                 IconButton(onClick = { navController.navigate(GLOBAL_SEARCH_ROUTE) }) {
@@ -976,7 +1065,7 @@ fun AniMeowApp(
                 ) { padding ->
                         CalendarScreen(
                             modifier = Modifier.padding(padding),
-                            settings = settings,
+                            settings = activeSettings,
                             pageActions = pageActions,
                             onAnimeClick = { animeId ->
                                 sharedTransitionState.clearOrigin(animeId)
@@ -985,6 +1074,11 @@ fun AniMeowApp(
                             onEditAnime = { animeId -> navController.navigate("anime/edit?animeId=$animeId") },
                             onCalendarLayoutPresetSelected = onCalendarLayoutPresetSelected,
                             initialWatchDate = initialWatchDate,
+                            initialEventId = entry.arguments?.getString(WATCH_EVENT_ARG),
+                            onOpenWatchRecord = { event ->
+                                navController.navigate(com.animeow.app.ui.navigation.workRecordsRoute(
+                                    event.animeId, event.watchEpisode ?: 0, event.id))
+                            },
                         )
                 }
             }
@@ -1032,9 +1126,9 @@ fun AniMeowApp(
                         navController.navigate("anime/$it")
                     },
                     onLegadoSyncRequested = { navController.navigate(LEGADO_SYNC_ROUTE) },
-                    onAgentRequested = if (settings.showAgentEntryInProfile) ({ navController.navigate(AGENT_CHAT_ROUTE) }) else null,
-                    showVersion = settings.showVersionInProfile,
-                    showCommunityActivity = settings.showCommunityActivityInProfile,
+                    onAgentRequested = if (activeSettings.showAgentEntryInProfile) ({ navController.navigate(AGENT_CHAT_ROUTE) }) else null,
+                    showVersion = activeSettings.showVersionInProfile,
+                    showCommunityActivity = activeSettings.showCommunityActivityInProfile,
                 )
             }
             composable(COMMUNITY_INBOX_ROUTE) {
@@ -1046,58 +1140,7 @@ fun AniMeowApp(
                     viewModel = inboxViewModel,
                 )
             }
-            composable(
-                "$PROFILE_TOOLS_ROUTE?section={section}",
-                arguments = listOf(navArgument("section") { type = NavType.StringType; nullable = true; defaultValue = null }),
-            ) { entry ->
-                Scaffold(
-                    topBar = {
-                        TopAppBar(
-                            title = { Text("全部工具") },
-                            actions = {
-                                IconButton(onClick = { navController.navigate(SETTINGS_ROUTE) }) {
-                                    Icon(AppIcons.Settings, contentDescription = "设置")
-                                }
-                            },
-                            navigationIcon = {
-                                IconButton(onClick = navController::navigateUp) {
-                                    Icon(AppIcons.Back, contentDescription = "返回")
-                                }
-                            },
-                        )
-                    },
-                ) { padding ->
-                    ProfileScreen(
-                        initialSection = entry.arguments?.getString("section"),
-                        settings = settings,
-                        onCustomizationRequested = { navController.navigate(CUSTOMIZATION_ROUTE) },
-                        onLibraryManagementRequested = { navController.navigate(LIBRARY_MANAGEMENT_ROUTE) },
-                        onReminderManagementRequested = { navController.navigate(REMINDER_MANAGEMENT_ROUTE) },
-                        onTrashRequested = { navController.navigate(TRASH_ROUTE) },
-                        onDuplicateCleanupRequested = { navController.navigate(DUPLICATES_ROUTE) },
-                        onSeriesShelfRequested = { navController.navigate(SERIES_SHELF_ROUTE) },
-                        onTagIndexRequested = { navController.navigate(TAG_INDEX_ROUTE) },
-                        onStatisticsRequested = { navController.navigate(AppDestination.STATISTICS.pageRoute) },
-                        onAnimeAnalysisRequested = { navController.navigate(ANIME_ANALYSIS_ROUTE) },
-                        onAgentRequested = { navController.navigate(AGENT_CHAT_ROUTE) },
-                        onTierListRequested = { navController.navigate(TIER_LIST_ROUTE) },
-                        onCharactersRequested = { navController.navigate(CHARACTERS_ROUTE) },
-                        onCommunityRequested = { navController.navigate(AppDestination.COMMUNITY.pageRoute) },
-                        onBangumiImportRequested = { navController.navigate(BANGUMI_IMPORT_ROUTE) },
-                        onBangumiUploadRequested = { navController.navigate(BANGUMI_UPLOAD_ROUTE) },
-                        onLegadoSyncRequested = { navController.navigate(LEGADO_SYNC_ROUTE) },
-                        onOpenAnimeDetail = { navController.navigate("anime/$it") },
-                        onSpreadsheetTransferRequested = { navController.navigate(SPREADSHEET_TRANSFER_ROUTE) },
-                        onCloudAccountRequested = { navController.navigate(CLOUD_ACCOUNT_ROUTE) },
-                        onDiagnosticsRequested = { navController.navigate(DIAGNOSTICS_ROUTE) },
-                        onFeedbackPoolRequested = { navController.navigate(FEEDBACK_POOL_ROUTE) },
-                        onHelpRequested = { navController.navigate(HELP_ROUTE) },
-                        onAboutRequested = { navController.navigate(ABOUT_ROUTE) },
-                        onUserManualRequested = { navController.navigate(USER_MANUAL_ROUTE) },
-                        modifier = Modifier.padding(padding),
-                    )
-                }
-            }
+            profileRoutes(navController, settings, pendingBangumiOAuth, onBangumiOAuthConsumed)
             composable(
                 "$SETTINGS_ROUTE?section={section}",
                 arguments = listOf(navArgument("section") { type = NavType.StringType; nullable = true; defaultValue = null }),
@@ -1125,6 +1168,7 @@ fun AniMeowApp(
                         onCloudAccountRequested = { navController.navigate(CLOUD_ACCOUNT_ROUTE) },
                         onToolsRequested = { navController.navigate(PROFILE_TOOLS_ROUTE) },
                         onSectionRequested = { section -> navController.navigate("$SETTINGS_ROUTE?section=${Uri.encode(section)}") },
+                        onControlRequested = { query, section -> navController.navigate(customizationRoute(query, section)) },
                         onCustomizationSectionRequested = { section -> navController.navigate(customizationRoute(section = section)) },
                         onDataToolsRequested = { navController.navigate("$PROFILE_TOOLS_ROUTE?section=data") },
                         onBangumiUploadRequested = { navController.navigate(BANGUMI_UPLOAD_ROUTE) },
@@ -1138,7 +1182,6 @@ fun AniMeowApp(
                         onBlockManagementRequested = { navController.navigate(COMMUNITY_BLOCKLIST_ROUTE) },
                         settings = settings,
                         onThemeModeSelected = onThemeModeSelected,
-                        onFrontendModeSelected = onFrontendModeSelected,
                         onPredictiveBackEnabledChanged = onPredictiveBackEnabledChanged,
                         onExitBehaviorChanged = onExitBehaviorChanged,
                         onShowDiscoveryChanged = onShowDiscoveryChanged,
@@ -1157,8 +1200,8 @@ fun AniMeowApp(
                     )
                 }
             }
-            searchRoutes(navController, settings)
-            libraryRoutes(navController, settings, chromeContainerColor)
+            searchRoutes(navController, activeSettings)
+            libraryRoutes(navController, activeSettings, chromeContainerColor)
             composable(
                 route = CHARACTERS_ROUTE_PATTERN,
                 arguments = listOf(
@@ -1169,7 +1212,7 @@ fun AniMeowApp(
                 ),
             ) { entry ->
                 CharacterManagementScreen(
-                    settings = settings,
+                    settings = activeSettings,
                     onBack = navController::navigateUp,
                     onGroupsRequested = { navController.navigate(CHARACTER_GROUPS_ROUTE) },
                     onLayoutSelected = onCharacterLayoutSelected,
@@ -1206,24 +1249,12 @@ fun AniMeowApp(
                     onInitialRequestConsumed = { approvedShare?.let(shares::consume) },
                 )
             }
-            preferenceRoutes(navController)
+            preferenceRoutes(navController) {
+                collectionType = "all"
+                navController.enterVisualEditorFromSettings()
+                visual.open()
+            }
             communityRoutes(navController)
-            composable(CLOUD_ACCOUNT_ROUTE) {
-                CloudAccountScreen(
-                    onBack = navController::navigateUp,
-                    onFeedbackPoolRequested = { navController.navigate(FEEDBACK_POOL_ROUTE) },
-                    onBangumiImportRequested = { navController.navigate(BANGUMI_IMPORT_ROUTE) },
-                    onBangumiUploadRequested = { navController.navigate(BANGUMI_UPLOAD_ROUTE) },
-                    pendingBangumiOAuth = pendingBangumiOAuth,
-                    onBangumiOAuthConsumed = onBangumiOAuthConsumed,
-                )
-            }
-            composable(ANNOUNCEMENTS_ROUTE) {
-                com.animeow.app.ui.announcements.AnnouncementScreen(
-                    onBack = { navController.navigateUp() },
-                    onLogin = { navController.navigate(CLOUD_ACCOUNT_ROUTE) },
-                )
-            }
             composable(PERSONAL_CENTER_ROUTE) {
                 PersonalCenterScreen(
                     onSupportRequested = { navController.navigate(SUPPORT_ROUTE) },
@@ -1247,9 +1278,9 @@ fun AniMeowApp(
                         navController.navigate("anime/$it")
                     },
                     onLegadoSyncRequested = { navController.navigate(LEGADO_SYNC_ROUTE) },
-                    onAgentRequested = if (settings.showAgentEntryInProfile) ({ navController.navigate(AGENT_CHAT_ROUTE) }) else null,
-                    showVersion = settings.showVersionInProfile,
-                    showCommunityActivity = settings.showCommunityActivityInProfile,
+                    onAgentRequested = if (activeSettings.showAgentEntryInProfile) ({ navController.navigate(AGENT_CHAT_ROUTE) }) else null,
+                    showVersion = activeSettings.showVersionInProfile,
+                    showCommunityActivity = activeSettings.showCommunityActivityInProfile,
                 )
             }
             composable(FEEDBACK_POOL_ROUTE) {
@@ -1258,8 +1289,8 @@ fun AniMeowApp(
                     onCloudAccountRequested = { navController.navigate(CLOUD_ACCOUNT_ROUTE) },
                 )
             }
-            maintenanceRoutes(navController, updateState, updateViewModel)
-            animeRoutes(navController, settings, legacyMode, returnToPlaybackHistory,
+            maintenanceRoutes(navController, updateViewModel)
+            animeRoutes(navController, activeSettings, returnToPlaybackHistory,
                 onDetailModuleOrderChanged, onHiddenDetailModulesChanged, onDetailCardStyleSelected,
                 onCollectionReset = { collectionType = "all" })
         }
@@ -1273,6 +1304,7 @@ fun AniMeowApp(
     }
     }
 
+    }
     if (showExitDialog) {
         AlertDialog(
             onDismissRequest = { showExitDialog = false },
@@ -1290,19 +1322,6 @@ fun AniMeowApp(
         )
     }
 
-    if (showStylePicker) {
-        StylePickerSheet(
-            currentFrontendMode = settings.frontendMode,
-            currentStyle = settings.appStyle,
-            currentThemeMode = settings.themeMode,
-            currentAccentColor = settings.accentColor,
-            onFrontendModeSelected = onFrontendModeSelected,
-            onStyleSelected = onStyleSelected,
-            onThemeModeSelected = onThemeModeSelected,
-            onAccentColorSelected = onAccentColorSelected,
-            onDismissRequest = { showStylePicker = false },
-        )
-    }
     // 授权回跳只在账号与同步页消费；确保回到前台后自动进入该页
     if (pendingBangumiOAuth != null) {
         LaunchedEffect(pendingBangumiOAuth.key) {
@@ -1344,91 +1363,42 @@ fun AniMeowApp(
         onDismiss = updateViewModel::dismissDialog,
         onCancelDownload = updateViewModel::cancelDownload,
     )
-    com.animeow.app.ui.promotion.PromotionPrompt(
-        onSupportRequested = { navController.navigate(SUPPORT_ROUTE) },
-        eligible = startupReady && isMainDestination,
-        blocked = showDailyManual || showExitDialog || showStylePicker || quickAddPending ||
-            pendingCommunityRequest != null || pendingAnimeId != null || pendingShortcut != null ||
-            pendingBangumiOAuth != null ||
-            pendingReviewRequest || pendingLibraryRequest || pendingAnnouncementRequest || updateState.dialog != null,
-    )
-    if (showDailyManual) {
-        DailyManualDialog(
-            tipIndex = dailyTipIndex,
-            onMode = { mode ->
-                scope.launch { userManualPreferences.setDisplayMode(mode) }
-            },
-            onOpenManual = {
-                showDailyManual = false
-                navController.navigate(USER_MANUAL_ROUTE)
-            },
-            onDismiss = { showDailyManual = false },
-        )
-    }
+
 }
 
-private fun Modifier.mainNavigationSwipe(
+@Composable
+internal fun Modifier.mainNavigationSwipe(
     enabled: Boolean,
     onSwipeLeft: () -> Unit,
     onSwipeRight: () -> Unit,
 ): Modifier = if (!enabled) {
     this
 } else {
-    pointerInput(onSwipeLeft, onSwipeRight) {
-        val triggerDistance = 64.dp.toPx()
-        val edgeTriggerDistance = 38.dp.toPx()
-        val flickDistance = 24.dp.toPx()
-        val edgeWidth = 44.dp.toPx()
+    val left by rememberUpdatedState(onSwipeLeft)
+    val right by rememberUpdatedState(onSwipeRight)
+    pointerInput(Unit) {
+        val reservedEdge = 24.dp.toPx()
         awaitEachGesture {
-            val down = awaitFirstDown(
-                requireUnconsumed = false,
-                pass = PointerEventPass.Initial,
-            )
-            val edgeGesture = down.position.x <= edgeWidth || down.position.x >= size.width - edgeWidth
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            if (down.position.x <= reservedEdge || down.position.x >= size.width - reservedEdge) return@awaitEachGesture
             var totalX = 0f
             var totalY = 0f
-            var cancelledByChild = false
-            var horizontalLocked = false
-            var tracking = true
-            var lastUptimeMillis = down.uptimeMillis
-            while (tracking) {
-                val event = awaitPointerEvent(
-                    if (edgeGesture) PointerEventPass.Initial else PointerEventPass.Main,
-                )
-                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+            var blocked = false
+            var elapsed: Long
+            do {
+                // Let tabs, sliders and nested scrollables consume their drag first.
+                val event = awaitPointerEvent(PointerEventPass.Main)
+                if (event.changes.size != 1) return@awaitEachGesture
+                val change = event.changes.single()
+                if (change.id != down.id) return@awaitEachGesture
                 val delta = change.position - change.previousPosition
                 totalX += delta.x
                 totalY += delta.y
-                lastUptimeMillis = change.uptimeMillis
-                if (
-                    edgeGesture &&
-                    !horizontalLocked &&
-                    abs(totalX) >= viewConfiguration.touchSlop &&
-                    abs(totalX) > abs(totalY) * 1.2f
-                ) {
-                    horizontalLocked = true
-                }
-                if (edgeGesture && horizontalLocked) {
-                    change.consume()
-                } else if (change.isConsumed) {
-                    cancelledByChild = true
-                }
-                tracking = change.pressed
-            }
-            val requiredDistance = if (edgeGesture) edgeTriggerDistance else triggerDistance
-            val elapsedMillis = (lastUptimeMillis - down.uptimeMillis).coerceAtLeast(1L)
-            val horizontalVelocity = abs(totalX) / elapsedMillis * 1_000f
-            val distanceOrFlickReached = abs(totalX) >= requiredDistance ||
-                (abs(totalX) >= flickDistance && horizontalVelocity >= 720f)
-            if (
-                (
-                    edgeGesture && horizontalLocked ||
-                        !edgeGesture && !cancelledByChild
-                    ) &&
-                distanceOrFlickReached &&
-                abs(totalX) > abs(totalY) * 1.2f
-            ) {
-                if (totalX < 0f) onSwipeLeft() else onSwipeRight()
+                if (change.isConsumed && delta != androidx.compose.ui.geometry.Offset.Zero) blocked = true
+                elapsed = change.uptimeMillis - down.uptimeMillis
+            } while (change.pressed)
+            if (shouldSwitchMainPage(totalX / density, totalY / density, elapsed, blocked)) {
+                if (totalX < 0f) left() else right()
             }
         }
     }

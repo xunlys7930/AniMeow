@@ -45,6 +45,7 @@ internal fun DetailModuleCustomizationSheet(
     onOrderChanged: (List<DetailModule>) -> Unit,
     onHiddenChanged: (Set<DetailModule>) -> Unit,
     onCardStyleChanged: (DetailCardStyle) -> Unit,
+    onVisualEdit: (() -> Unit)? = null,
     onDismissRequest: () -> Unit,
 ) {
     var order by remember { mutableStateOf(settings.detailModuleOrder) }
@@ -116,7 +117,12 @@ internal fun DetailModuleCustomizationSheet(
         Column(Modifier.fillMaxWidth().heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.82f).dp)
             .navigationBarsPadding().padding(horizontal = 18.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("详情页模块", style = MaterialTheme.typography.headlineSmall)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("详情页模块", style = MaterialTheme.typography.headlineSmall)
+                if (onVisualEdit != null) {
+                    TextButton(onClick = onVisualEdit) { Text("实景编辑") }
+                }
+            }
             Text("拖动左侧把手调整顺序，松手后保存。隐藏模块不会删除数据。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (settings.detailLayout == DetailLayout.MINIMAL) {

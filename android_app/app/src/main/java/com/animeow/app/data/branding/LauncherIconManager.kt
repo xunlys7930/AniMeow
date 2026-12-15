@@ -68,7 +68,11 @@ class LauncherIconManager(context: Context) {
     }
 
     private companion object {
-        val REMOVED_LEGACY_ALIASES = listOf("icon_02")
+        // 旧版本可能只启用了其中一个入口，升级后首次启动再切回默认入口。
+        val REMOVED_LEGACY_ALIASES = listOf(
+            "icon_mint", "icon_02", "icon_04", "icon_06", "icon_07", "icon_08", "icon_09",
+            "icon_12", "icon_13", "icon_14", "icon_15", "icon_16", "icon_18",
+        )
     }
 }
 

@@ -57,6 +57,7 @@ export interface PopoutSyncPayload {
   requestContext?: boolean
   uiAction?: AgentUiActionCommand
   commandTab?: string
+  deskCommand?: string
   quickCaptureWork?: { kind: MediaCarrier; id: number } | null
 }
 

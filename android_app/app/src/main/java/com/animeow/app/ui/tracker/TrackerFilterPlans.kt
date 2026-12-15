@@ -7,15 +7,13 @@ import com.animeow.app.ui.components.CollectionFilterPlans
 
 @Composable
 internal fun TrackerFilterPlans(model: TrackerViewModel, enabled: Boolean = true, subjectType: String? = null) {
-    val query by model.query.collectAsStateWithLifecycle()
-    val status by model.status.collectAsStateWithLifecycle()
-    val sort by model.sort.collectAsStateWithLifecycle()
-    val ascending by model.sortAscending.collectAsStateWithLifecycle()
-    val advanced by model.advanced.collectAsStateWithLifecycle()
+    val selection by model.filterSelection.collectAsStateWithLifecycle()
+    val (query, status, sort, ascending) = selection.base
+    val advanced = selection.advanced
     val tags by model.tags.collectAsStateWithLifecycle()
     val statuses by model.statusOptions.collectAsStateWithLifecycle()
     CollectionFilterPlans("library", CollectionFilterConditions(query, status, advanced.subjectType,
         advanced.tagIds.map { id -> tags.firstOrNull { it.id == id }?.name ?: "已移除标签 #$id" }, advanced.matchAllTags,
-        advanced.years.toList(), sort.storageKey, ascending), tags.map { it.name }, statuses, enabled,
-        requiredSubjectType = subjectType, onApply = model::applyCollectionFilter)
+        advanced.years.toList(), sort.storageKey, ascending, selection.filmGroup.storageKey), tags.map { it.name }, statuses, enabled,
+        requiredSubjectType = subjectType?.takeUnless { it == "all" }, onApply = model::applyCollectionFilter)
 }

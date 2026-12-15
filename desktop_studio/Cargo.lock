@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "animeow-core"
-version = "2.3.24"
+version = "2.4.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "animeow-studio"
-version = "2.3.24"
+version = "2.4.0"
 dependencies = [
  "animeow-core",
  "chrono",
@@ -98,6 +98,7 @@ dependencies = [
  "url",
  "uuid",
  "windows",
+ "windows-registry",
 ]
 
 [[package]]

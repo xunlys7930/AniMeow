@@ -1,3 +1,4 @@
+use crate::merger::normalize_subject_type;
 use crate::{Result, StudioError};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -24,11 +25,7 @@ pub fn query_trash_items(sync_conn: &Connection) -> Result<Vec<TrashItem>> {
         )?;
         let rows = stmt.query_map([], |r| {
             let subj: String = r.get(2)?;
-            let kind = if matches!(subj.as_str(), "book" | "manga" | "novel") {
-                "book".to_string()
-            } else {
-                "anime".to_string()
-            };
+            let kind = normalize_subject_type(Some(&subj));
             let watched: i64 = r.get(4)?;
             let total: i64 = r.get(5)?;
             let rating = r
@@ -118,7 +115,7 @@ pub fn query_trash_items(sync_conn: &Connection) -> Result<Vec<TrashItem>> {
 
 fn trash_table(kind: &str) -> Result<&'static str> {
     match kind {
-        "anime" | "book" | "manga" | "novel" => Ok("animes"),
+        "anime" | "book" | "live_action" | "manga" | "novel" => Ok("animes"),
         "game" => Ok("games"),
         "audio" => Ok("audio_works"),
         other => Err(StudioError::InvalidInput(format!("不支持的藏品载体：{other}"))),

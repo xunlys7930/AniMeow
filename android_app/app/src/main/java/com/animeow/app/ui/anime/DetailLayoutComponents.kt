@@ -2,25 +2,43 @@ package com.animeow.app.ui.anime
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.animeow.app.data.preferences.TrackerSettings
+import com.animeow.app.ui.theme.CoverAspectRatio
+import com.animeow.app.ui.visual.LocalVisual
+import com.animeow.app.ui.visual.Part
+import com.animeow.app.ui.visual.VisualOpenRequest
+import com.animeow.app.ui.visual.VisualPage
+import com.animeow.app.ui.visual.visual
 import com.animeow.app.data.local.AnimeEntity
 import com.animeow.app.data.local.formatAnimeRating
 import com.animeow.app.data.local.normalizeAnimeRatingGrade
@@ -38,11 +56,109 @@ import com.animeow.app.ui.theme.DetailProgressMode
 import com.animeow.app.ui.theme.LocalDetailProgressMode
 import com.animeow.app.ui.theme.tabularNumbers
 
+internal val LocalDetailVisualTrackerSettings = compositionLocalOf { TrackerSettings() }
+
+internal fun detailTitleTextStyle(base: TextStyle, tracker: TrackerSettings): TextStyle {
+    val sizeSp = tracker.detailTitleSizeSp
+    val weight = tracker.detailTitleWeight
+    var result = base
+    if (sizeSp > 0) {
+        result = result.copy(fontSize = sizeSp.sp, lineHeight = (sizeSp * 1.3f).sp)
+    }
+    if (weight > 0) {
+        result = result.copy(fontWeight = FontWeight(weight))
+    }
+    return result
+}
+
+internal fun detailTitleMaxLines(defaultMaxLines: Int, tracker: TrackerSettings): Int =
+    if (tracker.detailTitleLines > 0) tracker.detailTitleLines else defaultMaxLines
+
+internal fun detailCoverCornerShape(defaultShape: Shape, tracker: TrackerSettings): Shape =
+    if (tracker.detailCoverCornerDp >= 0f) RoundedCornerShape(tracker.detailCoverCornerDp.dp) else defaultShape
+
+internal fun detailCoverAspectRatio(defaultRatio: Float, tracker: TrackerSettings): Float =
+    CoverAspectRatio.entries.firstOrNull { it.storageKey == tracker.detailCoverAspectRatio }?.ratio ?: defaultRatio
+
+internal fun detailProgressBarHeight(defaultDp: Dp, tracker: TrackerSettings): Dp =
+    if (tracker.detailProgressBarHeightDp > 0) tracker.detailProgressBarHeightDp.dp else defaultDp
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun DetailLongPressTitle(
+    anime: AnimeEntity,
+    textStyle: TextStyle,
+    color: Color = Color.Unspecified,
+    fontWeight: FontWeight = FontWeight.Bold,
+    defaultMaxLines: Int = Int.MAX_VALUE,
+    modifier: Modifier = Modifier,
+) {
+    val tracker = LocalDetailVisualTrackerSettings.current
+    val visual = LocalVisual.current
+    val sharedOrigin = LocalAnimeSharedTransitionState.current?.originFor(anime.id)
+    var showMenu by remember { mutableStateOf(false) }
+
+    Box(modifier = modifier) {
+        Text(
+            text = anime.title,
+            modifier = Modifier
+                .visual(Part.DETAIL_TITLE)
+                .animeSharedTitle(anime.id, sharedOrigin)
+                .then(
+                    if (visual?.history == null && visual != null) {
+                        Modifier.combinedClickable(
+                            onClick = {},
+                            onLongClick = { showMenu = true },
+                            onLongClickLabel = "编辑此处",
+                        )
+                    } else Modifier,
+                ),
+            style = detailTitleTextStyle(textStyle, tracker),
+            fontWeight = if (tracker.detailTitleWeight > 0) FontWeight(tracker.detailTitleWeight) else fontWeight,
+            color = color,
+            maxLines = detailTitleMaxLines(defaultMaxLines, tracker),
+            overflow = if (tracker.detailTitleLines > 0 || defaultMaxLines < Int.MAX_VALUE) TextOverflow.Ellipsis else TextOverflow.Clip,
+        )
+        if (visual != null) {
+            DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                DropdownMenuItem(
+                    text = { Text("编辑此处（标题）") },
+                    onClick = {
+                        showMenu = false
+                        visual.open(
+                            VisualOpenRequest(
+                                targetPage = VisualPage.DETAIL,
+                                targetItemKey = "anime:${anime.id}",
+                                initialPart = Part.DETAIL_TITLE,
+                            ),
+                        )
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("调整详情页外观") },
+                    onClick = {
+                        showMenu = false
+                        visual.open(
+                            VisualOpenRequest(
+                                targetPage = VisualPage.DETAIL,
+                                targetItemKey = "anime:${anime.id}",
+                                initialPart = Part.DETAIL_HEADER,
+                            ),
+                        )
+                    },
+                )
+            }
+        }
+    }
+}
+
 @Composable
 internal fun DetailPoster(anime: AnimeEntity, modifier: Modifier, onCoverClick: () -> Unit) {
     val sharedOrigin = LocalAnimeSharedTransitionState.current?.originFor(anime.id)
-    val posterShape = RoundedCornerShape(12.dp)
+    val tracker = LocalDetailVisualTrackerSettings.current
+    val posterShape = detailCoverCornerShape(RoundedCornerShape(12.dp), tracker)
     Box(modifier
+        .visual(Part.DETAIL_COVER)
         .animeSharedCover(anime.id, sharedOrigin, posterShape)
         .clip(posterShape)
         .background(MaterialTheme.colorScheme.secondaryContainer)
@@ -63,39 +179,35 @@ internal fun DetailPoster(anime: AnimeEntity, modifier: Modifier, onCoverClick: 
 @Composable
 internal fun MinimalDetailHeader(anime: AnimeEntity, onCoverClick: () -> Unit) {
     val isLandscape = anime.coverOrientation == "landscape"
-    val sharedOrigin = LocalAnimeSharedTransitionState.current?.originFor(anime.id)
+    val tracker = LocalDetailVisualTrackerSettings.current
     Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 22.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Text("作品档案  /  ${subjectTypeDisplayName(anime.subjectType)}", style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.primary)
         if (isLandscape) {
-            DetailPoster(anime, Modifier.fillMaxWidth().aspectRatio(16f / 9f), onCoverClick)
+            DetailPoster(anime, Modifier.fillMaxWidth().aspectRatio(detailCoverAspectRatio(16f / 9f, tracker)), onCoverClick)
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    anime.title,
-                    modifier = Modifier.animeSharedTitle(anime.id, sharedOrigin),
-                    style = MaterialTheme.typography.headlineMedium,
-                    fontWeight = FontWeight.Bold,
+                DetailLongPressTitle(
+                    anime = anime,
+                    textStyle = MaterialTheme.typography.headlineMedium,
                 )
                 anime.originalTitle?.takeIf { it.isNotBlank() && it != anime.title }?.let {
                     Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                Text(anime.status, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                Text(anime.status, modifier = Modifier.visual(Part.DETAIL_STATUS), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
             }
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.Top) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(
-                        anime.title,
-                        modifier = Modifier.animeSharedTitle(anime.id, sharedOrigin),
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.Bold,
+                    DetailLongPressTitle(
+                        anime = anime,
+                        textStyle = MaterialTheme.typography.headlineMedium,
                     )
                     anime.originalTitle?.takeIf { it.isNotBlank() && it != anime.title }?.let {
                         Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    Text(anime.status, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    Text(anime.status, modifier = Modifier.visual(Part.DETAIL_STATUS), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                 }
-                DetailPoster(anime, Modifier.width(66.dp).aspectRatio(com.animeow.app.data.local.coverAspectRatio(anime.coverOrientation, 66f / 96f)), onCoverClick)
+                DetailPoster(anime, Modifier.width(66.dp).aspectRatio(detailCoverAspectRatio(com.animeow.app.data.local.coverAspectRatio(anime.coverOrientation, 66f / 96f), tracker)), onCoverClick)
             }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -105,19 +217,18 @@ internal fun MinimalDetailHeader(anime: AnimeEntity, onCoverClick: () -> Unit) {
 @Composable
 internal fun DashboardDetailHeader(anime: AnimeEntity, onCoverClick: () -> Unit) {
     val isLandscape = anime.coverOrientation == "landscape"
-    val sharedOrigin = LocalAnimeSharedTransitionState.current?.originFor(anime.id)
+    val tracker = LocalDetailVisualTrackerSettings.current
     DetailSurface(Modifier.fillMaxWidth()) {
         if (isLandscape) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                DetailPoster(anime, Modifier.fillMaxWidth().aspectRatio(16f / 9f), onCoverClick)
+                DetailPoster(anime, Modifier.fillMaxWidth().aspectRatio(detailCoverAspectRatio(16f / 9f, tracker)), onCoverClick)
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        anime.title,
-                        modifier = Modifier.animeSharedTitle(anime.id, sharedOrigin),
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
+                    DetailLongPressTitle(
+                        anime = anime,
+                        textStyle = MaterialTheme.typography.titleLarge,
                     )
                     Text(listOf(subjectTypeDisplayName(anime.subjectType), anime.status).joinToString(" · "),
+                        modifier = Modifier.visual(Part.DETAIL_STATUS),
                         style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                     anime.originalTitle?.takeIf { it.isNotBlank() && it != anime.title }?.let {
                         Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -127,15 +238,14 @@ internal fun DashboardDetailHeader(anime: AnimeEntity, onCoverClick: () -> Unit)
             }
         } else {
             Row(Modifier.padding(16.dp), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                DetailPoster(anime, Modifier.width(56.dp).aspectRatio(com.animeow.app.data.local.coverAspectRatio(anime.coverOrientation, 56f / 80f)), onCoverClick)
+                DetailPoster(anime, Modifier.width(56.dp).aspectRatio(detailCoverAspectRatio(com.animeow.app.data.local.coverAspectRatio(anime.coverOrientation, 56f / 80f), tracker)), onCoverClick)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                    Text(
-                        anime.title,
-                        modifier = Modifier.animeSharedTitle(anime.id, sharedOrigin),
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
+                    DetailLongPressTitle(
+                        anime = anime,
+                        textStyle = MaterialTheme.typography.titleLarge,
                     )
                     Text(listOf(subjectTypeDisplayName(anime.subjectType), anime.status).joinToString(" · "),
+                        modifier = Modifier.visual(Part.DETAIL_STATUS),
                         style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                     anime.originalTitle?.takeIf { it.isNotBlank() && it != anime.title }?.let {
                         Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -158,6 +268,7 @@ internal fun TheaterDetailHeader(anime: AnimeEntity, onCoverClick: () -> Unit) {
         alpha = 1f,
     )
     val isLandscape = anime.coverOrientation == "landscape"
+    val tracker = LocalDetailVisualTrackerSettings.current
     Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(stageColor)) {
         Box(Modifier.fillMaxWidth().height(296.dp)) {
             if (!anime.coverUrl.isNullOrBlank()) {
@@ -183,40 +294,36 @@ internal fun TheaterDetailHeader(anime: AnimeEntity, onCoverClick: () -> Unit) {
         Column(Modifier.padding(start = 20.dp, end = 20.dp, top = if (isLandscape) 24.dp else 116.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)) {
             if (isLandscape) {
-                DetailPoster(anime, Modifier.fillMaxWidth().aspectRatio(16f / 9f), onCoverClick)
+                DetailPoster(anime, Modifier.fillMaxWidth().aspectRatio(detailCoverAspectRatio(16f / 9f, tracker)), onCoverClick)
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(subjectTypeDisplayName(anime.subjectType), color = Color(0xFFC6D1E6), style = MaterialTheme.typography.labelMedium)
-                    Text(
-                        anime.title,
-                        modifier = Modifier.animeSharedTitle(anime.id, sharedOrigin),
+                    DetailLongPressTitle(
+                        anime = anime,
+                        textStyle = MaterialTheme.typography.headlineSmall,
                         color = Color.White,
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
                     )
                     anime.originalTitle?.takeIf { it.isNotBlank() && it != anime.title }?.let {
                         Text(it, color = Color(0xFFBFC9DA), style = MaterialTheme.typography.bodySmall)
                     }
                     Text(anime.status, color = Color.White, style = MaterialTheme.typography.labelLarge,
-                        modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(Color.White.copy(alpha = 0.12f))
+                        modifier = Modifier.visual(Part.DETAIL_STATUS).clip(RoundedCornerShape(8.dp)).background(Color.White.copy(alpha = 0.12f))
                             .padding(horizontal = 10.dp, vertical = 6.dp))
                 }
             } else {
                 Row(horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.Bottom) {
-                    DetailPoster(anime, Modifier.width(98.dp).aspectRatio(com.animeow.app.data.local.coverAspectRatio(anime.coverOrientation, 98f / 146f)), onCoverClick)
+                    DetailPoster(anime, Modifier.width(98.dp).aspectRatio(detailCoverAspectRatio(com.animeow.app.data.local.coverAspectRatio(anime.coverOrientation, 98f / 146f), tracker)), onCoverClick)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(subjectTypeDisplayName(anime.subjectType), color = Color(0xFFC6D1E6), style = MaterialTheme.typography.labelMedium)
-                        Text(
-                            anime.title,
-                            modifier = Modifier.animeSharedTitle(anime.id, sharedOrigin),
+                        DetailLongPressTitle(
+                            anime = anime,
+                            textStyle = MaterialTheme.typography.headlineSmall,
                             color = Color.White,
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.Bold,
                         )
                         anime.originalTitle?.takeIf { it.isNotBlank() && it != anime.title }?.let {
                             Text(it, color = Color(0xFFBFC9DA), style = MaterialTheme.typography.bodySmall)
                         }
                         Text(anime.status, color = Color.White, style = MaterialTheme.typography.labelLarge,
-                            modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(Color.White.copy(alpha = 0.12f))
+                            modifier = Modifier.visual(Part.DETAIL_STATUS).clip(RoundedCornerShape(8.dp)).background(Color.White.copy(alpha = 0.12f))
                                 .padding(horizontal = 10.dp, vertical = 6.dp))
                     }
                 }
@@ -237,17 +344,23 @@ internal fun DistinctDetailProgress(anime: AnimeEntity, layout: DetailLayout, on
     val canIncrement = !hasTotal || anime.watchedEpisodes < anime.totalEpisodes
     val combined = LocalDetailProgressMode.current == DetailProgressMode.COMBINED
     val progressLabel = detailProgressLabel(anime.watchedEpisodes, anime.totalEpisodes, LocalEpisodeNumbering.current)
+    val tracker = LocalDetailVisualTrackerSettings.current
+    val barHeight = detailProgressBarHeight(4.dp, tracker)
     if (layout == DetailLayout.DASHBOARD) {
-        DetailSurface(Modifier.fillMaxWidth().heightIn(min = 320.dp)) {
+        DetailSurface(Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text("观看进度", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     if (combined) ProgressEditAffordance(onEdit)
                 }
-                Box(Modifier.size(96.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxSize(), strokeWidth = 7.dp,
-                        trackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
+                Box(Modifier.size(96.dp).visual(Part.DETAIL_PROGRESS_BAR), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(
+                        progress = { progress },
+                        modifier = Modifier.fillMaxSize(),
+                        strokeWidth = detailProgressBarHeight(7.dp, tracker),
+                        trackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                    )
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text("${anime.watchedEpisodes}", style = (if (anime.watchedEpisodes < 10000) MaterialTheme.typography.headlineSmall
                             else MaterialTheme.typography.bodySmall).tabularNumbers, fontWeight = FontWeight.Bold)
@@ -256,9 +369,9 @@ internal fun DistinctDetailProgress(anime: AnimeEntity, layout: DetailLayout, on
                 }
                 EpisodeNumberingSummary(anime)
                 if (combined) {
-                    CombinedProgressButton(anime, onCheckIn, onEdit, Modifier.fillMaxWidth())
+                    CombinedProgressButton(anime, onCheckIn, onEdit, Modifier.fillMaxWidth().visual(Part.DETAIL_PROGRESS_TEXT))
                 } else {
-                    Text(progressLabel, style = MaterialTheme.typography.bodyMedium.tabularNumbers, textAlign = TextAlign.Center)
+                    Text(progressLabel, modifier = Modifier.visual(Part.DETAIL_PROGRESS_TEXT), style = MaterialTheme.typography.bodyMedium.tabularNumbers, textAlign = TextAlign.Center)
                     Button(onClick = onCheckIn, enabled = canIncrement, modifier = Modifier.fillMaxWidth()) { Text("+1 集") }
                     TextButton(onClick = onEdit, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(0.dp)) { Text("修改进度") }
                 }
@@ -272,7 +385,7 @@ internal fun DistinctDetailProgress(anime: AnimeEntity, layout: DetailLayout, on
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("观看进度", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                    if (!combined) Text(progressLabel, style = MaterialTheme.typography.headlineSmall.tabularNumbers, fontWeight = FontWeight.Bold)
+                    if (!combined) Text(progressLabel, modifier = Modifier.visual(Part.DETAIL_PROGRESS_TEXT), style = MaterialTheme.typography.headlineSmall.tabularNumbers, fontWeight = FontWeight.Bold)
                 }
                 if (combined) {
                     ProgressEditAffordance(onEdit)
@@ -281,7 +394,7 @@ internal fun DistinctDetailProgress(anime: AnimeEntity, layout: DetailLayout, on
                 }
             }
             EpisodeNumberingSummary(anime)
-            if (hasTotal) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+            if (hasTotal) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().height(barHeight).visual(Part.DETAIL_PROGRESS_BAR))
             if (combined) {
                 CombinedProgressButton(anime, onCheckIn, onEdit, Modifier.fillMaxWidth())
             } else if (layout == DetailLayout.THEATER) {
@@ -302,11 +415,12 @@ internal fun DistinctDetailProgress(anime: AnimeEntity, layout: DetailLayout, on
 @Composable
 internal fun DashboardWatchDates(anime: AnimeEntity, onEdit: () -> Unit) {
     val book = anime.subjectType.isBookSubjectType()
-    DetailSurface(Modifier.fillMaxWidth().heightIn(min = 320.dp)) {
+    DetailSurface(Modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text(if (book) "阅读足迹" else "追番足迹", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             DateMilestone(if (book) "开始阅读" else "开始观看", anime.watchStartDate)
             DateMilestone(if (book) "完成阅读" else "完成观看", anime.watchFinishDate)
+            if (!book) WorkRecordSummary(anime.id)
             DateMilestone("加入资料库", anime.createdAt)
             TextButton(onClick = onEdit, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(0.dp)) { Text("编辑日期") }
         }

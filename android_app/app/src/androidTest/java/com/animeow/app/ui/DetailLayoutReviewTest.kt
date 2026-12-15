@@ -109,7 +109,7 @@ class DetailLayoutReviewTest {
         compose.setContent { AniMeowTheme(settings.value) {
             DetailModuleCustomizationSheet(settings.value,
                 { saves++; settings.value = settings.value.copy(detailModuleOrder = it) },
-                { settings.value = settings.value.copy(hiddenDetailModules = it) }, {}, {})
+                { settings.value = settings.value.copy(hiddenDetailModules = it) }, {}, onDismissRequest = {})
         } }
         compose.onNodeWithTag("module-drag-header").assertIsDisplayed()
         screenshot("detail-module-sort")
@@ -140,7 +140,7 @@ class DetailLayoutReviewTest {
     @Test fun holdingDraggedModuleAtBottomScrollsToInitiallyHiddenRows() {
         val settings = mutableStateOf(base.copy(fontScale = 1.4f))
         compose.setContent { AniMeowTheme(settings.value) {
-            DetailModuleCustomizationSheet(settings.value, { settings.value = settings.value.copy(detailModuleOrder = it) }, {}, {}, {})
+            DetailModuleCustomizationSheet(settings.value, { settings.value = settings.value.copy(detailModuleOrder = it) }, {}, {}, onDismissRequest = {})
         } }
         compose.mainClock.autoAdvance = false
         val list = compose.onNodeWithTag("detail-module-sort-list")

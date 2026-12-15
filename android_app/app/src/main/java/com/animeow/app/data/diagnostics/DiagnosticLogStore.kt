@@ -22,9 +22,13 @@ internal interface DiagnosticLogStore {
     fun append(entries: List<DiagnosticLogEntry>)
     fun read(): List<DiagnosticLogEntry>
     fun clear()
+    fun pruneExpired()
 }
 
-internal class LocalDiagnosticLogStore(context: Context) : SQLiteOpenHelper(
+internal class LocalDiagnosticLogStore(
+    context: Context,
+    private val now: () -> Instant = Instant::now,
+) : SQLiteOpenHelper(
     context.applicationContext,
     File(context.noBackupFilesDir, "operation_logs.db").absolutePath,
     null,
@@ -62,8 +66,16 @@ internal class LocalDiagnosticLogStore(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    override fun read(): List<DiagnosticLogEntry> =
-        readableDatabase.rawQuery(
+    override fun pruneExpired() {
+        // Do not create a database on startup for users who never enabled logging.
+        if (databaseName?.let { File(it).isFile } == true) {
+            writableDatabase.delete("logs", "time_ms < ?", arrayOf(cutoff().toString()))
+        }
+    }
+
+    override fun read(): List<DiagnosticLogEntry> {
+        pruneExpired()
+        return readableDatabase.rawQuery(
             "SELECT event_key, level, message, detail, time_ms FROM logs " +
                 "WHERE time_ms >= ? ORDER BY time_ms DESC, id DESC LIMIT $MAX_LOGS",
             arrayOf(cutoff().toString()),
@@ -74,12 +86,13 @@ internal class LocalDiagnosticLogStore(context: Context) : SQLiteOpenHelper(
                 }
             }
         }
+    }
 
     override fun clear() {
         writableDatabase.delete("logs", null, null)
     }
 
-    private fun cutoff(): Long = Instant.now().minus(14, ChronoUnit.DAYS).toEpochMilli()
+    private fun cutoff(): Long = now().minus(14, ChronoUnit.DAYS).toEpochMilli()
 
     companion object {
         internal const val MAX_LOGS = 500

@@ -1,5 +1,7 @@
 package com.animeow.app.ui.tracker
 
+import com.animeow.app.data.local.supportsPlayback
+
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.snapping.SnapPosition
@@ -25,17 +27,24 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.animeow.app.AniMeowApplication
 import com.animeow.app.data.local.AnimeEntity
 import com.animeow.app.data.playback.*
+import com.animeow.app.ui.components.AnimeSharedOrigin
+import com.animeow.app.ui.components.LocalAnimeSharedTransitionState
+import com.animeow.app.ui.components.animeSharedCover
+import com.animeow.app.ui.components.animeSharedTitle
 import com.animeow.app.ui.playback.PlaybackActivity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal fun playbackEntryMatches(row: PlaybackHistoryEntry, anime: AnimeEntity?, key: (AnimeEntity) -> String): Boolean =
-    anime != null && anime.id == row.animeId && anime.deletedAt == null && anime.subjectType == "anime" && key(anime) == row.key
+private fun AnimeEntity.inPlaybackScope(scope: String): Boolean =
+    deletedAt == null && subjectType.supportsPlayback() && (scope == "all" || subjectType == scope)
 
-internal fun activePlaybackEntries(rows: List<PlaybackHistoryEntry>, animes: List<AnimeEntity>, key: (AnimeEntity) -> String): List<PlaybackHistoryEntry> {
-    val active = animes.filter { it.deletedAt == null && it.subjectType == "anime" }.associateBy { it.id }
+internal fun playbackEntryMatches(row: PlaybackHistoryEntry, anime: AnimeEntity?, key: (AnimeEntity) -> String): Boolean =
+    anime != null && anime.id == row.animeId && anime.inPlaybackScope("all") && key(anime) == row.key
+
+internal fun activePlaybackEntries(rows: List<PlaybackHistoryEntry>, animes: List<AnimeEntity>, subjectType: String = "all", key: (AnimeEntity) -> String): List<PlaybackHistoryEntry> {
+    val active = animes.filter { it.inPlaybackScope(subjectType) }.associateBy { it.id }
     return rows.mapNotNull { row -> active[row.animeId]?.takeIf { playbackEntryMatches(row, it, key) }?.let {
         row.copy(title = it.title, cover = it.coverUrl.orEmpty())
     } }.sortedByDescending { it.updatedAt }
@@ -43,7 +52,7 @@ internal fun activePlaybackEntries(rows: List<PlaybackHistoryEntry>, animes: Lis
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun HomePlaybackModule(onOpen: (Long) -> Unit) {
+internal fun HomePlaybackModule(subjectType: String, onOpen: (Long) -> Unit) {
     val context = LocalContext.current
     val app = context.applicationContext as AniMeowApplication
     val history = remember(context) { PlaybackHistory(context) }
@@ -54,6 +63,7 @@ internal fun HomePlaybackModule(onOpen: (Long) -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
+    val sharedTransitionState = LocalAnimeSharedTransitionState.current
     val owner = LocalLifecycleOwner.current
     DisposableEffect(owner) {
         val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) refresh++ }
@@ -65,13 +75,13 @@ internal fun HomePlaybackModule(onOpen: (Long) -> Unit) {
         try {
             val loaded = withContext(Dispatchers.IO) {
                 val associations = PlaybackAssociations(context)
-                currentAnimes.filter { it.subjectType == "anime" }.forEach { anime ->
+                currentAnimes.filter { it.inPlaybackScope(subjectType) }.forEach { anime ->
                     val key = identities.key(anime)
                     val checkpoint = history.read(key) ?: return@forEach
                     val label = associations.read(key)?.lines?.flatMap { it.episodes }?.firstOrNull { it.id == checkpoint?.episodeId }?.label.orEmpty()
                     history.importExisting(key, anime, label)
                 }
-                val entries = activePlaybackEntries(history.entries(), currentAnimes, identities::key).take(12)
+                val entries = activePlaybackEntries(history.entries(), currentAnimes, subjectType, identities::key).take(12)
                 entries to entries.mapNotNull { row -> completedPlaybackNext(row.checkpoint, associations.read(row.key))?.let { row.key to playbackResumeToken(row.checkpoint!!) } }.toMap()
             }
             rows = loaded.first; nextEpisodes = loaded.second
@@ -82,13 +92,17 @@ internal fun HomePlaybackModule(onOpen: (Long) -> Unit) {
     fun open(row: PlaybackHistoryEntry, details: Boolean, nextFrom: String? = null) { scope.launch {
         try {
             val anime = app.database.libraryDao().getAnime(row.animeId)
-            if (!playbackEntryMatches(row, anime, identities::key)) {
+            if (!playbackEntryMatches(row, anime, identities::key) || (subjectType != "all" && anime?.subjectType != subjectType)) {
                 error = "作品记录已变化，请刷新或在播放历史中管理"; refresh++
-            } else if (details) onOpen(row.animeId)
+            } else if (details) {
+                sharedTransitionState?.markOpening(row.animeId, AnimeSharedOrigin.PLAYBACK)
+                onOpen(row.animeId)
+            }
             else context.startActivity(PlaybackActivity.intent(context, row.animeId).apply { nextFrom?.let { putExtra("nextFromCheckpoint", it) } })
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { error = "暂时无法打开作品，请重试" }
     } }
+    if (subjectType == "live_action" && rows?.isEmpty() == true && error == null) return
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -107,7 +121,7 @@ internal fun HomePlaybackModule(onOpen: (Long) -> Unit) {
     if (rows?.isEmpty() == true) Text("还没有可接续的观看记录，可从作品详情开始观看。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (!rows.isNullOrEmpty()) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val cardWidth = minOf(maxWidth * 0.9f, 300.dp)
+            val cardWidth = if (rows?.size == 1) minOf(maxWidth, 420.dp) else minOf(maxWidth * 0.93f, 340.dp)
             val listState = rememberLazyListState()
             LazyRow(
                 state = listState,
@@ -128,47 +142,71 @@ internal fun HomePlaybackModule(onOpen: (Long) -> Unit) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun RecentPlaybackCard(row: PlaybackHistoryEntry, onOpen: () -> Unit, onResume: () -> Unit, modifier: Modifier = Modifier, onNext: (() -> Unit)? = null) {
-    Surface(modifier, shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                com.animeow.app.ui.playback.PlaybackCover(row.cover, modifier = Modifier.size(64.dp, 88.dp).clip(MaterialTheme.shapes.small)
-                    .clickable(role = Role.Button, onClickLabel = "打开作品详情", onClick = onOpen)
-                    .semantics { contentDescription = "打开封面作品详情：${row.title}" })
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Column(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                        .clickable(role = Role.Button, onClickLabel = "打开作品详情", onClick = onOpen)
-                        .semantics { contentDescription = "打开作品详情：${row.title}" }, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(row.title, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                row.episode.ifBlank { "上次观看" },
-                                Modifier.weight(1f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Text("查看详情", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        if (playbackCompleted(row.checkpoint)) Text("本集已播完",
-                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        FilledTonalButton(onClick = onResume, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) {
-                            Text(if (playbackCompleted(row.checkpoint)) "重播本集" else "继续观看")
-                        }
-                        if (onNext != null) TextButton(onClick = onNext, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("播放下一集") }
-                    }
-                }
+    val density = com.animeow.app.ui.theme.LocalContentDensity.current
+    val complete = playbackCompleted(row.checkpoint)
+    val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale
+    @Composable fun Actions() {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            FilledTonalButton(onClick = onResume, modifier = Modifier.heightIn(min = 48.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp)) {
+                Text(if (complete) "重播本集" else "继续观看", style = MaterialTheme.typography.labelLarge)
             }
-            row.checkpoint?.let { checkpoint ->
-                Text("${com.animeow.app.ui.playback.playbackTime(checkpoint.positionMs)} / ${if (checkpoint.durationMs > 0) com.animeow.app.ui.playback.playbackTime(checkpoint.durationMs) else "时长未知"}",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (checkpoint.durationMs > 0) LinearProgressIndicator(
-                    progress = { (checkpoint.positionMs.toDouble() / checkpoint.durationMs).toFloat().coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth().height(3.dp))
+            if (onNext != null) TextButton(onClick = onNext, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text("播放下一集")
+            }
+        }
+    }
+    Surface(modifier, shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val narrow = maxWidth < 280.dp || fontScale >= 1.25f
+            val stacked = narrow || onNext != null
+            Row(Modifier.padding((10 * density.scale).dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy((10 * density.scale).dp)) {
+                com.animeow.app.ui.playback.PlaybackCover(
+                    row.cover, compact = true,
+                    modifier = Modifier.size((56 * density.itemScale).dp, (78 * density.itemScale).dp)
+                        .animeSharedCover(row.animeId, AnimeSharedOrigin.PLAYBACK, MaterialTheme.shapes.small)
+                        .clip(MaterialTheme.shapes.small)
+                        .clickable(role = Role.Button, onClickLabel = "打开作品详情", onClick = onOpen)
+                        .semantics { contentDescription = "打开封面作品详情：${row.title}" },
+                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(Modifier.weight(1f).heightIn(min = 48.dp)
+                            .clickable(role = Role.Button, onClickLabel = "打开作品详情", onClick = onOpen)
+                            .semantics { contentDescription = "打开作品详情：${row.title}" },
+                            verticalArrangement = Arrangement.Center) {
+                            Text(row.title, Modifier.animeSharedTitle(row.animeId, AnimeSharedOrigin.PLAYBACK),
+                                maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(row.episode.ifBlank { "上次观看" }, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("查看详情", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                            }
+                            if (complete) Text("本集已播完", style = MaterialTheme.typography.labelSmall)
+                        }
+                        if (!stacked) Actions()
+                    }
+                    row.checkpoint?.let { checkpoint ->
+                        val time = remember(checkpoint.positionMs, checkpoint.durationMs) {
+                            val elapsed = com.animeow.app.ui.playback.playbackTime(checkpoint.positionMs)
+                            val total = if (checkpoint.durationMs > 0) com.animeow.app.ui.playback.playbackTime(checkpoint.durationMs) else "时长未知"
+                            "$elapsed / $total"
+                        }
+                        val ownLine = narrow || checkpoint.durationMs >= 3_600_000
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(time, modifier = Modifier.align(Alignment.CenterVertically),
+                                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (checkpoint.durationMs > 0) LinearProgressIndicator(
+                                progress = { (checkpoint.positionMs.toDouble() / checkpoint.durationMs).toFloat().coerceIn(0f, 1f) },
+                                modifier = (if (ownLine) Modifier.fillMaxWidth() else Modifier.weight(1f))
+                                    .align(Alignment.CenterVertically).height(4.dp), drawStopIndicator = {})
+                        }
+                    }
+                    if (stacked) Actions()
+                }
             }
         }
     }

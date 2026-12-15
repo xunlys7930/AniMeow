@@ -27,6 +27,7 @@ import com.animeow.app.ui.theme.SwipeAction
 import com.animeow.app.ui.theme.ThemeMode
 import com.animeow.app.ui.theme.TierListStyle
 import com.animeow.app.ui.preferences.defaultPortableConfiguration
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -35,11 +36,143 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [36])
 class ConfigurationBundleCodecTest {
+    @Test fun legacyCollectionLayoutDoesNotResetNewerDetailAndSeriesEdits() {
+        val local = TrackerSettings(
+            detailTitleSizeSp = 22, detailTitleLines = 3, detailTitleWeight = 700,
+            detailCoverCornerDp = 7f, detailCoverAspectRatio = "poster", detailProgressBarHeightDp = 9,
+            seriesCoverStackStyle = SeriesCoverStackStyle.SINGLE, seriesCoverCornerDp = 10f,
+            seriesCoverAspectRatio = "square", seriesTitleSizeSp = 17, seriesTitleLines = 2,
+            seriesQuickEditSizeDp = 38, seriesQuickEditOpacity = 0.42f,
+        )
+        val profile = ConfigurationBundle(AppearanceSettings(), TrackerSettings(cardGapDp = 7))
+        val json = ConfigurationBundleCodec.toJson(profile)
+        val tracker = json.getJSONObject("tracker")
+        val absent = listOf(
+            "detailTitleSizeSp", "detailTitleLines", "detailTitleWeight", "detailCoverCornerDp",
+            "detailCoverAspectRatio", "detailProgressBarHeightDp", "seriesCoverStackStyle",
+            "seriesCoverCornerDp", "seriesCoverAspectRatio", "seriesTitleSizeSp", "seriesTitleLines",
+            "seriesQuickEditSizeDp", "seriesQuickEditOpacity",
+        )
+        absent.forEach { tracker.remove(it) }
+        val old = ConfigurationBundleCodec.fromJson(json)
+        val rewritten = ConfigurationBundleCodec.toJson(old)
+        absent.forEach { assertFalse(it, rewritten.getJSONObject("tracker").has(it)) }
+        assertEquals(local.copy(cardGapDp = 7), ConfigurationBundleCodec.fromJson(rewritten).trackerFor(local))
+        tracker.put("detailTitleLines", 0).put("seriesCoverStackStyle", "three_layer")
+        assertEquals(local.copy(cardGapDp = 7, detailTitleLines = 0, seriesCoverStackStyle = SeriesCoverStackStyle.THREE_LAYER),
+            ConfigurationBundleCodec.fromJson(json).trackerFor(local))
+        assertEquals(profile.tracker, ConfigurationBundleCodec.fromJson(ConfigurationBundleCodec.toJson(profile)).trackerFor(local))
+    }
+
+    @Test fun oldCalendarProfilesPreserveDateCoversWhileExplicitOffStillApplies() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val preferences = CalendarPreferences(context)
+        val profiles = ConfigurationProfileRepository(context)
+        val initial = preferences.snapshot()
+        val source = ConfigurationBundle(AppearancePreferences(context).snapshot(),
+            calendar = CalendarDisplaySettings(showCovers = false, showDateCovers = false))
+        val json = ConfigurationBundleCodec.toJson(source)
+        json.getJSONObject("calendar").remove("showDateCovers")
+        val saved = profiles.save("旧日历设置", ConfigurationBundleCodec.fromJson(json))
+        try {
+            val old = profiles.list().single { it.id == saved.id }.configuration
+            assertFalse(ConfigurationBundleCodec.toJson(old).getJSONObject("calendar").has("showDateCovers"))
+            preferences.save(CalendarDisplaySettings(showCovers = true, showDateCovers = true))
+            profiles.applyConfiguration(old)
+            val current = source.copy(calendar = CalendarDisplaySettings(showCovers = false, showDateCovers = true))
+            assertEquals(current.calendar, preferences.snapshot())
+            assertTrue(appearanceChanges(current, old).none { it.category == "calendar" })
+            assertTrue(appearanceChanges(current, source).any { it.category == "calendar" })
+            profiles.applyConfiguration(source)
+            assertEquals(source.calendar, preferences.snapshot())
+        } finally {
+            preferences.save(initial)
+            profiles.delete(saved.id)
+        }
+    }
+
+    @Test fun applyingReloadedLegacyProfileKeepsFillsEditedSinceItWasSaved() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val profiles = ConfigurationProfileRepository(context)
+        val preferences = TrackerPreferences(context)
+        val json = ConfigurationBundleCodec.toJson(
+            ConfigurationBundle(AppearanceSettings(), TrackerSettings(cardGapDp = 9, ratingFillOpacity = 0f)),
+        )
+        json.getJSONObject("tracker").apply {
+            remove("cardSurfaceOpacity")
+            remove("statusFillOpacity")
+        }
+        val saved = profiles.save("旧版收藏", ConfigurationBundleCodec.fromJson(json))
+        val reloaded = profiles.list().single { it.id == saved.id }
+        preferences.update { it.copy(cardSurfaceOpacity = 0f, statusFillOpacity = 0.45f, ratingFillOpacity = 1f) }
+        profiles.apply(reloaded)
+        val applied = preferences.snapshot()
+        assertEquals(9, applied.cardGapDp)
+        assertEquals(0f, applied.cardSurfaceOpacity, 0f)
+        assertEquals(0.45f, applied.statusFillOpacity, 0f)
+        assertEquals(0f, applied.ratingFillOpacity, 0f)
+    }
+
+    @Test fun olderV2FillsRemainUnspecifiedThroughProfileRewriteAndResolveAtApplyTime() {
+        val keys = listOf("cardSurfaceOpacity", "statusFillOpacity", "ratingFillOpacity")
+        val json = ConfigurationBundleCodec.toJson(
+            ConfigurationBundle(AppearanceSettings(), TrackerSettings(cardGapDp = 8)),
+        )
+        keys.forEach { json.getJSONObject("tracker").remove(it) }
+        val archive = JSONObject().put("profiles", JSONArray().put(JSONObject().put("configuration", json)))
+        val rewritten = JSONObject(ConfigurationProfileRepository.normalizeSnapshotJson(archive.toString()))
+            .getJSONArray("profiles").getJSONObject(0).getJSONObject("configuration")
+        keys.forEach { assertFalse(rewritten.getJSONObject("tracker").has(it)) }
+
+        val profile = ConfigurationBundleCodec.fromJson(rewritten)
+        val current = TrackerSettings(cardSurfaceOpacity = 0f, statusFillOpacity = 0.35f, ratingFillOpacity = 0.7f)
+        val later = current.copy(cardSurfaceOpacity = 0.8f, statusFillOpacity = 0f, ratingFillOpacity = 0f)
+        for (base in listOf(current, later)) {
+            val applied = profile.trackerFor(base)
+            assertEquals(8, applied.cardGapDp)
+            assertEquals(base.cardSurfaceOpacity, applied.cardSurfaceOpacity, 0f)
+            assertEquals(base.statusFillOpacity, applied.statusFillOpacity, 0f)
+            assertEquals(base.ratingFillOpacity, applied.ratingFillOpacity, 0f)
+        }
+    }
+
+    @Test fun partialProfilesOnlyInheritOmittedFillsAndExplicitDefaultsStillApply() {
+        val current = TrackerSettings(cardSurfaceOpacity = 0.25f, statusFillOpacity = 0.5f, ratingFillOpacity = 0.75f)
+        val saved = TrackerSettings(cardSurfaceOpacity = 1f, statusFillOpacity = -1f, ratingFillOpacity = 0f)
+        val json = ConfigurationBundleCodec.toJson(ConfigurationBundle(AppearanceSettings(), saved))
+        assertEquals(saved, ConfigurationBundleCodec.fromJson(json).trackerFor(current))
+        json.getJSONObject("tracker").put("statusFillOpacity", JSONObject.NULL)
+        val partial = ConfigurationBundleCodec.fromJson(json)
+        val restored = ConfigurationBundleCodec.fromJson(ConfigurationBundleCodec.toJson(partial))
+        assertEquals(saved.copy(statusFillOpacity = 0.5f), restored.trackerFor(current))
+        assertEquals(current, ConfigurationBundleCodec.fromJson(JSONObject()).trackerFor(current))
+    }
+
+    @Test fun profilePreviewSkipsMissingFillsButShowsExplicitTransparentAndFollowStyle() {
+        val current = ConfigurationBundle(
+            AppearanceSettings(), TrackerSettings(cardSurfaceOpacity = 0.2f, statusFillOpacity = 0.3f, ratingFillOpacity = 0.4f),
+        )
+        val json = ConfigurationBundleCodec.toJson(current)
+        val tracker = json.getJSONObject("tracker")
+        tracker.remove("cardSurfaceOpacity")
+        tracker.remove("statusFillOpacity")
+        tracker.remove("ratingFillOpacity")
+        val old = ConfigurationBundleCodec.fromJson(json)
+        assertTrue(appearanceChanges(current, old).none { it.label.endsWith("底色不透明度") })
+
+        tracker.put("statusFillOpacity", -1.0).put("ratingFillOpacity", 0.0)
+        val changes = appearanceChanges(current, ConfigurationBundleCodec.fromJson(json))
+        assertFalse(changes.any { it.label == "卡片底色不透明度" })
+        assertEquals("跟随样式", changes.single { it.label == "状态底色不透明度" }.after)
+        assertEquals("0%", changes.single { it.label == "评分底色不透明度" }.after)
+    }
+
     @Test fun coverProgressOpacitySurvivesPortableConfigurations() {
         val source = ConfigurationBundle(AppearanceSettings(), tracker = TrackerSettings(coverProgressAlpha = 0.82f))
         val restored = ConfigurationBundleCodec.fromJson(ConfigurationBundleCodec.toJson(source))
@@ -126,6 +259,7 @@ class ConfigurationBundleCodecTest {
             ),
             tracker = TrackerSettings(
                 showCoverRating = false,
+                showBangumiCardRating = true,
                 autoSyncNetworkCovers = true,
                 infoOpacity = 0.62f,
                 infoTextOpacity = 0.74f,
@@ -157,12 +291,12 @@ class ConfigurationBundleCodecTest {
                     showTags = false,
                 ),
             ),
-            calendar = CalendarDisplaySettings(showCovers = false, hiddenModules = setOf(CalendarModule.HISTORY)),
+            calendar = CalendarDisplaySettings(showCovers = false, showDateCovers = true, hiddenModules = setOf(CalendarModule.HISTORY)),
             editor = AnimeEditorSettings(
                 preset = AnimeEditorPreset.CUSTOM,
                 hiddenModules = setOf(AnimeEditorModule.REMINDER),
             ),
-            branding = PortableBrandingSettings(launcherIcon = LauncherIcon.ICON_14, tapToSkip = false),
+            branding = PortableBrandingSettings(launcherIcon = LauncherIcon.ORIGINAL, tapToSkip = false),
         )
 
         val restored = ConfigurationBundleCodec.fromJson(ConfigurationBundleCodec.toJson(source))

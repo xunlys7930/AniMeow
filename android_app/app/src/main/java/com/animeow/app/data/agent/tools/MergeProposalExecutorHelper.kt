@@ -216,6 +216,7 @@ internal object MergeProposalExecutorHelper {
             val tagIds = dao.getTagIdsForAnime(aid)
             val chars = dao.getAnimeCharactersForAnime(aid)
             val groups = dao.getCharacterGroupWorksForAnime(aid)
+            require(dao.rewatchEvents(aid).isEmpty()) { "作品有重看记录，无法作为空白占位项清理" }
             val watches = dao.getWatchRecordsForAnime(aid)
             val eps = dao.getEpisodeDetails(aid)
             snapshots.put(

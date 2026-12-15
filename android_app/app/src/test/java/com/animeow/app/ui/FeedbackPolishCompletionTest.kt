@@ -142,12 +142,18 @@ class FeedbackPolishCompletionTest {
             dao.insertAnime(AnimeEntity(title = "C", status = "读完", subjectType = "book"))
             dao.insertAnime(AnimeEntity(title = "D", status = "在看"))
 
+            val removed = dao.insertAnime(AnimeEntity(title = "移除项", deletedAt = "2026-12-13"))
+            val tag = dao.insertTag(com.animeow.app.data.local.TagEntity(name = "仅回收站的标签"))
+            dao.insertAnimeTags(listOf(com.animeow.app.data.local.AnimeTagEntity(removed, tag)))
+            dao.insertWatchRecord(com.animeow.app.data.local.WatchRecordEntity(animeId = removed, episode = 1, recordDate = "2020-01-01"))
             val cloud = CloudAccountService(app, NativeBackupService(app, db), LegacyBackupImporter(app, db))
             val service = AnimeAnalysisService(db, cloud)
             val built = service.buildStats()
             assertEquals(4, built.preview.totalEntries)
             assertEquals(3, built.preview.completedEntries)
             val jsonString = built.json.toString()
+            assertFalse(jsonString.contains("仅回收站的标签"))
+            assertEquals(0, built.json.getJSONObject("watch_activity").getInt("record_count"))
             assertFalse("private memo must never enter analysis payload", jsonString.contains("绝密私人备注"))
             assertFalse("memo key must never enter analysis payload", jsonString.contains("\"memo\""))
         } finally {

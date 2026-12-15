@@ -79,7 +79,7 @@ pub fn batch_assign_series_with_roles(
             .or(default_role_opt);
         let role_for_linked = effective_role.unwrap_or("关联作");
         match kind.as_str() {
-            "anime" | "book" => {
+            "anime" | "book" | "live_action" => {
                 if let Ok(Some(old_sid)) = tx
                     .query_row(
                         "SELECT seriesId FROM animes WHERE id = ?1",
@@ -494,7 +494,7 @@ pub fn remove_member_from_series(
     let tx = sync_conn.savepoint()?;
     let updated_ms = Utc::now().timestamp_millis();
     match kind {
-        "anime" | "book" => {
+        "anime" | "book" | "live_action" => {
             tx.execute(
                 "UPDATE animes SET seriesId = NULL, seriesRole = NULL, updatedAt = ?1 WHERE id = ?2 AND seriesId = ?3",
                 params![updated_ms, work_id, series_id],
@@ -551,7 +551,7 @@ pub fn update_series_member_role(
     let tx = sync_conn.savepoint()?;
     let updated_ms = Utc::now().timestamp_millis();
     match kind {
-        "anime" | "book" => {
+        "anime" | "book" | "live_action" => {
             tx.execute(
                 "UPDATE animes SET seriesRole = ?1, updatedAt = ?2 WHERE id = ?3 AND seriesId = ?4",
                 params![role_opt, updated_ms, work_id, series_id],

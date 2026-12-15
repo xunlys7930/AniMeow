@@ -75,7 +75,9 @@ import com.animeow.app.data.local.CharacterGroupSummary
 import com.animeow.app.data.local.CharacterListItem
 import com.animeow.app.data.local.SeriesEntity
 import com.animeow.app.data.local.TagEntity
-import com.animeow.app.data.local.isBookSubjectType
+import com.animeow.app.data.local.normalizeSubjectType
+import com.animeow.app.data.local.SUBJECT_TYPE_LIVE_ACTION
+import com.animeow.app.ui.components.liveActionYear
 import com.animeow.app.data.remote.RemoteAnime
 import com.animeow.app.data.remote.RemoteCatalogSource
 import com.animeow.app.ui.components.AnimeSharedOrigin
@@ -90,7 +92,6 @@ import com.animeow.app.ui.components.motionFadeIn
 import com.animeow.app.ui.components.motionFadeOut
 import com.animeow.app.ui.manual.ManualEntry
 import com.animeow.app.ui.manual.manualSections
-import com.animeow.app.ui.manual.version218GuideEntries
 import java.util.Locale
 
 data class GlobalSearchAction(
@@ -128,12 +129,12 @@ fun GlobalSearchScreen(
     var confirmClearHistory by rememberSaveable { mutableStateOf(false) }
     val searchTerms = remember(state.query) { SearchTerms(state.query) }
     val allActions = remember(actions, indexedActions) { (actions + indexedActions).distinctBy(GlobalSearchAction::title) }
-    val manualTopics = remember { (manualSections().flatMap { it.entries } + version218GuideEntries()).distinctBy(ManualEntry::title) }
+    val manualTopics = remember { manualSections().flatMap { it.entries } }
     val matchingActions = remember(state.scope, searchTerms, allActions) {
         when {
             !state.scope.includesSettings -> emptyList()
             searchTerms.isEmpty -> if (state.scope == GlobalSearchScope.SETTINGS) actions else actions.take(6)
-            else -> allActions.rankedSearch { searchTerms.rank(it.title, it.subtitle, it.keywords) }
+            else -> allActions.rankActions(state.query)
         }
     }
     val matchingTopics = remember(state.scope, searchTerms) {
@@ -146,7 +147,13 @@ fun GlobalSearchScreen(
     }
 
     val sharedTransitionState = LocalAnimeSharedTransitionState.current
-    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+    var requestedFocus by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (!requestedFocus) {
+            focusRequester.requestFocus()
+            requestedFocus = true
+        }
+    }
     LaunchedEffect(viewModel) {
         viewModel.events.collect { event ->
             when (event) {
@@ -172,14 +179,16 @@ fun GlobalSearchScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("全局搜索") },
+                title = { Text(if (state.scope == GlobalSearchScope.SETTINGS) "搜索设置" else "全局搜索") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(AppIcons.Back, contentDescription = "返回")
                     }
                 },
                 actions = {
-                    if (state.query.isBlank() && state.recentQueries.isNotEmpty()) {
+                    if (state.scope == GlobalSearchScope.SETTINGS) {
+                        TextButton(onClick = { viewModel.setScope(GlobalSearchScope.ALL) }) { Text("切到全局搜索") }
+                    } else if (state.query.isBlank() && state.recentQueries.isNotEmpty()) {
                         IconButton(onClick = { confirmClearHistory = true }) {
                             Icon(AppIcons.DeleteSweep, contentDescription = "清除最近搜索")
                         }
@@ -220,7 +229,10 @@ fun GlobalSearchScreen(
                     placeholder = { Text(when (state.scope) {
                         GlobalSearchScope.SETTINGS -> "搜索设置、工具或手册"
                         GlobalSearchScope.LOCAL -> "搜索本地作品、分集、标签等"
-                        GlobalSearchScope.ONLINE -> "搜索在线动画、书籍与游戏"
+                        GlobalSearchScope.ONLINE -> "搜索在线作品"
+                        GlobalSearchScope.BOOK -> "搜索书籍资料"
+                        GlobalSearchScope.ANIME -> "搜索动画"
+                        GlobalSearchScope.LIVE_ACTION -> "搜索剧集、电影或特摄"
                         GlobalSearchScope.ALL -> "搜索作品、角色、设置与手册"
                     }) },
                     singleLine = true,
@@ -232,9 +244,9 @@ fun GlobalSearchScreen(
                     shape = MaterialTheme.shapes.large,
                 )
             }
-            item(key = "search_scopes") {
+            if (state.scope != GlobalSearchScope.SETTINGS) item(key = "search_scopes") {
                 FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlobalSearchScope.entries.forEach { scope ->
+                    GlobalSearchScope.entries.filter { it == state.scope || it !in listOf(GlobalSearchScope.ANIME, GlobalSearchScope.BOOK) }.forEach { scope ->
                         FilterChip(
                             selected = state.scope == scope,
                             onClick = { viewModel.setScope(scope) },
@@ -250,7 +262,9 @@ fun GlobalSearchScreen(
                         when (state.scope) {
                             GlobalSearchScope.SETTINGS -> "找到设置后，点击即可前往对应位置。"
                             GlobalSearchScope.LOCAL -> "可查找动画、书籍、游戏、音声、分集标题、角色、系列、标签和状态。"
-                            GlobalSearchScope.ONLINE -> "输入至少 2 个字符查找在线动画和书籍，也可以前往在线游戏搜索。"
+                            GlobalSearchScope.ONLINE -> "输入至少 2 个字符查找动画、书籍和真人影视，也可以前往游戏搜索。"
+                            GlobalSearchScope.BOOK, GlobalSearchScope.ANIME -> "输入至少 2 个字符查找${state.scope.label}，点「加入」收藏作品。"
+                            GlobalSearchScope.LIVE_ACTION -> "输入至少 2 个字符查找真人影视，点「加入」收藏作品。"
                             GlobalSearchScope.ALL -> "查找资料库、在线作品和应用功能。"
                         },
                         modifier = Modifier.padding(horizontal = 4.dp),
@@ -258,7 +272,7 @@ fun GlobalSearchScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                if (state.recentQueries.isNotEmpty()) {
+                if (state.scope != GlobalSearchScope.SETTINGS && state.recentQueries.isNotEmpty()) {
                     item { SearchSectionHeader("最近搜索", state.recentQueries.size) }
                     item {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -272,7 +286,7 @@ fun GlobalSearchScreen(
                         }
                     }
                 }
-                if (matchingActions.isNotEmpty()) item { SearchSectionHeader("快捷入口", matchingActions.size) }
+                if (state.scope != GlobalSearchScope.SETTINGS && matchingActions.isNotEmpty()) item { SearchSectionHeader("快捷入口", matchingActions.size) }
                 items(matchingActions, key = GlobalSearchAction::title) { action ->
                     Box(modifier = motionAnimateItem()) {
                         SearchActionRow(action) {
@@ -301,13 +315,11 @@ fun GlobalSearchScreen(
                         Box(modifier = motionAnimateItem()) {
                             AnimeSearchRow(
                                 anime = anime,
-                                seriesName = series?.name,
+                                series = series,
                                 siblings = siblings,
-                                onSeriesClick = series?.let { s -> { onSeriesClick(s.id) } },
-                                onAnimeClick = {
-                                    viewModel.rememberCurrentQuery()
-                                    onAnimeClick(anime.id)
-                                },
+                                rememberQuery = viewModel::rememberCurrentQuery,
+                                onSeriesClick = onSeriesClick,
+                                onAnimeClick = onAnimeClick,
                             )
                         }
                     }
@@ -373,7 +385,7 @@ fun GlobalSearchScreen(
                     item { SearchSectionHeader("角色", state.characters.size) }
                     items(state.characters, key = { "character:${it.character.id}" }) { character ->
                         Box(modifier = motionAnimateItem()) {
-                            CharacterSearchRow(character) {
+                            CharacterSearchRow(character, state.characterHints[character.character.id]) {
                                 viewModel.rememberCurrentQuery()
                                 onCharacterClick(character.character.id)
                             }
@@ -415,7 +427,7 @@ fun GlobalSearchScreen(
                 }
                 if (state.scope.includesOnline) {
                     if (shouldSearchOnline(state.scope, state.query)) {
-                        item(key = "search-online-games") {
+                        if (state.scope.onlineTypes.size > 1) item(key = "search-online-games") {
                             SearchListItem("在线查找游戏", "在发现中搜索「${state.query.trim()}」", { Icon(AppIcons.Discover, null) }) {
                                 viewModel.rememberCurrentQuery()
                                 onGameDiscoveryClick(state.query)
@@ -425,9 +437,10 @@ fun GlobalSearchScreen(
                         item { Text("输入至少 2 个字符以搜索在线作品", color = MaterialTheme.colorScheme.onSurfaceVariant) }
                     }
                     if (state.remoteLoading) item { LinearProgressIndicator(modifier = Modifier.fillMaxWidth()) }
-                    val (books, animation) = state.remoteItems.partition { it.subjectType.isBookSubjectType() }
-                    listOf("anime" to animation, "book" to books).forEach { (type, results) ->
-                        val title = if (type == "anime") "在线动画" else "在线书籍"
+                    val resultsByType = state.remoteItems.groupBy { normalizeSubjectType(it.subjectType) }
+                    onlineWorkTypes.filterKeys { it in state.scope.onlineTypes }.forEach { (type, label) ->
+                        val results = resultsByType[type].orEmpty()
+                        val title = "在线$label"
                         if (results.isNotEmpty()) item { SearchSectionHeader(title, results.size) }
                         items(results, key = RemoteAnime::globalSearchKey) { remote ->
                             Box(modifier = motionAnimateItem()) {
@@ -501,11 +514,12 @@ private fun SearchSectionHeader(title: String, count: Int) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AnimeSearchRow(
+internal fun AnimeSearchRow(
     anime: AnimeEntity,
-    seriesName: String? = null,
-    siblings: List<AnimeEntity> = emptyList(),
-    onSeriesClick: (() -> Unit)? = null,
+    series: SeriesEntity?,
+    siblings: List<AnimeEntity>,
+    rememberQuery: () -> Unit,
+    onSeriesClick: (Long) -> Unit,
     onAnimeClick: (Long) -> Unit,
 ) {
     val sharedTransitionState = LocalAnimeSharedTransitionState.current
@@ -516,12 +530,13 @@ private fun AnimeSearchRow(
         Column(modifier = Modifier.fillMaxWidth()) {
             SearchListItem(
                 headline = anime.title,
-                supporting = listOfNotNull(anime.originalTitle, anime.studio, "${anime.status} · ${anime.watchedEpisodes}/${anime.totalEpisodes.takeIf { it > 0 } ?: "?"}")
+                supporting = listOfNotNull(anime.liveActionYear(), anime.originalTitle, anime.studio, "${anime.status} · ${anime.watchedEpisodes}/${anime.totalEpisodes.takeIf { it > 0 } ?: "?"}")
                     .joinToString(" · "),
                 leading = {
                     SearchCover(
                         url = anime.coverUrl,
                         title = anime.title,
+                        subjectType = anime.subjectType,
                         animeId = anime.id,
                         sharedOrigin = AnimeSharedOrigin.SEARCH,
                     )
@@ -529,10 +544,11 @@ private fun AnimeSearchRow(
                 headlineModifier = Modifier.animeSharedTitle(anime.id, AnimeSharedOrigin.SEARCH),
                 onClick = {
                     sharedTransitionState?.markOpening(anime.id, AnimeSharedOrigin.SEARCH)
+                    rememberQuery()
                     onAnimeClick(anime.id)
                 },
             )
-            if (!seriesName.isNullOrBlank() && onSeriesClick != null) {
+            if (series != null && series.name.isNotBlank()) {
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 FlowRow(
                     modifier = Modifier
@@ -542,13 +558,16 @@ private fun AnimeSearchRow(
                     verticalArrangement = Arrangement.Center,
                 ) {
                     Text(
-                        text = "同系列 · $seriesName",
+                        text = "同系列 · ${series.name}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
                             .clip(MaterialTheme.shapes.extraSmall)
-                            .clickable(onClick = onSeriesClick)
+                            .clickable {
+                                rememberQuery()
+                                onSeriesClick(series.id)
+                            }
                             .padding(vertical = 2.dp, horizontal = 4.dp),
                     )
                     if (siblings.isNotEmpty()) {
@@ -563,6 +582,7 @@ private fun AnimeSearchRow(
                                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                                     .clickable {
                                         sharedTransitionState?.clearOrigin(sibling.id)
+                                        rememberQuery()
                                         onAnimeClick(sibling.id)
                                     }
                                     .padding(horizontal = 6.dp, vertical = 2.dp),
@@ -606,10 +626,10 @@ private fun TagSearchRow(tag: TagEntity, onClick: () -> Unit) {
 }
 
 @Composable
-private fun CharacterSearchRow(item: CharacterListItem, onClick: () -> Unit) {
+private fun CharacterSearchRow(item: CharacterListItem, hint: String?, onClick: () -> Unit) {
     SearchListItem(
         headline = item.character.nameCn?.takeIf(String::isNotBlank) ?: item.character.name,
-        supporting = "${item.workCount} 部作品 · ${item.relationCount} 条关系 · ${item.tagCount} 个标签",
+        supporting = hint ?: "${item.workCount} 部作品 · ${item.relationCount} 条关系 · ${item.tagCount} 个标签",
         leading = {
             if (item.character.imageUrl.isNullOrBlank()) {
                 Icon(AppIcons.PersonSearch, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
@@ -690,11 +710,12 @@ private fun RemoteSearchRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            SearchCover(remote.coverUrl, remote.title)
+            SearchCover(remote.coverUrl, remote.title, remote.subjectType)
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(remote.title, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
                 Text(
                     buildString {
+                        if (remote.subjectType == SUBJECT_TYPE_LIVE_ACTION && "特摄" in remote.tags) append("特摄 · ")
                         append(remote.source.displayName)
                         remote.score?.let { score ->
                             val normalized = if (remote.source == RemoteCatalogSource.BANGUMI) score else if (score > 10) score / 10 else score
@@ -727,6 +748,7 @@ private fun RemoteSearchRow(
 private fun SearchCover(
     url: String?,
     title: String,
+    subjectType: String,
     animeId: Long = 0L,
     sharedOrigin: String? = null,
 ) {
@@ -739,7 +761,12 @@ private fun SearchCover(
             .background(MaterialTheme.colorScheme.surfaceVariant),
         contentAlignment = Alignment.Center,
     ) {
-        if (url.isNullOrBlank()) {
+        if (subjectType == SUBJECT_TYPE_LIVE_ACTION) {
+            com.animeow.app.ui.components.AniMeowCoverImage(
+                model = url, contentDescription = title, subjectType = subjectType,
+                modifier = Modifier.fillMaxSize(), showPlaceholderLabel = false,
+            )
+        } else if (url.isNullOrBlank()) {
             Icon(AppIcons.Tracker, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
         } else {
             AsyncImage(

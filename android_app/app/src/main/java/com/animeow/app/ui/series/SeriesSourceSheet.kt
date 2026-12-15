@@ -48,7 +48,7 @@ internal fun SeriesSourceSheet(
             item { Text("可加入不同名称的动画和书籍。其他类型可查看原站；来源关系仅供确认，不会自动归组。", style = MaterialTheme.typography.bodySmall) }
             item { OutlinedTextField(query, { query = it.take(200) }, enabled = !locked,
                 label = { Text("作品名称或 Bangumi 编号") }, modifier = Modifier.fillMaxWidth(), singleLine = true) }
-            item { FilledTonalButton(onClick = { confirm = false; onSearch(query) }, enabled = !locked && query.isNotBlank()) { Text("搜索动画与书籍") } }
+            item { FilledTonalButton(onClick = { confirm = false; onSearch(query) }, enabled = !locked && query.isNotBlank()) { Text("搜索动画、书籍和真人影视") } }
             if (seeds.isNotEmpty()) {
                 item { Text("或选择本系列作品，查找其来源关联", style = MaterialTheme.typography.titleSmall) }
                 item { LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -244,7 +244,7 @@ export const SeriesManagePanel: React.FC<SeriesManagePanelProps> = ({
 
           return (
             <div
-              key={s.id}
+              key={s.id} className="layout-series"
               style={{
                 border: `1px solid ${isMerging ? 'var(--accent)' : 'var(--border-subtle)'}`,
                 borderRadius: 'var(--radius-md)',
@@ -265,7 +265,7 @@ export const SeriesManagePanel: React.FC<SeriesManagePanelProps> = ({
                   {isExpanded ? '▾' : '▸'} {s.memberCount} 部
                 </button>
                 <input
-                  className="input-field"
+                  className="input-field layout-series-title"
                   style={{ width: 220, padding: '4px 8px', fontSize: '0.9615rem', fontWeight: 600 }}
                   value={draftName}
                   onChange={(e) =>

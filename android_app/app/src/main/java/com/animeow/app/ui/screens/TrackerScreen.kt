@@ -16,6 +16,7 @@ import com.animeow.app.ui.navigation.LocalFloatingNavigationInset
 
 import android.icu.text.Transliterator
 import android.os.Build
+import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.material3.Surface
 import androidx.compose.ui.semantics.contentDescription
@@ -24,6 +25,7 @@ import android.view.SoundEffectConstants
 import androidx.annotation.RequiresApi
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -104,10 +106,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.drawscope.inset
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
@@ -154,6 +158,10 @@ import com.animeow.app.ui.components.StatusBadgeControls
 import com.animeow.app.data.preferences.StatusBadgeBackground
 import com.animeow.app.ui.components.animatedPressClick
 import com.animeow.app.ui.components.NewTagDialog
+import com.animeow.app.ui.components.motionAnimateItem
+import com.animeow.app.ui.components.motionAnimationSpec
+import com.animeow.app.ui.components.motionExpandIn
+import com.animeow.app.ui.components.motionShrinkOut
 import com.animeow.app.ui.components.motionFadeIn
 import com.animeow.app.ui.components.motionFadeOut
 import com.animeow.app.ui.components.motionSlideContentSpec
@@ -168,6 +176,7 @@ import com.animeow.app.ui.theme.LocalMotionLevel
 import com.animeow.app.ui.theme.MotionLevel
 import com.animeow.app.ui.theme.SwipeAction
 import com.animeow.app.ui.theme.CoverBadgeStyle
+import com.animeow.app.data.preferences.CardProgressPlacement
 import com.animeow.app.ui.theme.CoverTitlePosition
 import com.animeow.app.ui.theme.RatingBadgeColorStyle
 import com.animeow.app.ui.preferences.ColorPickerDialog
@@ -176,6 +185,7 @@ import com.animeow.app.ui.tracker.LibraryDisplayItem
 import com.animeow.app.ui.tracker.BatchMetadataOptions
 import com.animeow.app.ui.tracker.BatchMetadataState
 import com.animeow.app.ui.tracker.AdvancedLibraryFilters
+import com.animeow.app.ui.tracker.FilmGroup
 import com.animeow.app.ui.tracker.TrackerViewModel
 import com.animeow.app.ui.tracker.TrackerHomeSections
 import java.nio.charset.Charset
@@ -183,11 +193,11 @@ import java.time.LocalDate
 import java.util.Locale
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.flow.first
 import kotlin.math.abs
 import kotlin.math.max
 
 internal val LocalTrackerStatusColors = compositionLocalOf<Map<String, Long>> { emptyMap() }
+internal val LocalTrackerSelectionMode = compositionLocalOf { false }
 internal val LocalSeriesQuickEdit = compositionLocalOf<((LibraryDisplayItem.SeriesItem) -> Unit)?> { null }
 
 @Composable
@@ -197,7 +207,7 @@ internal fun BoxScope.SelectionOverlay(
 ) {
     if (selected) {
         Box(
-            Modifier.fillMaxSize()
+            Modifier.matchParentSize()
                 .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)),
         )
         Icon(
@@ -221,7 +231,6 @@ fun TrackerScreen(
     onHomeLayoutSelected: (HomeLayout) -> Unit,
     onDetailLayoutSelected: (DetailLayout) -> Unit,
     onContentDensitySelected: (ContentDensity) -> Unit,
-    onMotionLevelSelected: (MotionLevel) -> Unit,
     onFontScaleChanged: (Float) -> Unit,
     onCornerScaleChanged: (Float) -> Unit,
     onGridColumnsChanged: (Int) -> Unit,
@@ -243,14 +252,20 @@ fun TrackerScreen(
     onAddAnime: () -> Unit = {},
     onDiscoveryRequested: () -> Unit = {},
     onImportRequested: () -> Unit = {},
+    onFollowListRequested: (() -> Unit)? = null,
     onGlobalSearchRequested: () -> Unit = {},
     onSelectionModeChanged: (Boolean) -> Unit = {},
     viewModel: TrackerViewModel = viewModel(),
 ) {
+    val visual = com.animeow.app.ui.visual.LocalVisual.current
+    val settings = visual?.draft?.appearance ?: settings
     androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) { viewModel.refreshHomeDate() }
     val libraryState by viewModel.libraryState.collectAsStateWithLifecycle()
     val app = LocalContext.current.applicationContext as com.animeow.app.AniMeowApplication
     val pendingAgentFilter by app.agentUiActionCoordinator.pendingFilter.collectAsStateWithLifecycle()
+    LaunchedEffect(collectionSubjectType, libraryState.isLoading) {
+        if (!libraryState.isLoading && collectionSubjectType != null) viewModel.enterCollection(collectionSubjectType)
+    }
     LaunchedEffect(pendingAgentFilter, libraryState.isLoading) {
         val req = pendingAgentFilter ?: return@LaunchedEffect
         if (!libraryState.isLoading) {
@@ -258,30 +273,27 @@ fun TrackerScreen(
             app.agentUiActionCoordinator.consumeFilter(req.id)
         }
     }
-    LaunchedEffect(collectionSubjectType, libraryState.isLoading) {
-        if (!libraryState.isLoading && collectionSubjectType != null) viewModel.setSubjectType(collectionSubjectType)
-    }
     val libraryItems = libraryState.items
     val isLoading = libraryState.isLoading
     val homeSections by viewModel.homeSections.collectAsStateWithLifecycle()
     val isDefaultMode by viewModel.isDefaultMode.collectAsStateWithLifecycle()
     val showHomeModules by viewModel.showHomeModules.collectAsStateWithLifecycle()
     val statusOptions by viewModel.statusOptions.collectAsStateWithLifecycle()
-    val actionStatusOptions by viewModel.actionStatusOptions.collectAsStateWithLifecycle()
-    val statusCounts by viewModel.statusCounts.collectAsStateWithLifecycle()
+    val statusCounts = libraryState.statusCounts
     val query by viewModel.query.collectAsStateWithLifecycle()
     val selectedStatus by viewModel.status.collectAsStateWithLifecycle()
     val selectedSort by viewModel.sort.collectAsStateWithLifecycle()
     val sortAscending by viewModel.sortAscending.collectAsStateWithLifecycle()
-    val trackerSettings by viewModel.trackerSettings.collectAsStateWithLifecycle()
+    val savedTracker by viewModel.trackerSettings.collectAsStateWithLifecycle()
+    val trackerSettings = visual?.draft?.tracker ?: savedTracker
     val bangumiSyncStatus by viewModel.bangumiSyncStatus.collectAsStateWithLifecycle()
     val bangumiSyncEnabled by viewModel.bangumiSyncEnabled.collectAsStateWithLifecycle()
     val bangumiShowHomeStatus by viewModel.bangumiShowHomeStatus.collectAsStateWithLifecycle()
     val selectedAnimeIds by viewModel.selectedAnimeIds.collectAsStateWithLifecycle()
+    val readingLabels by viewModel.readingLabels.collectAsStateWithLifecycle()
     val statusColors by viewModel.statusColors.collectAsStateWithLifecycle()
     val tags by viewModel.tags.collectAsStateWithLifecycle()
     val advancedFilters by viewModel.advanced.collectAsStateWithLifecycle()
-    val availableYears by viewModel.availableYears.collectAsStateWithLifecycle()
     val batchMetadataState by viewModel.batchMetadataState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
@@ -296,18 +308,19 @@ fun TrackerScreen(
     var batchProgressIds by remember { mutableStateOf<Set<Long>?>(null) }
     var showResetUnwatched by remember { mutableStateOf(false) }
     var showBangumiSyncStatus by remember { mutableStateOf(false) }
-    var showBatchTagSheet by remember { mutableStateOf(false) }
+    var batchTagIds by remember { mutableStateOf<Set<Long>?>(null) }
     var batchTagError by remember { mutableStateOf<String?>(null) }
     var showBatchDeleteDialog by remember { mutableStateOf(false) }
     var showBatchCoverSyncDialog by remember { mutableStateOf(false) }
-    var showBatchMetadataDialog by remember { mutableStateOf(false) }
+    var batchMetadataIds by remember { mutableStateOf<Set<Long>?>(null) }
     var showFilterSheet by remember { mutableStateOf(false) }
     var batchOperationBusy by remember { mutableStateOf(false) }
+    var pinSelectionCandidates by remember { mutableStateOf<List<AnimeEntity>?>(null) }
     val motionLevel = LocalMotionLevel.current
     val haptic = LocalHapticFeedback.current
     val feedbackView = LocalView.current
     val actionFeedback = com.animeow.app.ui.components.LocalActionFeedback.current
-    val spacing = (7 * settings.densityFor("tracker").scale).dp
+    val spacing = if (trackerSettings.cardGapDp >= 0) trackerSettings.cardGapDp.dp else (8 * settings.densityFor("tracker").scale).dp
     val visibleAnimeIds = remember(libraryItems) { libraryItems.flatMap { it.memberAnimeIds }.toSet() }
     val allVisibleSelected = visibleAnimeIds.isNotEmpty() && visibleAnimeIds.all(selectedAnimeIds::contains)
     val visibleAnimes = remember(libraryItems) { libraryItems.flatMap { item ->
@@ -316,8 +329,12 @@ fun TrackerScreen(
             is LibraryDisplayItem.SeriesItem -> item.members
         }
     }.distinctBy(AnimeEntity::id) }
-    val pinnedAnimes = remember(visibleAnimes) { visibleAnimes.filter { it.pinnedAt != null }
+    val pinnedAnimes = remember(visibleAnimes) { visibleAnimes.filter { it.pinnedAt != null }.distinctBy(AnimeEntity::id)
         .sortedWith(compareByDescending<AnimeEntity> { it.pinnedAt }.thenByDescending { it.id }) }
+    val seriesNameMap = remember(libraryItems) {
+        libraryItems.filterIsInstance<LibraryDisplayItem.SeriesItem>()
+            .associate { it.series.id to it.series.name }
+    }
     val allSelectedPinned = selectedAnimeIds.isNotEmpty() && selectedAnimeIds.all { id -> pinnedAnimes.any { it.id == id } }
 
     HandlePageAction(pageActions, PageAction.CUSTOMIZE_TRACKER) { showCustomizationSheet = true }
@@ -330,8 +347,9 @@ fun TrackerScreen(
 
     fun openItem(item: LibraryDisplayItem) {
         if (selectionMode) {
-            if (item is LibraryDisplayItem.AnimeItem) {
-                sharedTransitionState?.clearOrigin(item.anime.id)
+            when (item) {
+                is LibraryDisplayItem.AnimeItem -> sharedTransitionState?.clearOrigin(item.anime.id)
+                is LibraryDisplayItem.SeriesItem -> sharedTransitionState?.clearSeriesOrigin(item.series.id)
             }
             viewModel.toggleSelection(item.memberAnimeIds)
         } else {
@@ -361,14 +379,13 @@ fun TrackerScreen(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: IllegalArgumentException) {
-                if (showBatchTagSheet) batchTagError = error.message ?: fallbackMessage
-                snackbarHostState.showSnackbar(error.message?.takeIf(String::isNotBlank) ?: fallbackMessage)
+                val message = error.message?.takeIf(String::isNotBlank) ?: fallbackMessage
+                if (batchTagIds != null) batchTagError = message else snackbarHostState.showSnackbar(message)
             } catch (error: IllegalStateException) {
-                if (showBatchTagSheet) batchTagError = error.message ?: fallbackMessage
-                snackbarHostState.showSnackbar(error.message?.takeIf(String::isNotBlank) ?: fallbackMessage)
+                val message = error.message?.takeIf(String::isNotBlank) ?: fallbackMessage
+                if (batchTagIds != null) batchTagError = message else snackbarHostState.showSnackbar(message)
             } catch (_: Exception) {
-                if (showBatchTagSheet) batchTagError = fallbackMessage
-                snackbarHostState.showSnackbar(fallbackMessage)
+                if (batchTagIds != null) batchTagError = fallbackMessage else snackbarHostState.showSnackbar(fallbackMessage)
             } finally {
                 batchOperationBusy = false
             }
@@ -382,9 +399,16 @@ fun TrackerScreen(
             // Keep subsequent pin actions available while the undo message is visible.
             coroutineScope.launch {
                 snackbarHostState.currentSnackbarData?.dismiss()
+                val message = when {
+                    change.before.isEmpty() -> if (pinned) "所选作品均已置顶" else "所选作品均未置顶"
+                    pinned -> "已置顶 ${change.before.size} 部作品"
+                    else -> "已取消置顶 ${change.before.size} 部作品"
+                }
                 val result = snackbarHostState.showSnackbar(
-                    if (pinned) "已置顶 ${change.before.size} 部作品" else "已取消置顶 ${change.before.size} 部作品",
-                    actionLabel = "撤销", withDismissAction = true, duration = SnackbarDuration.Long,
+                    message,
+                    actionLabel = if (change.before.isNotEmpty()) "撤销" else null,
+                    withDismissAction = true,
+                    duration = SnackbarDuration.Long,
                 )
                 if (result == SnackbarResult.ActionPerformed) {
                     try {
@@ -400,30 +424,34 @@ fun TrackerScreen(
     }
 
     fun checkIn(anime: AnimeEntity) {
+        // A gesture begun just before entering selection mode can outlive the original card.
+        if (selectionMode) return
         coroutineScope.launch {
+            val unit = com.animeow.app.data.local.episodeUnitLabel(anime.subjectType)
             val change = viewModel.incrementProgress(
                 animeId = anime.id,
                 autoCompleteStatus = settings.autoCompleteStatus,
                 completionStatus = settings.completionStatus,
             )
             if (change == null) {
-                snackbarHostState.showSnackbar("《${anime.title}》已经达到总集数")
+                snackbarHostState.showSnackbar("《${anime.title}》已经达到总${unit}数")
                 return@launch
             }
             actionFeedback.confirm()
             val result = snackbarHostState.showSnackbar(
-                message = "《${anime.title}》已记录第 ${change.current} 集",
+                message = "《${anime.title}》${change.previous} → ${change.current} $unit",
                 actionLabel = "撤销",
                 withDismissAction = true,
                 duration = SnackbarDuration.Long,
             )
             if (result == SnackbarResult.ActionPerformed) {
-                viewModel.restoreProgress(change)
+                if (!viewModel.restoreProgress(change)) snackbarHostState.showSnackbar("记录已变化，未覆盖后续修改")
             }
         }
     }
 
     fun performSwipe(anime: AnimeEntity, action: SwipeAction) {
+        if (selectionMode) return
         when (action) {
             SwipeAction.NONE -> Unit
             SwipeAction.INCREMENT -> checkIn(anime)
@@ -467,19 +495,35 @@ fun TrackerScreen(
         viewModel.clearSelection()
     }
 
+    val effectiveSubject = collectionSubjectType?.takeUnless { it == "all" } ?: advancedFilters.subjectType
+    val statusLabels = if (effectiveSubject == "book") readingLabels else emptyMap()
+    val filterCount = advancedFilterCount(advancedFilters, collectionSubjectType)
+    val liveAction = effectiveSubject == com.animeow.app.data.local.SUBJECT_TYPE_LIVE_ACTION
+    val filmFiltered = liveAction && libraryState.filmGroup != FilmGroup.ALL
     val emptyLibraryContent: (@Composable () -> Unit)? = if (isLoading || libraryItems.isEmpty()) {
         {
             if (isLoading) {
-                val useGridSkeleton = settings.homeLayout == HomeLayout.POSTER_WALL ||
-                    (settings.homeLayout == HomeLayout.BENTO && trackerSettings.bentoCollectionLayout == BentoCollectionLayout.GRID)
+                val useGridSkeleton = when (settings.homeLayout) {
+                    HomeLayout.POSTER_WALL, HomeLayout.RECOMMEND_GRID, HomeLayout.TIME_LINE -> true
+                    HomeLayout.BENTO -> trackerSettings.bentoCollectionLayout == BentoCollectionLayout.GRID
+                    HomeLayout.CARD_FEED, HomeLayout.COMPACT_INDEX -> false
+                }
                 LibraryLoadingSkeleton(
                     rows = 3,
                     layout = if (useGridSkeleton) LibrarySkeletonLayout.GRID else LibrarySkeletonLayout.LIST,
-                    columns = settings.gridColumns,
+                    columns = readableGridColumns(settings.gridColumns),
+                    columnGap = spacing,
+                    rowGap = spacing,
+                    showTitleLine = settings.showTitle && settings.coverTitlePosition == CoverTitlePosition.BELOW,
+                    showInfoLine = trackerSettings.showCoverSubjectType || trackerSettings.showCoverUpdateWeekday ||
+                        (settings.showProgress && trackerSettings.showCoverProgress &&
+                            trackerSettings.progressPlacement == CardProgressPlacement.DEFAULT),
                     aspectRatio = settings.coverAspectRatio.ratio,
                 )
             } else EmptyLibraryCard(
-                hasFilters = query.isNotBlank() || selectedStatus != "全部" || advancedFilterCount(advancedFilters) > 0,
+                hasFilters = query.isNotBlank() || selectedStatus != "全部" || filterCount > 0 || filmFiltered,
+                liveAction = liveAction,
+                onSearch = onGlobalSearchRequested,
                 onClearFilters = {
                     viewModel.setSearchQuery("")
                     viewModel.setStatus("全部")
@@ -488,6 +532,7 @@ fun TrackerScreen(
                 onAddAnime = onAddAnime,
                 onDiscoveryRequested = onDiscoveryRequested,
                 onImportRequested = onImportRequested,
+                onFollowListRequested = onFollowListRequested.takeIf { collectionSubjectType in listOf(null, "all", "anime") },
             )
         }
     } else null
@@ -500,18 +545,27 @@ fun TrackerScreen(
                 currentSortAscending = sortAscending,
                 topSpacingScale = settings.topBarSpacing.scale,
                 onQueryChanged = viewModel::setSearchQuery,
-                placeholder = when (collectionSubjectType) { "anime" -> "搜索我的动画"; "book" -> "搜索我的书籍"; else -> "搜索动画与书籍" },
+                placeholder = when (collectionSubjectType) { "anime" -> "搜索我的动画"; "book" -> "搜索我的书籍"; "live_action" -> "搜索我的真人影视"; else -> "搜索我的作品" },
                 onSortRequested = { showSortSheet = true },
                 onFilterRequested = { showFilterSheet = true },
-                activeFilterCount = advancedFilterCount(if (collectionSubjectType in listOf("anime", "book")) advancedFilters.copy(subjectType = "all") else advancedFilters),
+                activeFilterCount = filterCount,
                 selectionMode = selectionMode,
                 onSelectionRequested = {
                     selectionMode = !selectionMode
                     if (!selectionMode) viewModel.clearSelection()
                 },
             )
+            if (liveAction && libraryState.hasFilms) {
+                StatusFilters(
+                    options = FilmGroup.entries.map { it.label },
+                    selected = libraryState.filmGroup.label,
+                    onSelected = { label -> viewModel.selectFilmGroup(FilmGroup.entries.first { it.label == label }) },
+                    showCount = false,
+                )
+            }
             StatusFilters(
                 options = statusOptions,
+                labels = statusLabels,
                 selected = selectedStatus,
                 onSelected = viewModel::setStatus,
                 counts = statusCounts,
@@ -551,22 +605,28 @@ fun TrackerScreen(
                     }
                 }
             }
-            if (advancedFilters.tagIds.isNotEmpty() || advancedFilters.years.isNotEmpty()) {
-                TextButton(onClick = { showFilterSheet = true }) {
-                    Text("已筛选：${advancedFilters.tagIds.size} 个标签 · ${advancedFilters.years.size} 个年份", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
+            ActiveFilterSummary(
+                filters = if (advancedFilters.subjectType == collectionSubjectType) advancedFilters.copy(subjectType = "all") else advancedFilters,
+                tags = tags,
+                onClearSubjectType = { viewModel.setSubjectType(collectionSubjectType ?: "all") },
+                onRemoveYear = viewModel::toggleYear,
+                onRemoveTag = viewModel::toggleTagFilter,
+                onToggleTagMode = { viewModel.setTagMatchAll(!advancedFilters.matchAllTags) },
+                query = query, status = statusLabels[selectedStatus] ?: selectedStatus, sort = selectedSort, ascending = sortAscending,
+                onClearQuery = { viewModel.setSearchQuery("") },
+                onClearStatus = { viewModel.setStatus("全部") },
+                onClearSort = viewModel::resetSort,
+            )
             if (!isLoading && !selectionMode) com.animeow.app.ui.tracker.PinnedAnimeShelf(
                 pinnedAnimes, onAnimeClick, { updatePinned(setOf(it), false) }, showPinBadges = settings.showPinBadges)
-            if (showHomeModules && !isLoading && !selectionMode) com.animeow.app.ui.tracker.HomeModulesPanel(
+            if (showHomeModules && !filmFiltered && !isLoading && !selectionMode) com.animeow.app.ui.tracker.HomeModulesPanel(
                 homeSections,
-                trackerSettings.copy(showRecentPlayback = trackerSettings.showRecentPlayback && advancedFilters.subjectType != "book"),
-                { id ->
-                    sharedTransitionState?.clearOrigin(id)
-                    onAnimeClick(id)
-                },
+                trackerSettings,
+                onAnimeClick,
                 onAnimeEdit,
                 ::checkIn,
+                subjectType = collectionSubjectType?.takeUnless { it == "all" } ?: advancedFilters.subjectType,
+                sectionSpacing = settings.sectionSpacing,
             )
 
         }
@@ -575,7 +635,11 @@ fun TrackerScreen(
     val quickSeries = libraryItems.filterIsInstance<LibraryDisplayItem.SeriesItem>().firstOrNull { it.series.id == quickSeriesId }
     if (quickSeries != null) SeriesQuickEditSheet(quickSeries, onDismiss = { quickSeriesId = null },
         onEdit = { quickSeriesId = null; onAnimeEdit(it) }, onProgress = ::checkIn,
-        onOpenSeries = { quickSeriesId = null; onSeriesClick(quickSeries.series.id) })
+        onOpenSeries = {
+            sharedTransitionState?.clearSeriesOrigin(quickSeries.series.id)
+            quickSeriesId = null
+            onSeriesClick(quickSeries.series.id)
+        })
     com.animeow.app.ui.tracker.SeriesGroupingHost(viewModel::groupDraggedAnime, onGrouped = {
         selectionMode = false
         viewModel.clearSelection()
@@ -584,7 +648,23 @@ fun TrackerScreen(
     val seriesQuickEditCallback = remember {
         { item: LibraryDisplayItem.SeriesItem -> quickSeriesId = item.series.id }
     }
-    CompositionLocalProvider(LocalTrackerStatusColors provides statusColors,
+    val cardSubject = collectionSubjectType?.takeIf { it in com.animeow.app.data.preferences.CardStyles.subjects } ?: "all"
+    val positions = remember(trackerSettings.visualOffsets, settings.homeLayout, cardSubject) {
+        val scope = com.animeow.app.data.preferences.CardOffsets.collectionScope(settings.homeLayout.storageKey, cardSubject)
+        com.animeow.app.ui.visual.Positions(scope, trackerSettings.visualOffsets)
+    }
+    val styles = remember(trackerSettings.visualStyles) {
+        com.animeow.app.data.preferences.CardStyles.decode(trackerSettings.visualStyles)
+    }
+    androidx.compose.runtime.LaunchedEffect(cardSubject, visual?.history) {
+        if (visual?.history != null) visual.subject = cardSubject
+    }
+    CompositionLocalProvider(com.animeow.app.ui.visual.LocalPositions provides positions,
+        com.animeow.app.ui.visual.LocalFieldStyles provides styles,
+        com.animeow.app.ui.visual.LocalCardSubject provides cardSubject,
+        com.animeow.app.ui.components.LocalReadingLabels provides readingLabels,
+        LocalTrackerStatusColors provides statusColors,
+        LocalTrackerSelectionMode provides selectionMode,
         LocalSeriesQuickEdit provides if (selectionMode || !settings.showSeriesEditButton) null else seriesQuickEditCallback) {
     Box(modifier = modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -701,8 +781,33 @@ fun TrackerScreen(
                 exit = motionFadeOut(),
             ) {
                 Column(Modifier.padding(bottom = LocalFloatingNavigationInset.current)) {
+                val selectedDisplayItems = libraryItems.filter { item ->
+                    item.memberAnimeIds.isNotEmpty() && item.memberAnimeIds.all(selectedAnimeIds::contains)
+                }
+                val singleSelectedItem = selectedDisplayItems.singleOrNull()
                 SelectionActions(
                     selectedCount = selectedAnimeIds.size,
+                    hiddenCount = selectedAnimeIds.count { it !in visibleAnimeIds },
+                    singleItemEditAppearance = if (singleSelectedItem != null && visual != null) {
+                        {
+                            selectionMode = false
+                            viewModel.clearSelection()
+                            visual.open(
+                                com.animeow.app.ui.visual.VisualOpenRequest(
+                                    targetItemKey = singleSelectedItem.stableKey,
+                                    initialPart = if (singleSelectedItem is LibraryDisplayItem.SeriesItem) {
+                                        com.animeow.app.ui.visual.Part.SERIES_CARD
+                                    } else {
+                                        com.animeow.app.ui.visual.Part.CARD
+                                    },
+                                    onExitRestore = {
+                                        selectionMode = false
+                                        viewModel.clearSelection()
+                                    },
+                                ),
+                            )
+                        }
+                    } else null,
                     allVisibleSelected = allVisibleSelected,
                     canSelectAll = visibleAnimeIds.isNotEmpty(),
                     onToggleSelectAll = {
@@ -713,16 +818,27 @@ fun TrackerScreen(
                         viewModel.clearSelection()
                     },
                     onChangeStatus = { showBatchStatusSheet = true },
-                    onEditProgress = if (collectionSubjectType == "book") null else {
+                    onEditProgress = if (effectiveSubject == "book") null else {
                         { batchProgressIds = selectedAnimeIds }
                     },
-                    onResetUnwatched = if (collectionSubjectType == "book") null else {
+                    onResetUnwatched = if (effectiveSubject == "book") null else {
                         { showResetUnwatched = true }
                     },
                     allPinned = allSelectedPinned,
-                    onTogglePinned = { updatePinned(selectedAnimeIds, !allSelectedPinned) },
-                    onChangeTags = { batchTagError = null; showBatchTagSheet = true },
-                    onAutoMatch = { showBatchMetadataDialog = true },
+                    onTogglePinned = {
+                        val targetPinned = !allSelectedPinned
+                        val selectedItems = libraryItems.filter { item ->
+                            item.memberAnimeIds.any(selectedAnimeIds::contains)
+                        }
+                        val selectedAnimes = visibleAnimes.filter { it.id in selectedAnimeIds }
+                        if (com.animeow.app.ui.tracker.shouldOpenPinSelectionSheet(selectedItems, selectedAnimes, targetPinned)) {
+                            pinSelectionCandidates = selectedAnimes
+                        } else {
+                            updatePinned(selectedAnimeIds, targetPinned)
+                        }
+                    },
+                    onChangeTags = { batchTagError = null; batchTagIds = selectedAnimeIds.toSet() },
+                    onAutoMatch = { batchMetadataIds = selectedAnimeIds.toSet() },
                     onSyncCovers = { showBatchCoverSyncDialog = true },
                     onDelete = { showBatchDeleteDialog = true },
                 )
@@ -750,6 +866,7 @@ fun TrackerScreen(
     }
     if (showCustomizationSheet) {
         HomeCustomizationSheet(
+            onVisual = { showCustomizationSheet = false; visual?.open() },
             settings = settings,
             trackerSettings = trackerSettings,
             onApplyPosterPreset = { preset ->
@@ -764,7 +881,6 @@ fun TrackerScreen(
             onLayoutSelected = onHomeLayoutSelected,
             onDetailLayoutSelected = onDetailLayoutSelected,
             onDensitySelected = onContentDensitySelected,
-            onMotionSelected = onMotionLevelSelected,
             onFontScaleChanged = onFontScaleChanged,
             onCornerScaleChanged = onCornerScaleChanged,
             onGridColumnsChanged = onGridColumnsChanged,
@@ -792,6 +908,7 @@ fun TrackerScreen(
             onStatusBadgeBackgroundChanged = viewModel::setStatusBadgeBackground,
             onStatusBadgeColorChanged = viewModel::setStatusBadgeCustomColor,
             onShowCoverRatingChanged = viewModel::setShowCoverRating,
+            onShowBangumiCardRatingChanged = viewModel::setShowBangumiCardRating,
             onShowCoverProgressChanged = viewModel::setShowCoverProgress,
             onShowCoverSubjectTypeChanged = viewModel::setShowCoverSubjectType,
             onShowCoverSeriesCountChanged = viewModel::setShowCoverSeriesCount,
@@ -823,6 +940,7 @@ fun TrackerScreen(
     }
     if (showBangumiSyncStatus) com.animeow.app.ui.cloud.BangumiSyncStatusDialog(onDismiss = { showBangumiSyncStatus = false })
     if (showFilterSheet) {
+        val availableYears by viewModel.availableYears.collectAsStateWithLifecycle()
         AdvancedFilterSheet(
             filters = advancedFilters,
             tags = tags,
@@ -833,16 +951,33 @@ fun TrackerScreen(
             onYearToggled = viewModel::toggleYear,
             onYearsCleared = viewModel::clearYears,
             onClear = { viewModel.clearAdvancedFilters(collectionSubjectType ?: "all") },
-            showSubjectType = collectionSubjectType !in listOf("anime", "book"),
+            showSubjectType = collectionSubjectType !in listOf("anime", "book", "live_action"),
             currentSort = selectedSort,
             ascending = sortAscending,
             onSortSelected = viewModel::setSort,
             onToggleDirection = viewModel::toggleSortDirection,
+            onVisualRequested = { showFilterSheet = false; visual?.open() },
             onDisplayRequested = { showFilterSheet = false; showCustomizationSheet = true },
             onManageRequested = { showFilterSheet = false; selectionMode = true },
             onGlobalSearchRequested = { showFilterSheet = false; onGlobalSearchRequested() },
             onDismissRequest = { showFilterSheet = false },
             filterPlans = { com.animeow.app.ui.tracker.TrackerFilterPlans(viewModel, !selectionMode, collectionSubjectType) },
+        )
+    }
+    pinSelectionCandidates?.let { candidates ->
+        com.animeow.app.ui.tracker.PinSelectionSheet(
+            candidates = candidates,
+            seriesNames = seriesNameMap,
+            statusOrder = statusOptions.filter { it != "全部" },
+            onConfirmPin = { ids ->
+                pinSelectionCandidates = null
+                updatePinned(ids, true)
+            },
+            onUnpinAll = { ids ->
+                pinSelectionCandidates = null
+                updatePinned(ids, false)
+            },
+            onDismiss = { pinSelectionCandidates = null },
         )
     }
     if (batchProgressIds != null || showResetUnwatched) {
@@ -873,7 +1008,9 @@ fun TrackerScreen(
         }
     }
     if (showBatchStatusSheet) {
+        val actionStatusOptions by viewModel.actionStatusOptions.collectAsStateWithLifecycle()
         BatchStatusSheet(
+            labels = statusLabels,
             options = actionStatusOptions,
             onSelected = { status ->
                 launchBatchOperation(
@@ -888,24 +1025,27 @@ fun TrackerScreen(
             onDismissRequest = { showBatchStatusSheet = false },
         )
     }
-    if (showBatchTagSheet) {
+    batchTagIds?.let { targets ->
         com.animeow.app.ui.components.BatchTagSheet(
             tags = tags,
-            selectedCount = selectedAnimeIds.size,
+            selectedCount = targets.size,
+            hiddenCount = targets.count { it !in visibleAnimeIds },
             busy = batchOperationBusy,
             errorMessage = batchTagError,
             onApply = { tagIds, remove, newTags ->
                 batchTagError = null
                 launchBatchOperation(
                     fallbackMessage = "批量修改标签失败，请重试",
-                    operation = { viewModel.updateTagsForSelected(tagIds, remove, newTags) },
+                    operation = { viewModel.updateTagsForSelected(tagIds, remove, newTags, targets) },
                 ) {
-                    selectionMode = false
-                    showBatchTagSheet = false
-                    snackbarHostState.showSnackbar(if (remove) "已从所选作品移除标签" else "已为所选作品添加标签")
+                    selectionMode = viewModel.selectedAnimeIds.value.isNotEmpty()
+                    batchTagIds = null
+                    coroutineScope.launch {
+                        snackbarHostState.showSnackbar(if (remove) "已从 ${targets.size} 部作品移除标签" else "已为 ${targets.size} 部作品添加标签")
+                    }
                 }
             },
-            onDismissRequest = { showBatchTagSheet = false },
+            onDismissRequest = { batchTagIds = null },
         )
     }
     if (showBatchDeleteDialog) {
@@ -960,14 +1100,16 @@ fun TrackerScreen(
             dismissButton = { TextButton(onClick = { showBatchCoverSyncDialog = false }) { Text("取消") } },
         )
     }
-    if (showBatchMetadataDialog) {
+    batchMetadataIds?.let { targets ->
         BatchMetadataOptionsDialog(
-            selectedCount = selectedAnimeIds.size,
+            previousReport = viewModel::previousMetadataReport,
+            selectedCount = targets.size,
+            hiddenCount = targets.count { it !in visibleAnimeIds },
             onStart = { options ->
-                showBatchMetadataDialog = false
-                viewModel.startBatchMetadataMatch(options)
+                batchMetadataIds = null
+                viewModel.startBatchMetadataMatch(options, targets)
             },
-            onDismissRequest = { showBatchMetadataDialog = false },
+            onDismissRequest = { batchMetadataIds = null },
         )
     }
     if (batchMetadataState.isRunning || batchMetadataState.message != null) {
@@ -997,12 +1139,6 @@ internal fun LibraryToolbar(
     selectionMode: Boolean,
     onSelectionRequested: () -> Unit,
 ) {
-    if (com.animeow.app.ui.legacy.LocalFrontendMode.current == com.animeow.app.ui.theme.FrontendMode.LEGACY) {
-        com.animeow.app.ui.legacy.ClassicLibraryToolbar(query, onQueryChanged,
-            "${currentSort.displayName} · ${if (currentSortAscending) "升序" else "降序"}", onSortRequested,
-            activeFilterCount, onFilterRequested, selectionMode, onSelectionRequested)
-        return
-    }
     com.animeow.app.ui.components.BrowseSearchField(
         query, onQueryChanged, placeholder,
         modifier = Modifier.padding(vertical = (4 * topSpacingScale).coerceAtLeast(2f).dp),
@@ -1017,6 +1153,8 @@ internal fun LibraryToolbar(
 @Composable
 internal fun SelectionActions(
     selectedCount: Int,
+    hiddenCount: Int = 0,
+    singleItemEditAppearance: (() -> Unit)? = null,
     allVisibleSelected: Boolean,
     canSelectAll: Boolean,
     onToggleSelectAll: () -> Unit,
@@ -1046,7 +1184,7 @@ internal fun SelectionActions(
         ) {
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "已选 $selectedCount 项",
+                    if (hiddenCount > 0) "已选 $selectedCount 项，其中 $hiddenCount 项不在当前列表" else "已选 $selectedCount 项",
                     modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -1063,13 +1201,22 @@ internal fun SelectionActions(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                if (singleItemEditAppearance != null) {
+                    SelectionActionButton(AppIcons.Palette, "编辑外观", true, singleItemEditAppearance, Modifier.weight(1f))
+                }
                 SelectionActionButton(AppIcons.Pin, if (allPinned) "取消置顶" else "置顶", selectedCount > 0, onTogglePinned, Modifier.weight(1f))
                 SelectionActionButton(AppIcons.Edit, "状态", selectedCount > 0, onChangeStatus, Modifier.weight(1f))
-                SelectionActionButton(AppIcons.Tag, "标签", selectedCount > 0, onChangeTags, Modifier.weight(1f))
+                if (singleItemEditAppearance == null) {
+                    SelectionActionButton(AppIcons.Tag, "标签", selectedCount > 0, onChangeTags, Modifier.weight(1f))
+                }
                 Box(Modifier.weight(1f)) {
                     SelectionActionButton(AppIcons.MoreVertical, "更多", selectedCount > 0 || onResetUnwatched != null,
                         { showMore = true }, Modifier.fillMaxWidth())
                     androidx.compose.material3.DropdownMenu(showMore, { showMore = false }) {
+                        if (singleItemEditAppearance != null) {
+                            androidx.compose.material3.DropdownMenuItem(text = { Text("修改标签") }, enabled = selectedCount > 0,
+                                onClick = { showMore = false; onChangeTags() })
+                        }
                         androidx.compose.material3.DropdownMenuItem(text = { Text("联网补全资料") }, enabled = selectedCount > 0,
                             onClick = { showMore = false; onAutoMatch() })
                         androidx.compose.material3.DropdownMenuItem(text = { Text("同步封面") }, enabled = selectedCount > 0,
@@ -1107,6 +1254,28 @@ internal fun SelectionActionButton(
 }
 
 @Composable
+private fun Modifier.statusSelection(active: Boolean): Modifier {
+    val motion = LocalMotionLevel.current
+    val color = MaterialTheme.colorScheme.secondaryContainer
+    if (motion == MotionLevel.NONE) return if (active) background(color) else this
+    val progress = animateFloatAsState(
+        targetValue = if (active) 1f else 0f,
+        animationSpec = motionAnimationSpec(if (active) 185 else 135),
+        label = "statusSelection",
+    )
+    // Only the background redraws during a selection. Text and hit targets stay in place.
+    return drawBehind {
+        val alpha = progress.value
+        if (alpha <= 0f) return@drawBehind
+        val insetPx = if (motion == MotionLevel.FULL) size.minDimension * 0.08f * (1f - alpha) else 0f
+        inset(insetPx) {
+            drawRoundRect(color = color, cornerRadius = CornerRadius(size.minDimension / 2f), alpha = alpha)
+        }
+    }
+}
+
+@Composable
+@OptIn(ExperimentalLayoutApi::class)
 internal fun StatusFilters(
     options: List<String>,
     selected: String,
@@ -1114,41 +1283,27 @@ internal fun StatusFilters(
     counts: Map<String, Int> = emptyMap(),
     showCount: Boolean = true,
     topSpacingScale: Float = 1f,
+    labels: Map<String, String> = emptyMap(),
 ) {
-    if (com.animeow.app.ui.legacy.LocalFrontendMode.current == com.animeow.app.ui.theme.FrontendMode.LEGACY) {
-        com.animeow.app.ui.legacy.ClassicStatusTabs(options, selected, onSelected, if (showCount) counts else emptyMap())
-        return
-    }
-    val statusListState = rememberLazyListState()
-    LaunchedEffect(selected, options) {
-        val index = options.indexOf(selected)
-        if (index < 0) return@LaunchedEffect
-        val layout = snapshotFlow { statusListState.layoutInfo }.first { it.totalItemsCount > 0 }
-        val item = layout.visibleItemsInfo.firstOrNull { it.index == index }
-        if (item == null || item.offset < layout.viewportStartOffset || item.offset + item.size > layout.viewportEndOffset) {
-            statusListState.animateScrollToItem(index)
-        }
-    }
-    LazyRow(
-        state = statusListState,
-        modifier = Modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(vertical = (2 * topSpacingScale).coerceAtLeast(1f).dp),
+    FlowRow(
+        modifier = Modifier.fillMaxWidth().padding(vertical = (2 * topSpacingScale).coerceAtLeast(1f).dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        items(options, key = { it }) { label ->
+        options.forEach { label ->
             val active = selected == label
             Surface(
                 shape = CircleShape,
-                color = if (active) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
-                modifier = Modifier.clip(CircleShape).semantics { this.selected = active }
+                color = Color.Transparent,
+                modifier = Modifier.clip(CircleShape).statusSelection(active).semantics { this.selected = active }
                     .clickable(role = Role.Tab, onClick = { onSelected(label) }),
             ) {
                 Row(
-                    Modifier.heightIn(min = 36.dp).padding(horizontal = 12.dp),
+                    Modifier.heightIn(min = 36.dp).padding(horizontal = if (options.size >= 6) 5.dp else 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    Text(label, style = MaterialTheme.typography.labelLarge,
+                    Text(labels[label] ?: label, style = MaterialTheme.typography.labelLarge,
                         fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                         color = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
                     if (showCount && (counts[label] ?: 0) > 0) Text((counts[label] ?: 0).toString(), style = MaterialTheme.typography.labelSmall.tabularNumbers,
@@ -1167,18 +1322,32 @@ internal fun ActiveFilterSummary(
     onRemoveYear: (String) -> Unit,
     onRemoveTag: (Long) -> Unit,
     onToggleTagMode: () -> Unit,
+    query: String,
+    status: String,
+    sort: LibrarySort,
+    ascending: Boolean,
+    onClearQuery: () -> Unit,
+    onClearStatus: () -> Unit,
+    onClearSort: () -> Unit,
 ) {
+    val sorted = sort != LibrarySort.RECENT || ascending
     val tagNames = remember(tags) { tags.associate { it.id to it.name } }
+    val fullMotion = LocalMotionLevel.current == MotionLevel.FULL
     AnimatedVisibility(
-        visible = advancedFilterCount(filters) > 0,
-        enter = motionFadeIn(),
-        exit = motionFadeOut(),
+        visible = advancedFilterCount(filters) > 0 || query.isNotBlank() || status != "全部" || sorted,
+        enter = if (fullMotion) motionExpandIn(185) else motionFadeIn(160),
+        exit = if (fullMotion) motionShrinkOut(150) else motionFadeOut(130),
     ) {
         LazyRow(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
             contentPadding = PaddingValues(vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (query.isNotBlank()) item("query") { RemovableFilterChip("关键词 · $query", onClearQuery) }
+            if (status != "全部") item("status") { RemovableFilterChip("状态 · $status", onClearStatus) }
+            if (sorted) item("sort") {
+                RemovableFilterChip("${sort.displayName} · ${if (ascending) "升序" else "降序"}", onClearSort)
+            }
             if (filters.subjectType != "all") {
                 item("subject") {
                     RemovableFilterChip(
@@ -1192,13 +1361,14 @@ internal fun ActiveFilterSummary(
             }
             items(filters.tagIds.sorted(), key = { "tag:$it" }) { tagId ->
                 RemovableFilterChip(
-                    label = tagNames[tagId] ?: "标签 $tagId",
+                    label = tagNames[tagId] ?: "标签已移除 #$tagId",
                     onRemove = { onRemoveTag(tagId) },
                 )
             }
             if (filters.tagIds.size > 1) {
                 item("tag-mode") {
                     InputChip(
+                        modifier = motionAnimateItem(),
                         selected = true,
                         onClick = onToggleTagMode,
                         label = { Text(if (filters.matchAllTags) "标签：全部满足" else "标签：任一满足") },
@@ -1210,8 +1380,9 @@ internal fun ActiveFilterSummary(
 }
 
 @Composable
-internal fun RemovableFilterChip(label: String, onRemove: () -> Unit) {
+private fun LazyItemScope.RemovableFilterChip(label: String, onRemove: () -> Unit) {
     InputChip(
+        modifier = motionAnimateItem(),
         selected = true,
         onClick = onRemove,
         label = { Text(label) },
@@ -1227,8 +1398,8 @@ internal fun RemovableFilterChip(label: String, onRemove: () -> Unit) {
 
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
-internal fun EmptyLibraryCard(hasFilters: Boolean, onClearFilters: () -> Unit,
-    onAddAnime: () -> Unit = {}, onDiscoveryRequested: () -> Unit = {}, onImportRequested: () -> Unit = {}) {
+internal fun EmptyLibraryCard(hasFilters: Boolean, liveAction: Boolean, onSearch: () -> Unit, onClearFilters: () -> Unit,
+    onAddAnime: () -> Unit = {}, onDiscoveryRequested: () -> Unit = {}, onImportRequested: () -> Unit = {}, onFollowListRequested: (() -> Unit)? = null) {
     Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         ElevatedCard(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 16.dp),
@@ -1243,12 +1414,20 @@ internal fun EmptyLibraryCard(hasFilters: Boolean, onClearFilters: () -> Unit,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (hasFilters) Icon(AppIcons.Search, null, Modifier.size(42.dp), tint = MaterialTheme.colorScheme.primary)
-                else androidx.compose.foundation.Image(
+                else if (liveAction) {
+                    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer) {
+                        Icon(AppIcons.Television, null, Modifier.padding(16.dp).size(36.dp))
+                    }
+                } else androidx.compose.foundation.Image(
                     painter = androidx.compose.ui.res.painterResource(com.animeow.app.R.drawable.brand_empty_library),
                     contentDescription = null, modifier = Modifier.size(88.dp),
                 )
                 Text(
-                    text = if (hasFilters) "没有符合条件的作品" else "资料库还是空的",
+                    text = when {
+                        hasFilters -> "没有符合条件的作品"
+                        liveAction -> "还没有收藏真人影视"
+                        else -> "资料库还是空的"
+                    },
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold,
                     textAlign = TextAlign.Center,
@@ -1256,6 +1435,8 @@ internal fun EmptyLibraryCard(hasFilters: Boolean, onClearFilters: () -> Unit,
                 Text(
                     text = if (hasFilters) {
                         "试试其他关键词，或清除筛选查看全部作品。"
+                    } else if (liveAction) {
+                        "收藏剧集、电影或特摄，随时记录进度。"
                     } else {
                         "从第一部喜欢的作品开始，记录你的观看时光。"
                     },
@@ -1265,10 +1446,14 @@ internal fun EmptyLibraryCard(hasFilters: Boolean, onClearFilters: () -> Unit,
                 )
                 if (hasFilters) FilledTonalButton(onClick = onClearFilters) { Text("清除搜索与筛选") }
                 else {
-                    Button(onClick = onDiscoveryRequested, modifier = Modifier.fillMaxWidth()) { Text("去发现喜欢的作品") }
+                    Button(onClick = if (liveAction) onSearch else onDiscoveryRequested, modifier = Modifier.fillMaxWidth()) {
+                        if (liveAction) Icon(AppIcons.Search, null, Modifier.padding(end = 6.dp).size(18.dp))
+                        Text(if (liveAction) "搜索真人影视" else "去发现喜欢的作品")
+                    }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
                         TextButton(onClick = onAddAnime) { Text("手动添加") }
                         TextButton(onClick = onImportRequested) { Text("导入已有资料") }
+                        onFollowListRequested?.let { open -> TextButton(onClick = open) { Text("B 站追番清单") } }
                     }
                 }
             }

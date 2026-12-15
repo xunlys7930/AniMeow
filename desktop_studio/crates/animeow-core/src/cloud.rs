@@ -66,7 +66,18 @@ pub struct BangumiAuthorizeStart {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BangumiDiffRow {
+    #[serde(default)]
+    pub local_fields: Value,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub pull_fields: Vec<String>,
+    #[serde(default)]
+    pub restore_rating: Option<Value>,
     pub subject_id: i64,
+    pub remote_subject_type: Option<i64>,
+    #[serde(default)]
+    pub remote_tags: Vec<String>,
     pub local_anime_id: Option<i64>,
     pub title: String,
     pub diff_kind: String, // "changed" | "only_remote" | "only_local"
@@ -1009,78 +1020,92 @@ fn status_to_bgm_type(status: &str) -> i64 {
         "看完" => 2,
         "在看" => 3,
         "搁置" => 4,
-        "弃坑" => 5,
+        "弃坑" | "抛弃" => 5,
         _ => 3,
     }
 }
 
+#[path = "bangumi_fields.rs"]
+pub mod bangumi_fields;
+#[path = "bangumi_media.rs"]
+pub mod bangumi_media;
+
 /// 通过后端 Bangumi 中继拉取本人番剧收藏并与本机 `animeow.db` 生成三栏差异对账单
 pub async fn bangumi_preview_diff(
     studio_data_dir: &Path,
-    local_animes: Vec<(i64, String, String, i64, i64, Option<i64>, Option<String>)>,
+    local_animes: Vec<(i64, String, String, i64, i64, Option<i64>, Option<String>, Value)>,
+    expected_bangumi_id: i64,
 ) -> Result<Vec<BangumiDiffRow>> {
     let mut remote_rows = Vec::new();
-    let mut offset = 0_usize;
-    let mut total_expected: Option<usize> = None;
+    for subject_type in [2, 6] {
+        let mut offset = 0_usize;
+        let mut total_expected: Option<usize> = None;
 
-    while total_expected.is_none() || remote_rows.len() < total_expected.unwrap_or(0) {
-        let page = cloud_json_request(
-            studio_data_dir,
-            Method::GET,
-            &format!(
-                "api/auth/bangumi/relay/me/collections?subject_type=2&limit=50&offset={offset}"
-            ),
-            None,
-            true,
-            25,
-        )
-        .await?;
+        while total_expected.is_none() || offset < total_expected.unwrap_or(0) {
+            let page = cloud_json_request(
+                studio_data_dir,
+                Method::GET,
+                &format!(
+                    "api/auth/bangumi/relay/me/collections?subject_type={subject_type}&limit=50&offset={offset}&expected_bangumi_id={expected_bangumi_id}"
+                ),
+                None,
+                true,
+                25,
+            )
+            .await?;
 
-        let total = page
-            .get("total")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| StudioError::InvalidInput("Bangumi 收藏总数返回异常".into()))?
-            as usize;
-        let arr = page
-            .get("data")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| StudioError::InvalidInput("Bangumi 收藏分页列表格式异常".into()))?;
+            let total = page
+                .get("total")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| StudioError::InvalidInput("Bangumi 收藏总数返回异常".into()))?
+                as usize;
+            let arr = page
+                .get("data")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| StudioError::InvalidInput("Bangumi 收藏分页列表格式异常".into()))?;
 
-        if let Some(prev_total) = total_expected {
-            if prev_total != total {
-                return Err(StudioError::InvalidInput(
-                    "Bangumi 收藏列表在读取期间发生变化，请重新点击预览对账".into(),
-                ));
+            if let Some(prev_total) = total_expected {
+                if prev_total != total {
+                    return Err(StudioError::InvalidInput(
+                        "Bangumi 收藏列表在读取期间发生变化，请重新点击预览对账".into(),
+                    ));
+                }
             }
-        }
-        total_expected = Some(total);
-        if arr.is_empty() {
-            break;
-        }
-        offset += arr.len();
-        remote_rows.extend(arr.iter().cloned());
-        if offset >= 2000 {
-            break;
+            total_expected = Some(total);
+            if (arr.is_empty() && offset < total) || offset + arr.len() > total {
+                return Err(StudioError::InvalidInput("收藏分页不完整，请重新读取".into()));
+            }
+            offset += arr.len();
+            remote_rows.extend(arr.iter().cloned().map(|item| (subject_type, item)));
         }
     }
 
-    // 索引本机已关联 Bangumi subject_id 的动画：(id, title, status, watched, total, rating100, ext_id)
+    // 索引本机已关联 Bangumi subject_id 的影视作品：(id, title, status, watched, total, rating100, ext_id)
     let mut local_by_bgm: HashMap<i64, (i64, String, String, i64, i64, Option<i64>)> =
         HashMap::new();
-    for (id, title, status, watched, total, rating, ext_id) in local_animes {
+    let mut snapshots = HashMap::new();
+    for (id, title, status, watched, total, rating, ext_id, fields) in local_animes {
+        snapshots.insert(id, fields);
         if let Some(sid) = ext_id.as_deref().and_then(|s| s.parse::<i64>().ok()) {
-            local_by_bgm.insert(sid, (id, title, status, watched, total, rating));
+            if local_by_bgm.insert(sid, (id, title, status, watched, total, rating)).is_some() {
+                return Err(StudioError::InvalidInput("同一 Bangumi 编号关联多部作品，请先整理".into()));
+            }
         }
     }
 
     let mut diffs = Vec::new();
     let mut seen_subjects = std::collections::HashSet::new();
 
-    for raw in &remote_rows {
-        let Some(subject_id) = raw.get("subject_id").and_then(|v| v.as_i64()) else {
-            continue;
+    for (subject_type, raw) in &remote_rows {
+        let Some(subject_id) = raw.get("subject_id").and_then(|v| v.as_i64()).filter(|v| *v>0) else {
+            return Err(StudioError::InvalidInput("收藏条目编号缺失，已停止对比".into()));
         };
-        seen_subjects.insert(subject_id);
+        if raw["subject_type"].as_i64().is_some_and(|kind| kind != *subject_type) {
+            return Err(StudioError::InvalidInput("Bangumi 收藏分类与请求不一致，请重新读取".into()));
+        }
+        if !seen_subjects.insert(subject_id) {
+            return Err(StudioError::InvalidInput("Bangumi 收藏分页出现重复作品，请重新读取".into()));
+        }
         let sub = raw.get("subject").unwrap_or(&Value::Null);
         let r_title = sub
             .get("name_cn")
@@ -1093,7 +1118,11 @@ pub async fn bangumi_preview_diff(
         let r_type = raw.get("type").and_then(|v| v.as_i64()).unwrap_or(3);
         let r_status = bgm_type_to_status(r_type).to_string();
         let r_ep = raw.get("ep_status").and_then(|v| v.as_i64()).unwrap_or(0);
-        let r_total = sub.get("eps").and_then(|v| v.as_i64()).unwrap_or(0);
+        let r_total = sub["total_episodes"].as_i64().filter(|total| *total > 0)
+            .or_else(|| sub["eps"].as_i64()).unwrap_or(0);
+        let fingerprint = bangumi_fields::fingerprint(raw, *subject_type)?;
+        let remote_tags = serde_json::from_value::<Vec<String>>(raw["tags"].clone())
+            .map_err(|_| StudioError::InvalidInput("收藏标签不完整".into()))?;
         let r_rate = raw
             .get("rate")
             .and_then(|v| v.as_i64())
@@ -1136,7 +1165,8 @@ pub async fn bangumi_preview_diff(
             local_by_bgm.get(&subject_id)
         {
             let l_rate_10 = l_rating.filter(|&r| r > 0).map(|r| (r + 5) / 10);
-            if *l_status != r_status || *l_watched != r_ep || l_rate_10 != r_rate {
+            // Include equal pairs so the client can establish a per-field baseline.
+            {
                 let local_summary = format!(
                     "{} · {}/{} 集 · {}",
                     l_status,
@@ -1151,7 +1181,10 @@ pub async fn bangumi_preview_diff(
                         .unwrap_or_else(|| "未评".into())
                 );
                 diffs.push(BangumiDiffRow {
+                local_fields: snapshots[lid].clone(), fingerprint, pull_fields: vec![], restore_rating: None,
                     subject_id,
+                    remote_subject_type: Some(*subject_type),
+                    remote_tags,
                     local_anime_id: Some(*lid),
                     title: l_title.clone(),
                     diff_kind: "changed".into(),
@@ -1168,7 +1201,14 @@ pub async fn bangumi_preview_diff(
             }
         } else {
             diffs.push(BangumiDiffRow {
+                local_fields: Value::Null, fingerprint, pull_fields: vec![], restore_rating: None,
                 subject_id,
+                remote_subject_type: Some(*subject_type),
+                remote_tags: {
+                    let mut tags = remote_tags;
+                    tags.extend(crate::studio_features::live_action_tags(sub, *subject_type));
+                    tags
+                },
                 local_anime_id: None,
                 title: r_title,
                 diff_kind: "only_remote".into(),
@@ -1189,7 +1229,10 @@ pub async fn bangumi_preview_diff(
         if !seen_subjects.contains(&sid) {
             let l_rate_10 = l_rating.filter(|&r| r > 0).map(|r| (r + 5) / 10);
             diffs.push(BangumiDiffRow {
+                local_fields: snapshots[&lid].clone(), fingerprint: None, pull_fields: vec![], restore_rating: None,
                 subject_id: sid,
+                remote_subject_type: Some(if snapshots[&lid]["kind"] == "live_action" { 6 } else { 2 }),
+                remote_tags: Vec::new(),
                 local_anime_id: Some(lid),
                 title: l_title,
                 diff_kind: "only_local".into(),
@@ -1237,6 +1280,11 @@ pub fn bangumi_apply_pull_to_local(
         }
         let ext_id = row.subject_id.to_string();
         let rating_100 = row.remote_rate_10.map(|r| r * 10);
+        let subject_type = match row.remote_subject_type {
+            Some(6) => "live_action",
+            Some(2) | None => "anime",
+            _ => return Err(StudioError::InvalidInput("Bangumi 收藏分类无效".into())),
+        };
         let existing_id = tx
             .query_row(
                 "SELECT id FROM animes WHERE externalSource = 'bangumi' AND externalId = ?1",
@@ -1246,33 +1294,22 @@ pub fn bangumi_apply_pull_to_local(
             .optional()?;
 
         if let Some(aid) = existing_id {
-            if prefer_remote_on_conflict {
-                tx.execute(
-                    "UPDATE animes SET
-                        deletedAt = NULL,
-                        status = ?1,
-                        watchedEpisodes = ?2,
-                        totalEpisodes = CASE WHEN ?3 > 0 THEN ?3 ELSE totalEpisodes END,
-                        rating = COALESCE(?4, rating),
-                        review = CASE WHEN (review IS NULL OR review = '') AND ?5 != '' THEN ?5 ELSE review END
-                     WHERE id = ?6",
-                    params![
-                        row.remote_status,
-                        row.remote_watched_eps,
-                        row.remote_total_eps,
-                        rating_100,
-                        row.remote_comment,
-                        aid
-                    ],
-                )?;
+            if row.local_anime_id != Some(aid) {
+                return Err(StudioError::InvalidInput("作品关联或回收站记录发生变化，请重新对比".into()));
+            }
+            if prefer_remote_on_conflict && !row.pull_fields.is_empty() {
+                bangumi_fields::apply(&tx, aid, row)?;
                 applied += 1;
             }
         } else {
+            if row.local_anime_id.is_some() {
+                return Err(StudioError::InvalidInput("作品已移除，请重新对比".into()));
+            }
             tx.execute(
                 "INSERT INTO animes (
                     title, coverUrl, status, rating, review, createdAt, airDate,
                     watchedEpisodes, totalEpisodes, subjectType, externalSource, externalId
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'anime', 'bangumi', ?10)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?11, 'bangumi', ?10)",
                 params![
                     row.title,
                     (!row.remote_cover_url.is_empty()).then_some(row.remote_cover_url.as_str()),
@@ -1284,8 +1321,12 @@ pub fn bangumi_apply_pull_to_local(
                     row.remote_watched_eps,
                     row.remote_total_eps,
                     ext_id,
+                    subject_type,
                 ],
             )?;
+            if !row.remote_tags.is_empty() {
+                crate::repository::append_anime_tags(&tx, tx.last_insert_rowid(), &row.remote_tags, false)?;
+            }
             applied += 1;
         }
     }
@@ -1301,41 +1342,55 @@ pub async fn bangumi_push_local_anime(
     local_status: &str,
     local_watched_eps: i64,
     local_rating_100: Option<i64>,
+    expected_bangumi_id: i64,
 ) -> Result<()> {
     let bgm_type = status_to_bgm_type(local_status);
     let mut col_body = json!({
         "subject_id": subject_id,
         "type": bgm_type,
+        "expected_bangumi_id": expected_bangumi_id,
     });
     if let Some(r100) = local_rating_100.filter(|&r| r > 0) {
         let rate_10 = ((r100 + 5) / 10).clamp(1, 10);
         col_body["rate"] = json!(rate_10);
     }
 
-    let _ = cloud_json_request(
+    if local_watched_eps > 0 {
+        col_body["progress_until"] = json!(local_watched_eps);
+    }
+    let result = cloud_json_request(
         studio_data_dir,
         Method::POST,
         "api/auth/bangumi/relay/collection",
         Some(col_body),
         true,
-        25,
+        60,
     )
     .await?;
 
-    if local_watched_eps > 0 {
-        let _ = cloud_json_request(
+    // Older relays ignore progress_until and return only the collection method.
+    if local_watched_eps > 0 && result.get("marked").and_then(Value::as_i64) != Some(local_watched_eps) {
+        let progress = cloud_json_request(
             studio_data_dir,
             Method::POST,
             "api/auth/bangumi/relay/episodes",
             Some(json!({
                 "subject_id": subject_id,
                 "watched_until": local_watched_eps,
-                "ensure_collection": true,
+                // 收藏已按本机状态写入，避免兜底以「在看」覆盖。
+                "ensure_collection": false,
+                "expected_bangumi_id": expected_bangumi_id,
             })),
             true,
             35,
         )
-        .await?;
+        .await
+        .map_err(|error| StudioError::InvalidInput(format!("收藏已提交，集数同步失败：{error}")))?;
+        if progress.get("marked").and_then(Value::as_i64).unwrap_or(0) < local_watched_eps {
+            return Err(StudioError::InvalidInput(
+                "收藏已提交，Bangumi 的分集信息不足，部分集数无法同步".into(),
+            ));
+        }
     }
 
     Ok(())
@@ -1392,6 +1447,7 @@ pub async fn search_vndb_and_cloud_games(
                 };
 
                 hits.push(RemoteCatalogHit {
+                    tags: Vec::new(),
                     kind: "game".into(),
                     external_source: ext_src,
                     external_id: ext_id,
@@ -1487,6 +1543,7 @@ pub async fn search_vndb_catalog(q: &str, direct: bool) -> Result<Vec<RemoteCata
                 .filter(|&r| r > 0.0)
                 .map(|r| (r / 10.0 * 10.0).round() / 10.0);
             hits.push(RemoteCatalogHit {
+                tags: Vec::new(),
                 kind: "game".into(),
                 external_source: "vndb".into(),
                 external_id: vid.to_string(),
@@ -1566,6 +1623,7 @@ pub async fn lookup_dlsite_audio_catalog(
             .unwrap_or("")
             .to_string();
         return Ok(vec![RemoteCatalogHit {
+            tags: Vec::new(),
             kind: "audio".into(),
             external_source: "dlsite".into(),
             external_id: code.clone(),
@@ -1622,6 +1680,7 @@ pub async fn lookup_dlsite_audio_catalog(
                 continue;
             }
             hits.push(RemoteCatalogHit {
+                tags: Vec::new(),
                 kind: "audio".into(),
                 external_source: "dlsite".into(),
                 external_id: code.clone(),
@@ -2476,12 +2535,14 @@ pub async fn search_bangumi_via_server_first(
         "book" => 1,
         "audio" => 3,
         "game" => 4,
+        "live_action" => 6,
         _ => 2,
     };
     let normalized_kind = match bgm_type {
         1 => "book",
         3 => "audio",
         4 => "game",
+        6 => "live_action",
         _ => "anime",
     };
 
@@ -2588,6 +2649,7 @@ fn parse_bgm_v0_search_hits(
         }
         if let Some(d) = parse_bgm_subject_to_discovery(item, normalized_kind, api_base) {
             hits.push(RemoteCatalogHit {
+                tags: crate::studio_features::live_action_tags(item, bgm_type),
                 kind: d.kind,
                 external_source: d.external_source,
                 external_id: d.external_id,

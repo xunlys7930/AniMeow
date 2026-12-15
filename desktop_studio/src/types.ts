@@ -1,4 +1,5 @@
-export type MediaCarrier = 'anime' | 'book' | 'game' | 'audio'
+export type FilmGroup = 'series' | 'movie' | 'tokusatsu'
+export type MediaCarrier = 'anime' | 'book' | 'live_action' | 'game' | 'audio'
 
 export type StudioThemeId = 'bunkobon' | 'sakuga' | 'halide' | 'cassette' | 'hinoki'
 
@@ -66,6 +67,7 @@ export interface MobilePassThroughInfo {
 }
 
 export interface CuratorItem {
+  filmGroups?: FilmGroup[]
   kind: MediaCarrier
   id: number
   syncKey: string
@@ -94,6 +96,8 @@ export interface CuratorItem {
   secondaryBangumiId?: string | null
   externalSource?: string | null
   externalId?: string | null
+  watchStartDate?: string | null
+  watchFinishDate?: string | null
   mobilePassThrough: MobilePassThroughInfo
 }
 
@@ -239,9 +243,18 @@ export interface CellPatch {
   seriesName?: string
   seriesRole?: string
   tags?: string[]
+  watchStartDate?: string
+  watchFinishDate?: string
+  recordWatchHistory?: boolean
+}
+
+export interface GuardedAnimeProgressResult {
+  updated: boolean
+  watchRecordId: number | null
 }
 
 export interface NewCuratorItemInput {
+  tags?: string[]
   kind: MediaCarrier
   title: string
   originalTitle?: string
@@ -289,6 +302,7 @@ export interface RemoteSubjectDetail {
 }
 
 export interface RemoteCatalogHit {
+  tags?: string[]
   kind: MediaCarrier
   externalSource: string
   externalId: string
@@ -444,8 +458,23 @@ export interface BangumiAuthorizeStart {
   state: string
 }
 
+export interface BangumiFields {
+  status: string
+  progress: number
+  rating: number | null
+  grade?: string | null
+  comment: string
+  tags: string[]
+}
+
 export interface BangumiDiffRow {
+  localFields: BangumiFields | null
+  remoteTags: string[]
+  fingerprint?: string
+  pullFields?: string[]
+  restoreRating?: BangumiFields
   subjectId: number
+  remoteSubjectType?: number | null
   localAnimeId: number | null
   title: string
   diffKind: 'changed' | 'only_remote' | 'only_local'

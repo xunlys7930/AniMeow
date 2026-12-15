@@ -247,9 +247,9 @@ pub(super) async fn exec_batch_keyword_search(
             .get("kind")
             .and_then(Value::as_str)
             .unwrap_or(if source == "book" { "book" } else { "anime" });
-        if !matches!(k, "anime" | "book") {
+        if !matches!(k, "anime" | "book" | "live_action") {
             return Err(StudioError::InvalidInput(
-                "bangumi/anime/book 检索的 kind 仅支持 anime 或 book。".into(),
+                "bangumi/anime/book 检索的 kind 仅支持 anime、live_action 或 book。".into(),
             ));
         }
         k.to_string()

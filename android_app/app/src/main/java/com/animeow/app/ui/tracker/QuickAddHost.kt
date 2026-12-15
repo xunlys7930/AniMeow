@@ -1,6 +1,8 @@
 package com.animeow.app.ui.tracker
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
@@ -51,7 +53,7 @@ internal fun rememberEbookImport(onNavigate: (String) -> Unit): () -> Unit {
 
 /** The sheet belongs to this tracker entry, including while its saved navigation state is restored. */
 @Composable
-internal fun QuickAddHost(requests: PageActionRequests, onNavigate: (String) -> Unit) {
+internal fun QuickAddHost(requests: PageActionRequests, collectionType: String = "all", onNavigate: (String) -> Unit) {
     val importEbook = rememberEbookImport(onNavigate)
     val pending by requests.pending.collectAsStateWithLifecycle()
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
@@ -59,68 +61,96 @@ internal fun QuickAddHost(requests: PageActionRequests, onNavigate: (String) -> 
     fun open(route: String) {
         if (requests.consume(PageAction.QUICK_ADD)) onNavigate(route)
     }
-    QuickAddSheet(
-        onDismissRequest = { requests.consume(PageAction.QUICK_ADD) },
-        onOnlineSearch = { open(AppDestination.DISCOVERY.pageRoute) },
-        onImageSearch = { open(IMAGE_SEARCH_ROUTE) },
-        onManualCreate = { open(EDITOR_ROUTE) },
-        onManualCreateBook = { open(BOOK_EDITOR_ROUTE) },
-        onImportLocalEbook = {
-            if (requests.consume(PageAction.QUICK_ADD)) {
-                importEbook()
-            }
-        },
-        onLegadoSync = { open(LEGADO_SYNC_ROUTE) },
-        onOpenNovelia = { open(NOVELIA_ROUTE) },
-        onBangumiImport = { open(BANGUMI_IMPORT_ROUTE) },
-        onSpreadsheetImport = { open(SPREADSHEET_TRANSFER_ROUTE) },
-    )
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun QuickAddSheet(
-    onDismissRequest: () -> Unit,
-    onOnlineSearch: () -> Unit,
-    onImageSearch: () -> Unit,
-    onManualCreate: () -> Unit,
-    onManualCreateBook: () -> Unit,
-    onBangumiImport: () -> Unit,
-    onSpreadsheetImport: () -> Unit,
-    onImportLocalEbook: () -> Unit = {},
-    onLegadoSync: () -> Unit = {},
-    onOpenNovelia: (() -> Unit)? = null,
-) {
-    StableModalBottomSheet(onDismissRequest = onDismissRequest) {
+    val preferences = LocalContext.current.getSharedPreferences("quick_add", 0)
+    val editors = mapOf("anime" to EDITOR_ROUTE, "book" to BOOK_EDITOR_ROUTE, "live_action" to LIVE_EDITOR_ROUTE)
+    val scoped = collectionType in editors
+    val overview = !scoped
+    val book = collectionType == "book"
+    val film = collectionType == "live_action"
+    var imports by rememberSaveable(collectionType) { mutableStateOf(false) }
+    var kind by rememberSaveable(collectionType) {
+        mutableStateOf(if (scoped) collectionType else preferences.getString("last_type", null)?.takeIf { it in editors } ?: "anime")
+    }
+    fun create() {
+        preferences.edit().putString("last_type", kind).apply()
+        open(editors.getValue(kind))
+    }
+    fun ebook() {
+        if (requests.consume(PageAction.QUICK_ADD)) importEbook()
+    }
+    StableModalBottomSheet(onDismissRequest = { requests.consume(PageAction.QUICK_ADD) }) {
+        BackHandler(enabled = imports) { imports = false }
+        val mainScroll = rememberScrollState()
+        val sourceScroll = rememberScrollState()
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .navigationBarsPadding()
-                .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
+            Modifier.fillMaxWidth().verticalScroll(if (imports) sourceScroll else mainScroll)
+                .navigationBarsPadding().padding(start = 12.dp, end = 12.dp, bottom = 16.dp),
         ) {
-            Text(
-                "快速添加",
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold,
-            )
-            Text(
-                "选择最适合当前资料来源的入口，之后仍可继续完整编辑。",
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            QuickAddAction(AppIcons.EditNote, "手动创建", "从空白表单创建动画，之后仍可修改作品类型", onManualCreate)
-            QuickAddAction(AppIcons.Book, "创建书籍", "直接以书籍类型创建作品", onManualCreateBook)
-            if (onOpenNovelia != null) {
-                QuickAddAction(AppIcons.CloudDownload, "获取小说", "从 Novelia 文库找书、下载和离线阅读", onOpenNovelia)
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                if (imports) TextButton(onClick = { imports = false }) { Text("返回") }
+                Text(
+                    when {
+                        imports -> "从其他地方导入"
+                        film -> "添加真人影视"
+                        book -> "添加书籍"
+                        overview -> "快速添加"
+                        else -> "添加动画"
+                    },
+                    modifier = Modifier.padding(8.dp),
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                )
             }
-            QuickAddAction(AppIcons.FileOpen, "导入本地电子书（TXT / EPUB）", "自动识别章节、封面与编码并打开阅读器", onImportLocalEbook)
-            QuickAddAction(AppIcons.Sync, "从《开源阅读》同步", "通过本地备份、WebDAV 或局域网服务同步书架进度", onLegadoSync)
-            QuickAddAction(AppIcons.Search, "从发现中在线搜索", "前往发现，从 Bangumi、AniList 或资料库查找", onOnlineSearch)
-            QuickAddAction(AppIcons.ImageSearch, "以图搜番", "上传截图识别动画、集数和时间点", onImageSearch)
-            QuickAddAction(AppIcons.CloudDownload, "导入 Bangumi 收藏", "按账号预检并合并公开收藏", onBangumiImport)
-            QuickAddAction(AppIcons.Table, "导入 Excel / CSV", "自定义列映射并预检批量数据", onSpreadsheetImport)
+            if (imports) {
+                if (overview || collectionType == "anime") {
+                    QuickAddAction(AppIcons.Table, "B 站追番清单", "从 CSV、XLSX 或 AniMeow 分页 JSON 导入动画") { open(FOLLOW_LIST_ROUTE) }
+                }
+                if (book || overview) {
+                    QuickAddAction(AppIcons.Sync, "从《开源阅读》同步", "本地备份、WebDAV 或局域网服务") { open(LEGADO_SYNC_ROUTE) }
+                    QuickAddAction(AppIcons.FileOpen, "导入本地电子书（TXT / EPUB）", "识别章节与封面，打开阅读器", ::ebook)
+                }
+                QuickAddAction(AppIcons.CloudDownload, "从 Bangumi 补齐收藏", "用绑定账号对比，选择缺少的作品") {
+                    open(if (overview) BANGUMI_ADD_ROUTE else "$BANGUMI_ADD_ROUTE?kind=$collectionType")
+                }
+                if (overview) {
+                    QuickAddAction(AppIcons.CloudDownload, "导入 Bangumi 公开收藏", "按用户名预览动画与真人影视") { open(BANGUMI_IMPORT_ROUTE) }
+                    QuickAddAction(AppIcons.Table, "导入 Excel / CSV", "自定义列映射并预检批量数据") { open(SPREADSHEET_TRANSFER_ROUTE) }
+                }
+                return@Column
+            }
+            val search = when {
+                film -> "搜索真人影视" to "剧集、电影或特摄"
+                book -> "搜索书籍资料" to "按书名查找并加入收藏"
+                overview -> "搜作品加入收藏" to "查找动画、书籍或真人影视"
+                else -> "搜索动画" to "查找番剧或动画电影"
+            }
+            QuickAddAction(AppIcons.Search, search.first, search.second) {
+                open("$GLOBAL_SEARCH_ROUTE?scope=" + if (overview) "online" else collectionType)
+            }
+            if (book || overview) {
+                QuickAddAction(AppIcons.Book, "获取小说", "从 Novelia 找可下载阅读的版本") { open(NOVELIA_ROUTE) }
+            }
+            if (book) QuickAddAction(AppIcons.FileOpen, "导入本地电子书（TXT / EPUB）", "从本机选文件并阅读", ::ebook)
+            if (overview) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(horizontal = 12.dp)) {
+                    listOf("anime" to "动画", "book" to "书籍", "live_action" to "真人影视").forEach { (id, name) ->
+                        FilterChip(selected = kind == id, onClick = { kind = id }, label = { Text(name) })
+                    }
+                }
+            }
+            val createLabel = when (kind) {
+                "live_action" -> "手动创建真人影视"
+                "book" -> "创建书籍"
+                else -> "手动创建动画"
+            }
+            QuickAddAction(AppIcons.EditNote, createLabel, "从空白表单开始", ::create)
+            if (!book && !film) QuickAddAction(AppIcons.ImageSearch, "以图搜番", "上传截图识别动画与集数") { open(IMAGE_SEARCH_ROUTE) }
+            QuickAddAction(AppIcons.CloudDownload, "从其他地方导入", when {
+                overview -> "B 站、Bangumi、开源阅读、电子书、表格"
+                !film && !book -> "B 站追番清单、Bangumi"
+                book -> "开源阅读、电子书、Bangumi"
+                else -> "从 Bangumi 补齐收藏"
+            }) { imports = true }
         }
     }
 }

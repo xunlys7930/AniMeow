@@ -107,10 +107,63 @@
         </activity-alias>
 
         <activity-alias
+            android:name=".icon_mint_green"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/launcher_mint_green"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".icon_mist_blue"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/launcher_mist_blue"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".icon_lavender"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/launcher_lavender"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".icon_original"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/app_icon_original"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- Keep retired launcher components reachable until first launch after an upgrade. -->
+        <activity-alias
             android:name=".icon_mint"
             android:enabled="false"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher_cat_mint"
+            android:icon="@drawable/app_icon"
             android:label="@string/app_name"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -123,7 +176,7 @@
             android:name=".icon_02"
             android:enabled="false"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher_02"
+            android:icon="@drawable/app_icon"
             android:label="@string/app_name"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -136,7 +189,7 @@
             android:name=".icon_04"
             android:enabled="false"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher_cat_04"
+            android:icon="@drawable/app_icon"
             android:label="@string/app_name"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -149,7 +202,7 @@
             android:name=".icon_06"
             android:enabled="false"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher_cat_06"
+            android:icon="@drawable/app_icon"
             android:label="@string/app_name"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -162,7 +215,7 @@
             android:name=".icon_07"
             android:enabled="false"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher_cat_07"
+            android:icon="@drawable/app_icon"
             android:label="@string/app_name"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -175,7 +228,7 @@
             android:name=".icon_08"
             android:enabled="false"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher_cat_08"
+            android:icon="@drawable/app_icon"
             android:label="@string/app_name"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -188,7 +241,7 @@
             android:name=".icon_09"
             android:enabled="false"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher_cat_09"
+            android:icon="@drawable/app_icon"
             android:label="@string/app_name"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -201,7 +254,7 @@
             android:name=".icon_12"
             android:enabled="false"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher_cat_12"
+            android:icon="@drawable/app_icon"
             android:label="@string/app_name"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -214,7 +267,7 @@
             android:name=".icon_13"
             android:enabled="false"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher_cat_13"
+            android:icon="@drawable/app_icon"
             android:label="@string/app_name"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -227,7 +280,7 @@
             android:name=".icon_14"
             android:enabled="false"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher_cat_14"
+            android:icon="@drawable/app_icon"
             android:label="@string/app_name"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -240,7 +293,7 @@
             android:name=".icon_15"
             android:enabled="false"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher_cat_15"
+            android:icon="@drawable/app_icon"
             android:label="@string/app_name"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -253,7 +306,7 @@
             android:name=".icon_16"
             android:enabled="false"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher_cat_16"
+            android:icon="@drawable/app_icon"
             android:label="@string/app_name"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -266,7 +319,7 @@
             android:name=".icon_18"
             android:enabled="false"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher_cat_18"
+            android:icon="@drawable/app_icon"
             android:label="@string/app_name"
             android:targetActivity=".MainActivity">
             <intent-filter>

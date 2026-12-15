@@ -39,11 +39,9 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.animeow.app.data.local.AnimeEntity
 import com.animeow.app.ui.anime.HeaderCard
-import com.animeow.app.ui.legacy.LocalFrontendMode
 import com.animeow.app.ui.theme.AniMeowTheme
 import com.animeow.app.ui.theme.AppearanceSettings
 import com.animeow.app.ui.theme.DetailLayout
-import com.animeow.app.ui.theme.FrontendMode
 import com.animeow.app.ui.theme.MotionLevel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -106,7 +104,6 @@ class ContinuityMotionUiTest {
                 val navController = rememberNavController()
                 CompositionLocalProvider(
                     LocalAnimeSharedTransitionState provides sharedState,
-                    LocalFrontendMode provides FrontendMode.MODERN,
                 ) {
                     SharedTransitionLayout(modifier = Modifier.fillMaxSize()) {
                         CompositionLocalProvider(LocalSharedTransitionScope provides this) {
@@ -208,6 +205,226 @@ class ContinuityMotionUiTest {
             }
             compose.waitForIdle()
             compose.onNodeWithTag("source_card").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun seriesSharedTransitionStateTracksOriginsSeparatelyFromAnime() {
+        val state = AnimeSharedTransitionState()
+        assertFalse(state.hasActiveSeriesOrigin(7L))
+        assertFalse(state.hasActiveSeriesOrigin(0L))
+        assertNull(state.seriesOriginFor(7L))
+
+        state.markOpening(7L, AnimeSharedOrigin.PLAYBACK)
+        state.markSeriesOpening(7L, SeriesSharedOrigin.TRACKER)
+
+        assertTrue(state.hasActiveOrigin(7L))
+        assertTrue(state.hasActiveSeriesOrigin(7L))
+        assertEquals(AnimeSharedOrigin.PLAYBACK, state.originFor(7L))
+        assertEquals(SeriesSharedOrigin.TRACKER, state.seriesOriginFor(7L))
+
+        assertNotEquals(
+            seriesSharedCoverKey(SeriesSharedOrigin.TRACKER, 7L),
+            animeSharedCoverKey(AnimeSharedOrigin.PLAYBACK, 7L),
+        )
+        assertNotEquals(
+            seriesSharedTitleKey(SeriesSharedOrigin.TRACKER, 7L),
+            seriesSharedTitleKey(SeriesSharedOrigin.SHELF, 7L),
+        )
+
+        state.clearOrigin(7L)
+        assertFalse(state.hasActiveOrigin(7L))
+        assertTrue(state.hasActiveSeriesOrigin(7L))
+
+        state.clearSeriesOrigin(7L)
+        assertFalse(state.hasActiveSeriesOrigin(7L))
+        assertNull(state.seriesOriginFor(7L))
+    }
+
+    @Test
+    fun seriesAndHomeModuleSharedTransitionsSupportMultiHopAndInterrupt() {
+        var motionLevel by mutableStateOf(MotionLevel.FULL)
+        var seriesTitle by mutableStateOf("物语系列")
+        var animeTitle by mutableStateOf("化物语")
+
+        compose.setContent {
+            AniMeowTheme(AppearanceSettings(motionLevel = motionLevel, detailLayout = DetailLayout.CLASSIC)) {
+                val sharedState = remember { AnimeSharedTransitionState() }
+                val navController = rememberNavController()
+                CompositionLocalProvider(
+                    LocalAnimeSharedTransitionState provides sharedState,
+                ) {
+                    SharedTransitionLayout(modifier = Modifier.fillMaxSize()) {
+                        CompositionLocalProvider(LocalSharedTransitionScope provides this) {
+                            NavHost(
+                                navController = navController,
+                                startDestination = "tracker",
+                                enterTransition = { fadeIn(tween(240)) },
+                                exitTransition = { fadeOut(tween(180)) },
+                                popEnterTransition = { fadeIn(tween(220)) },
+                                popExitTransition = { fadeOut(tween(200)) },
+                            ) {
+                                composable("tracker") {
+                                    CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
+                                        Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable {
+                                                        sharedState.markSeriesOpening(7L, SeriesSharedOrigin.TRACKER)
+                                                        navController.navigate("series/7")
+                                                    }
+                                                    .testTag("tracker_series_card"),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(80.dp, 112.dp)
+                                                        .seriesSharedCover(7L, SeriesSharedOrigin.TRACKER, RoundedCornerShape(12.dp))
+                                                        .background(MaterialTheme.colorScheme.primaryContainer),
+                                                )
+                                                Text(
+                                                    text = seriesTitle,
+                                                    modifier = Modifier.seriesSharedTitle(7L, SeriesSharedOrigin.TRACKER),
+                                                )
+                                            }
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable {
+                                                        sharedState.markOpening(42L, AnimeSharedOrigin.PLAYBACK)
+                                                        navController.navigate("detail/42")
+                                                    }
+                                                    .testTag("playback_card"),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(64.dp, 88.dp)
+                                                        .animeSharedCover(42L, AnimeSharedOrigin.PLAYBACK, RoundedCornerShape(8.dp))
+                                                        .background(MaterialTheme.colorScheme.secondaryContainer),
+                                                )
+                                                Text(
+                                                    text = animeTitle,
+                                                    modifier = Modifier.animeSharedTitle(42L, AnimeSharedOrigin.PLAYBACK),
+                                                )
+                                            }
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable {
+                                                        sharedState.markOpening(42L, AnimeSharedOrigin.HOME_CONTINUE)
+                                                        navController.navigate("detail/42")
+                                                    }
+                                                    .testTag("continue_card"),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(80.dp, 120.dp)
+                                                        .animeSharedCover(42L, AnimeSharedOrigin.HOME_CONTINUE, RoundedCornerShape(8.dp))
+                                                        .background(MaterialTheme.colorScheme.tertiaryContainer),
+                                                )
+                                                Text(
+                                                    text = animeTitle,
+                                                    modifier = Modifier.animeSharedTitle(42L, AnimeSharedOrigin.HOME_CONTINUE),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                composable(
+                                    route = "series/{seriesId}",
+                                    arguments = listOf(navArgument("seriesId") { type = NavType.LongType }),
+                                ) {
+                                    CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
+                                        val origin = sharedState.seriesOriginFor(7L)
+                                        Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+                                            Button(onClick = { navController.popBackStack() }) {
+                                                Text("返回收藏")
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(76.dp, 108.dp)
+                                                    .seriesSharedCover(7L, origin, RoundedCornerShape(12.dp))
+                                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                                            )
+                                            Text(
+                                                text = seriesTitle,
+                                                modifier = Modifier.seriesSharedTitle(7L, origin),
+                                            )
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable {
+                                                        sharedState.markOpening(42L, AnimeSharedOrigin.SERIES_DETAIL)
+                                                        navController.navigate("detail/42")
+                                                    }
+                                                    .testTag("series_member_card"),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(96.dp, 136.dp)
+                                                        .animeSharedCover(42L, AnimeSharedOrigin.SERIES_DETAIL, RoundedCornerShape(12.dp))
+                                                        .background(MaterialTheme.colorScheme.secondaryContainer),
+                                                )
+                                                Text(
+                                                    text = animeTitle,
+                                                    modifier = Modifier.animeSharedTitle(42L, AnimeSharedOrigin.SERIES_DETAIL),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                composable(
+                                    route = "detail/{animeId}",
+                                    arguments = listOf(navArgument("animeId") { type = NavType.LongType }),
+                                ) {
+                                    CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
+                                        val anime = AnimeEntity(
+                                            id = 42L,
+                                            title = animeTitle,
+                                            originalTitle = "Bakemonogatari",
+                                            status = "在看",
+                                            coverUrl = null,
+                                            studio = "SHAFT",
+                                        )
+                                        Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+                                            Button(onClick = { navController.popBackStack() }) {
+                                                Text("返回上一页")
+                                            }
+                                            HeaderCard(anime = anime, layout = DetailLayout.CLASSIC, onCoverClick = {})
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        listOf(MotionLevel.FULL, MotionLevel.REDUCED, MotionLevel.NONE).forEach { level ->
+            compose.runOnIdle {
+                motionLevel = level
+                seriesTitle = if (level == MotionLevel.REDUCED) "超长系列名称用于验证系列标题共享边界在多跳返回下的稳定表现" else "物语系列"
+                animeTitle = if (level == MotionLevel.REDUCED) "超长作品标题用于验证最近观看与系列内作品共享过渡" else "化物语"
+            }
+            compose.waitForIdle()
+            compose.onNodeWithTag("tracker_series_card").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("series_member_card").assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText("返回上一页").assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText("返回收藏").assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("playback_card").assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText("返回上一页").assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("continue_card").assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText("返回上一页").assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("tracker_series_card").assertIsDisplayed()
         }
     }
 }

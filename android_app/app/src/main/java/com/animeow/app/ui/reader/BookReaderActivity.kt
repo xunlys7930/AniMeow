@@ -639,12 +639,13 @@ internal fun ReaderBlockItem(
             )
         }
         is EbookBlock.Illustration -> {
+            var unavailable by remember(block.cacheFilePath) { mutableStateOf(false) }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
                     .background(theme.surfaceColor)
-                    .clickable {
+                    .clickable(enabled = !unavailable) {
                         onOpenIllustration(block.cacheFilePath, block.altText ?: chapterTitle)
                     }
                     .padding(6.dp),
@@ -652,6 +653,8 @@ internal fun ReaderBlockItem(
             ) {
                 AsyncImage(
                     model = File(block.cacheFilePath),
+                    onError = { unavailable = true },
+                    onSuccess = { unavailable = false },
                     contentDescription = block.altText ?: "章节插图",
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
@@ -660,7 +663,7 @@ internal fun ReaderBlockItem(
                         .clip(RoundedCornerShape(8.dp)),
                 )
                 Text(
-                    text = block.altText?.let { "$it · 点按放大查看" } ?: "点按插图全屏双指缩放",
+                    text = if (unavailable) "插图无法加载 · ${block.altText ?: "可继续阅读正文"}" else block.altText?.let { "$it · 点按放大查看" } ?: "点按插图全屏双指缩放",
                     color = theme.secondaryTextColor,
                     style = MaterialTheme.typography.labelSmall,
                     modifier = Modifier.padding(top = 6.dp),

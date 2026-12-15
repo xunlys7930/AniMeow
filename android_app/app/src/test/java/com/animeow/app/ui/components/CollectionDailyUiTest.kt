@@ -132,6 +132,42 @@ class CollectionDailyUiTest {
         }
     }
 
+    @Test fun twoHourPlaybackKeepsAVisibleProgressLineOnNarrowScreens() {
+        Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
+            controller.get().setContent {
+                MaterialTheme {
+                    CompositionLocalProvider(LocalDensity provides Density(2f, 1.6f)) {
+                        RecentPlaybackCard(PlaybackHistoryEntry("long", 1, "山间来信", "", "正片", 0,
+                            PlaybackCheckpoint("source", "work", "film", 3_600_000, 7_200_000)),
+                            {}, {}, Modifier.width(228.dp))
+                    }
+                }
+            }
+            controller.visible()
+            compose.waitForIdle()
+            val progress = compose.onNode(SemanticsMatcher.expectValue(
+                androidx.compose.ui.semantics.SemanticsProperties.ProgressBarRangeInfo,
+                androidx.compose.ui.semantics.ProgressBarRangeInfo(0.5f, 0f..1f)
+            )).assertIsDisplayed().assertWidthIsAtLeast(100.dp).getUnclippedBoundsInRoot()
+            val time = compose.onNodeWithText("1:00:00 / 2:00:00").assertIsDisplayed().getUnclippedBoundsInRoot()
+            val root = controller.get().window.decorView
+            val bitmap = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)
+            root.draw(Canvas(bitmap))
+            File("../../build/suite-review/playback-narrow.png").apply {
+                parentFile!!.mkdirs()
+                outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            }
+            bitmap.recycle()
+            compose.onNodeWithText("无封面", useUnmergedTree = true).assertDoesNotExist()
+            compose.onNodeWithContentDescription("打开封面作品详情：山间来信").assertHasClickAction()
+            // Material extends the 4 dp track's semantics to 24 dp around its centre.
+            val center = (progress.top + progress.bottom) / 2
+            assertTrue("$progress / $time", center - 2.dp >= time.bottom)
+            val action = compose.onNodeWithText("继续观看").assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertTrue(action.top >= center + 2.dp)
+        }
+    }
+
     @Test fun shortPlaybackCardUsesCoverSideForResumeAtNormalAndLargeTextSizes() {
         for (scale in listOf(1f, 1.4f)) {
             Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
@@ -154,8 +190,12 @@ class CollectionDailyUiTest {
                 val action = compose.onNodeWithText("继续观看").assertIsDisplayed().assertHeightIsAtLeast(48.dp).getUnclippedBoundsInRoot()
                 val header = compose.onNodeWithContentDescription("打开作品详情：约会大作战").getUnclippedBoundsInRoot()
                 assertTrue(action.left >= card.left + 64.dp)
-                assertTrue(action.top >= header.bottom)
-                if (scale == 1f) assertTrue("普通字号卡片不再为独立按钮占一整行", card.bottom - card.top <= 180.dp)
+                if (scale == 1f) {
+                    assertTrue(action.left >= header.right && action.top < header.bottom && action.bottom > header.top)
+                    assertTrue("普通字号卡片不再为独立按钮占一整行", card.bottom - card.top <= 120.dp)
+                } else {
+                    assertTrue(action.top >= header.bottom)
+                }
                 compose.onNodeWithText("继续观看").performClick()
                 assertEquals(1, resumed); assertEquals(0, opened)
                 compose.onNodeWithContentDescription("打开作品详情：约会大作战").performClick()

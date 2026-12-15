@@ -59,18 +59,19 @@ class TrashViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun permanentlyDelete(animeId: Long, onSuccess: () -> Unit = {}) {
+    fun permanentlyDelete(anime: AnimeEntity, onSuccess: () -> Unit = {}) {
+        val animeId = anime.id
         launchOperation(TrashOperation(TrashOperationType.PERMANENT_DELETE, animeId), onSuccess) {
-            val deleted = repository.permanentlyDeleteAnime(animeId)
+            val deleted = repository.permanentlyDeleteAnime(animeId, anime)
                 ?: error("作品已不存在，可能已被清理")
             cancelReminderSafely(animeId, "回收站 · 永久删除后清理提醒")
             "已永久删除《${deleted.title}》"
         }
     }
 
-    fun emptyTrash(onSuccess: () -> Unit = {}) {
+    fun emptyTrash(expected: List<AnimeEntity>, onSuccess: () -> Unit = {}) {
         launchOperation(TrashOperation(TrashOperationType.EMPTY), onSuccess) {
-            val deletedIds = repository.emptyTrash()
+            val deletedIds = repository.emptyTrash(expected)
             deletedIds.forEach { animeId ->
                 cancelReminderSafely(animeId, "回收站 · 清空后清理提醒")
             }

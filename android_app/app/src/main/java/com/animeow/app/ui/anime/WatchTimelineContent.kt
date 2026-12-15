@@ -49,6 +49,7 @@ fun WatchTimelineContent(anime: AnimeEntity, onEdit: () -> Unit, modifier: Modif
                 Text(finish?.format(WATCH_DATE_FORMAT) ?: "尚未记录", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             }
         }
+        if (!book) WorkRecordSummary(anime.id)
         watchDurationDays(anime.watchStartDate, anime.watchFinishDate)?.let { days ->
             Text("共 $days 天的${if (book) "阅读" else "追番"}旅程", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
         }

@@ -8,6 +8,8 @@
     "dialog:default",
     "updater:default",
     "core:window:allow-close",
+    "core:window:allow-set-size",
+    "core:window:allow-set-position",
     "core:window:allow-destroy",
     "core:window:allow-show",
     "core:window:allow-set-focus",

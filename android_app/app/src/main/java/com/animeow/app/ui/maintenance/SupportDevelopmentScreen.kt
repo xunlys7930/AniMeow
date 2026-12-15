@@ -183,7 +183,7 @@ fun SupportDevelopmentScreen(onBack: () -> Unit) {
                         val opened = runCatching {
                             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(page)))
                         }.isSuccess
-                        if (!opened) scope.launch { snackbar.showSnackbar("无法打开浏览器，请检查是否已安装浏览器") }
+                        if (!opened) scope.launch { snackbar.showSnackbar("无法打开浏览器，可保存下方二维码后扫码") }
                     },
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("前往爱发电") }

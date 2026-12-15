@@ -13,6 +13,8 @@ import java.time.LocalDate
 import java.time.ZoneId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -66,18 +68,38 @@ internal class DailyBroadcastViewModel(application: Application, private val sav
         val request = state.value
         _state.update { it.copy(loading = true, error = null) }
         job = viewModelScope.launch {
-            try {
-                val data = repository.dailyBroadcast(request.date, request.zone, forceRefresh)
-                _state.update { it.copy(data = data, loading = false) }
-            } catch (error: CancellationException) { throw error }
-            catch (error: Exception) {
-                val message = when (error) {
-                    is RemoteHttpException -> if (error.statusCode == 429) "查询次数较多，请稍后重试" else "放送来源暂时不可用，请稍后重试或检查资料访问方式"
-                    is IllegalStateException -> error.message ?: "放送资料暂时无法读取，请稍后重试"
-                    else -> "放送资料暂时无法读取，请检查网络后重试"
-                }
-                _state.update { it.copy(loading = false, error = message) }
+            _state.completeBroadcastLoad(request) {
+                repository.dailyBroadcast(request.date, request.zone, forceRefresh)
             }
         }
+    }
+}
+
+internal suspend fun MutableStateFlow<DailyBroadcastState>.completeBroadcastLoad(
+    request: DailyBroadcastState,
+    fetch: suspend () -> BroadcastDay,
+) {
+    val data = try {
+        fetch()
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Exception) {
+        currentCoroutineContext().ensureActive()
+        val message = when (error) {
+            is RemoteHttpException -> if (error.statusCode == 429) "查询次数较多，请稍后重试" else "放送来源暂时不可用，请稍后重试或检查资料访问方式"
+            is IllegalStateException -> error.message ?: "放送资料暂时无法读取，请稍后重试"
+            else -> "放送资料暂时无法读取，请检查网络后重试"
+        }
+        update { current ->
+            if (current.date == request.date && current.zone == request.zone) current.copy(loading = false, error = message)
+            else current
+        }
+        return
+    }
+    // A cancelled refresh can still return a fallback for the same date, including A → B → A.
+    currentCoroutineContext().ensureActive()
+    update { current ->
+        if (current.date == request.date && current.zone == request.zone) current.copy(data = data, loading = false, error = null)
+        else current
     }
 }

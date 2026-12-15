@@ -52,7 +52,7 @@ internal fun ThemeColorControls(settings: AppearanceSettings, onColor: (Long?) -
 internal fun RatingColorExplanation(style: RatingBadgeColorStyle) {
     val text = when (style) {
         RatingBadgeColorStyle.THEME_PRIMARY -> "使用主题主色；主题色未独立设置时，也跟随强调色的渐变与流动。"
-        RatingBadgeColorStyle.ACCENT -> "跟随强调色的纯色、渐变与流动；精简动效或系统关闭动画时显示静态配色。"
+        RatingBadgeColorStyle.ACCENT -> "跟随强调色的纯色、渐变与流动；弱化动效或系统关闭动画时显示静态配色。"
         else -> return
     }
     Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

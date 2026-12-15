@@ -7,6 +7,15 @@ import org.junit.Test
 
 class AppUpdateServiceTest {
     @Test
+    fun everyChannelMustMatchTheDeclaredVersion() {
+        check(matchesUpdateVersion(57, "", 57, "2.4.0"))
+        check(!matchesUpdateVersion(57, "2.4.0", 56, "2.4.0"))
+        check(matchesUpdateVersion(0, "v2.4.0", 57, "2.4.0"))
+        check(!matchesUpdateVersion(0, "", 57, ""))
+        check(!matchesUpdateVersion(0, "2.4.0", 56, "2.3.5"))
+    }
+
+    @Test
     fun legacyDefaultAliasDoesNotCreateASecondServerButton() {
         val options = normalizeUpdateDownloads(
             listOf(AppUpdateDownloadOption("默认", "https://example.com/api/download/latest/0")),

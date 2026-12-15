@@ -14,12 +14,11 @@ import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.navArgument
-import com.animeow.app.ui.maintenance.UpdateUiState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.animeow.app.ui.navigation.appComposable as composable
 
 internal fun NavGraphBuilder.maintenanceRoutes(
     navController: NavHostController,
-    updateState: UpdateUiState,
     updateViewModel: UpdateViewModel,
 ) {
     composable(DIAGNOSTICS_ROUTE) {
@@ -27,7 +26,7 @@ internal fun NavGraphBuilder.maintenanceRoutes(
     }
     composable(ABOUT_ROUTE) {
         AboutCenterScreen(
-            updateState = updateState,
+            updateState = updateViewModel.state.collectAsStateWithLifecycle().value,
             onBack = navController::navigateUp,
             onCheckUpdate = { updateViewModel.check() },
             onAutoCheckChanged = updateViewModel::setAutoCheckUpdates,
@@ -59,7 +58,9 @@ internal fun NavGraphBuilder.maintenanceRoutes(
         "$USER_MANUAL_ROUTE?query={query}",
         arguments = listOf(navArgument("query") { type = NavType.StringType; defaultValue = "" }),
     ) { entry ->
-        UserManualScreen(onBack = navController::navigateUp, initialQuery = entry.arguments?.getString("query").orEmpty())
+        UserManualScreen(onBack = navController::navigateUp, initialQuery = entry.arguments?.getString("query").orEmpty()) {
+            navController.navigate(it)
+        }
     }
 
 }

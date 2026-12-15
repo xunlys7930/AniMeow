@@ -13,6 +13,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         com.animeow.app.data.MediaSeriesMember::class,
         com.animeow.app.data.audio.AudioWork::class,
         AnimeEntity::class,
+        FollowImportReceipt::class,
+        RewatchEvent::class,
         com.animeow.app.data.games.GameEntity::class,
         com.animeow.app.data.games.GamePendingSync::class,
         TagEntity::class,
@@ -36,7 +38,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         com.animeow.app.data.reader.NoveliaVolume::class,
         com.animeow.app.data.reader.NoveliaBookmark::class,
     ],
-    version = 29,
+    version = 31,
     exportSchema = true,
 )
 abstract class AniMeowDatabase : RoomDatabase() {
@@ -78,6 +80,8 @@ abstract class AniMeowDatabase : RoomDatabase() {
                 MIGRATION_26_27,
                 MIGRATION_27_28,
                 MIGRATION_28_29,
+                MIGRATION_29_30,
+                MIGRATION_30_31,
             )
 
         @Volatile
@@ -113,6 +117,22 @@ abstract class AniMeowDatabase : RoomDatabase() {
                     },
                 ).build().also { instance = it }
             }
+
+        private val MIGRATION_30_31 = object : Migration(30, 31) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""CREATE TABLE IF NOT EXISTS rewatch_events (
+                    id TEXT NOT NULL PRIMARY KEY, animeId INTEGER NOT NULL, sequence INTEGER NOT NULL,
+                    roundId TEXT NOT NULL, action TEXT NOT NULL, episode INTEGER NOT NULL, total INTEGER NOT NULL,
+                    recordedAt TEXT NOT NULL, FOREIGN KEY(animeId) REFERENCES animes(id) ON DELETE CASCADE)""")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_rewatch_events_animeId_sequence ON rewatch_events(animeId, sequence)")
+            }
+        }
+
+        private val MIGRATION_29_30 = object : Migration(29, 30) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS follow_import_receipts (animeId INTEGER NOT NULL PRIMARY KEY, importedAt INTEGER NOT NULL, fingerprint TEXT NOT NULL)")
+            }
+        }
 
         private val MIGRATION_28_29 = object : Migration(28, 29) {
             override fun migrate(db: SupportSQLiteDatabase) {

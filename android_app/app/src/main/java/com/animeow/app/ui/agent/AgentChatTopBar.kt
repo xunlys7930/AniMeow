@@ -56,7 +56,7 @@ internal fun AgentChatTopBar(
     var showMoreMenu by remember { mutableStateOf(false) }
     TopAppBar(
         colors = TopAppBarDefaults.topAppBarColors(
-            containerColor = MaterialTheme.colorScheme.surface,
+            containerColor = agentPageColors().topBar,
             scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
         ),
         title = {

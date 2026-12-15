@@ -50,6 +50,7 @@ internal class AgentRunManager(
     private val appearancePreferences: AppearancePreferences? = null,
     private val trackerPreferences: TrackerPreferences? = null,
     private val uiActionCoordinator: AgentUiActionCoordinator? = null,
+    activeRunState: MutableStateFlow<Map<Long, ActiveRunState>> = MutableStateFlow(emptyMap()),
 ) {
     private val agentDao = agentDatabase.agentDao()
     private val orchestrator = AgentOrchestrator(
@@ -58,7 +59,7 @@ internal class AgentRunManager(
     )
 
     private val jobs = ConcurrentHashMap<Long, Job>()
-    private val _activeRuns = MutableStateFlow<Map<Long, ActiveRunState>>(emptyMap())
+    private val _activeRuns = activeRunState
     val activeRuns: StateFlow<Map<Long, ActiveRunState>> = _activeRuns.asStateFlow()
 
     private val _lastErrors = MutableStateFlow<Map<Long, String>>(emptyMap())

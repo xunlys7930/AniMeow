@@ -34,6 +34,7 @@ internal fun CollectionFilterPlans(
     onApply: (CollectionFilterConditions) -> String?,
 ) {
     val context = LocalContext.current
+    val readingLabels = LocalReadingLabels.current
     val preferences = remember(context) { CollectionFilterPreferences(context) }
     var plans by remember { mutableStateOf<List<CollectionFilterPlan>?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -52,10 +53,18 @@ internal fun CollectionFilterPlans(
         catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { error = "筛选方案暂时无法读取，请重试" }
     }
-    val selected = plans?.firstOrNull { it.id == activeIds[sessionKey] }
-    fun save(plan: CollectionFilterPlan) { scope.launch {
+    val selected = plans?.firstOrNull {
+        it.id == activeIds[sessionKey] && it.module == module &&
+            (requiredSubjectType == null || it.conditions.subjectType == requiredSubjectType)
+    }
+    fun save(plan: CollectionFilterPlan, activate: Boolean = true) { scope.launch {
         busy = true
-        try { preferences.save(plan); activeCollectionPlans.update { it + (sessionKey to plan.id) }; naming = false; error = null }
+        try {
+            preferences.save(plan)
+            if (activate) activeCollectionPlans.update { it + (sessionKey to plan.id) }
+            naming = false
+            error = null
+        }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (failure: IllegalArgumentException) { error = failure.message ?: "请检查方案名称和条件" }
         catch (_: Exception) { error = "方案未能保存，请重试；当前条件已保留" }
@@ -80,7 +89,7 @@ internal fun CollectionFilterPlans(
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(plan.name, style = MaterialTheme.typography.titleSmall)
                     if (missing.isEmpty()) Text(
-                        collectionFilterSummary(plan.conditions, module).let { if (expanded) it else it.replace("\n", " · ") },
+                        collectionFilterSummary(plan.conditions, module, readingLabels).let { if (expanded) it else it.replace("\n", " · ") },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = if (expanded) Int.MAX_VALUE else 2,
@@ -127,7 +136,7 @@ internal fun CollectionFilterPlans(
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         } }, confirmButton = { TextButton(enabled = name.isNotBlank() && !busy, onClick = {
             val previous = plans?.firstOrNull { it.id == editingId }
-            save(CollectionFilterPlan(previous?.id ?: UUID.randomUUID().toString(), name.trim(), module, previous?.conditions ?: current.normalized()))
+            save(CollectionFilterPlan(previous?.id ?: UUID.randomUUID().toString(), name.trim(), module, previous?.conditions ?: current.normalized()), activate = previous == null)
         }) { Text("保存") } }, dismissButton = { TextButton(enabled = !busy, onClick = { naming = false }) { Text("取消") } })
     if (deleting != null) AlertDialog(onDismissRequest = { if (!busy) deleting = null }, title = { Text("删除筛选方案？") },
         text = { Text("作品和个人记录会保留。") }, confirmButton = { TextButton(enabled = !busy, onClick = { scope.launch {
@@ -139,9 +148,16 @@ internal fun CollectionFilterPlans(
         } }) { Text("删除") } }, dismissButton = { TextButton(enabled = !busy, onClick = { deleting = null }) { Text("保留") } })
 }
 
-internal fun collectionFilterSummary(value: CollectionFilterConditions, module: String): String = buildList {
-    if (module == "library") add("类型：" + when (value.subjectType) { "anime" -> "动画"; "book" -> "书籍"; else -> "全部作品" })
-    add("状态：${value.status} · ${value.query.ifBlank { "不限关键词" }}")
+internal fun collectionFilterSummary(value: CollectionFilterConditions, module: String, readingLabels: Map<String, String> = emptyMap()): String = buildList {
+    if (module == "library") {
+        val type = if (value.subjectType == "all") "全部作品" else com.animeow.app.data.local.subjectTypeDisplayName(value.subjectType)
+        val group = if (value.subjectType == "live_action") com.animeow.app.ui.tracker.FilmGroup.entries
+            .firstOrNull { it.storageKey == value.filmGroup }?.label else null
+        add("类型：" + listOfNotNull(type, group).joinToString(" · "))
+    }
+    if (module == "audio") add("排序：${AudioSortOption.fromStorage(value.sort).label}")
+    val status = if (value.subjectType == "book") readingLabels[value.status] ?: value.status else value.status
+    add("状态：$status · ${value.query.ifBlank { "不限关键词" }}")
     if (value.tags.isNotEmpty()) add("标签：${value.tags.joinToString("、")}" + if (module == "library") (if (value.matchAllTags) "（同时包含）" else "（包含任一）") else "")
     if (value.years.isNotEmpty()) add("年份：${value.years.joinToString("、")}")
     if (module == "library") add("排序：${com.animeow.app.ui.tracker.LibrarySort.fromStorage(value.sort).displayName} · ${if (value.ascending) "升序" else "降序"}")

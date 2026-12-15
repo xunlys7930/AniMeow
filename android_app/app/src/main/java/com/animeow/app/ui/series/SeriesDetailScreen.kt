@@ -27,6 +27,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,7 +43,25 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.CompositionLocalProvider
+import com.animeow.app.data.preferences.CardStyles
+import com.animeow.app.data.preferences.FieldStyle
+import com.animeow.app.data.preferences.SeriesHeroElement
+import com.animeow.app.ui.screens.CollectionTitle
+import com.animeow.app.ui.theme.densityFor
+import com.animeow.app.ui.visual.LocalCardSubject
+import com.animeow.app.ui.visual.LocalFieldStyles
+import com.animeow.app.ui.visual.LocalPositions
+import com.animeow.app.ui.visual.LocalVisual
+import com.animeow.app.ui.visual.Part
+import com.animeow.app.ui.visual.Positions
+import com.animeow.app.ui.visual.VisualOpenRequest
+import com.animeow.app.ui.visual.VisualPage
+import com.animeow.app.ui.visual.VisualScroll
+import com.animeow.app.ui.visual.visual
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -90,8 +114,10 @@ import coil.compose.AsyncImage
 import com.animeow.app.data.local.AnimeEntity
 import com.animeow.app.data.local.WatchStatusEntity
 import com.animeow.app.data.local.animeRatingSortValue
+import com.animeow.app.data.local.SUBJECT_TYPE_LIVE_ACTION
 import com.animeow.app.data.local.normalizeSubjectType
 import com.animeow.app.data.local.subjectTypeDisplayName
+import com.animeow.app.data.local.SeriesLinkedCrossMediaEntry
 import com.animeow.app.data.preferences.TrackerSettings
 import com.animeow.app.data.preferences.SeriesSort
 import com.animeow.app.ui.components.StableModalBottomSheet
@@ -100,12 +126,16 @@ import com.animeow.app.ui.components.BatchTagSheet
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import com.animeow.app.ui.components.AnimeSharedOrigin
+import com.animeow.app.ui.components.LocalAnimeSharedTransitionState
 import com.animeow.app.ui.components.WatchStatusBadge
+import com.animeow.app.ui.components.animeSharedCover
+import com.animeow.app.ui.components.animeSharedTitle
 import com.animeow.app.ui.components.motionAnimateItem
 import com.animeow.app.ui.components.motionBarEnter
 import com.animeow.app.ui.components.motionBarExit
-import com.animeow.app.ui.components.motionExpandIn
-import com.animeow.app.ui.components.motionShrinkOut
+import com.animeow.app.ui.components.seriesSharedCover
+import com.animeow.app.ui.components.seriesSharedTitle
 import com.animeow.app.ui.preferences.AppearanceViewModel
 import com.animeow.app.ui.theme.CoverTitlePosition
 import com.animeow.app.ui.tracker.TrackerViewModel
@@ -129,11 +159,18 @@ fun SeriesDetailScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val selectedIds by viewModel.selectedIds.collectAsStateWithLifecycle()
     val batchState by viewModel.batchMetadataState.collectAsStateWithLifecycle()
-    val appearance by appearanceViewModel.settings.collectAsStateWithLifecycle()
+    val visual = LocalVisual.current
+    val savedAppearance by appearanceViewModel.settings.collectAsStateWithLifecycle()
+    val appearance = visual?.draft?.appearance ?: savedAppearance
     val pageScale = com.animeow.app.ui.theme.LocalContentDensity.current.scale
-    val trackerSettings by trackerViewModel.trackerSettings.collectAsStateWithLifecycle()
+    val savedTracker by trackerViewModel.trackerSettings.collectAsStateWithLifecycle()
+    val trackerSettings = visual?.draft?.tracker ?: savedTracker
+    val seriesStyles = remember(trackerSettings.visualStyles) {
+        CardStyles.decode(trackerSettings.visualStyles)
+    }
     val snackbar = remember { SnackbarHostState() }
     val feedback = com.animeow.app.ui.components.LocalActionFeedback.current
+    val sharedTransitionState = LocalAnimeSharedTransitionState.current
     val sort = state.displaySettings.sort
     val ascending = state.displaySettings.ascending
     val columnsOverride = state.displaySettings.columnsOverride
@@ -144,56 +181,110 @@ fun SeriesDetailScreen(
     var typeFilter by rememberSaveable { mutableStateOf<String?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
     var showSearch by rememberSaveable { mutableStateOf(false) }
+    var focusSearch by remember { mutableStateOf(false) }
+    // Keep the saved scroll position even if the data flow briefly emits its loading state on return.
+    val gridState = rememberLazyGridState()
     var showEdit by rememberSaveable { mutableStateOf(false) }
     var showCoverSheet by rememberSaveable { mutableStateOf(false) }
     var showAddSheet by rememberSaveable { mutableStateOf(false) }
     var showDisplaySheet by rememberSaveable { mutableStateOf(false) }
     var showStatusSheet by rememberSaveable { mutableStateOf(false) }
-    var tagAction by remember { mutableStateOf<TagAction?>(null) }
+    var tagAction by remember { mutableStateOf<Pair<TagAction, Set<Long>>?>(null) }
     var showRemoveConfirmation by rememberSaveable { mutableStateOf(false) }
     var showTrashConfirmation by rememberSaveable { mutableStateOf(false) }
-    var showMetadataOptions by rememberSaveable { mutableStateOf(false) }
+    var metadataTargets by rememberSaveable { mutableStateOf<LongArray?>(null) }
     var showCoverViewer by rememberSaveable { mutableStateOf(false) }
+    var showPinSheet by rememberSaveable { mutableStateOf(false) }
     var activeCrossMediaKey by rememberSaveable { mutableStateOf<String?>(null) }
     val tagScope = rememberCoroutineScope()
     var tagBusy by remember { mutableStateOf(false) }
     var tagError by remember { mutableStateOf<String?>(null) }
 
     val selected = selectedIds.isNotEmpty()
+    val allSelectedPinned = selected && state.animes
+        .filter { it.id in selectedIds }
+        .let { list -> list.isNotEmpty() && list.all { it.pinnedAt != null } }
+
+    fun updateSeriesPins(ids: Set<Long>, pinned: Boolean, clearSelectionAfter: Boolean) {
+        if (ids.isEmpty()) return
+        tagScope.launch {
+            try {
+                val change = viewModel.setPinned(ids, pinned)
+                if (clearSelectionAfter) viewModel.clearSelection()
+                val message = when {
+                    change.before.isEmpty() -> if (pinned) "所选作品均已置顶" else "所选作品均未置顶"
+                    pinned -> "已置顶 ${change.before.size} 部作品"
+                    else -> "已取消置顶 ${change.before.size} 部作品"
+                }
+                snackbar.currentSnackbarData?.dismiss()
+                val result = snackbar.showSnackbar(
+                    message,
+                    actionLabel = if (change.before.isNotEmpty()) "撤销" else null,
+                    withDismissAction = true,
+                    duration = androidx.compose.material3.SnackbarDuration.Long,
+                )
+                if (result == androidx.compose.material3.SnackbarResult.ActionPerformed) {
+                    try {
+                        viewModel.restorePins(change)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        snackbar.showSnackbar("暂时无法撤销置顶设置，请重试")
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                snackbar.showSnackbar("置顶设置失败，请重试")
+            }
+        }
+    }
     val densityColumnAdjustment = when (appearance.pageDensities["series"]) {
         com.animeow.app.ui.theme.ContentDensity.COMPACT -> 1
         com.animeow.app.ui.theme.ContentDensity.SPACIOUS -> -1
         else -> 0
     }
-    val effectiveColumns = columnsOverride ?: (appearance.gridColumns + densityColumnAdjustment).coerceIn(2, 5)
-    val sorted = remember(state.animes, sort, ascending, statusFilter, query, typeFilter) {
-        if (typeFilter in setOf("game", "audio")) emptyList()
-        else sortSeriesAnimes(filterSeriesAnimes(state.animes, statusFilter, query, typeFilter), sort, ascending)
+    val homeColumns = (appearance.gridColumns + densityColumnAdjustment).coerceIn(2, 5)
+    val requestedColumns = columnsOverride ?: homeColumns
+    val gridGap = if (trackerSettings.cardGapDp >= 0) trackerSettings.cardGapDp.dp else (10 * pageScale).dp
+    val density = LocalDensity.current
+    val windowWidth = with(density) { LocalWindowInfo.current.containerSize.width.toDp() }
+    val effectiveColumns = seriesGridColumns(requestedColumns, (windowWidth - (24 * pageScale).dp).value,
+        gridGap.value, density.fontScale)
+    val matches = remember(state.animes, state.linkedCrossMedia, query, typeFilter) {
+        seriesMemberMatches(state.animes, state.linkedCrossMedia, query, typeFilter)
     }
-    val filteredCrossMedia = remember(state.linkedCrossMedia, statusFilter, query, typeFilter) {
-        state.linkedCrossMedia.filter { item ->
-            val matchesType = when (typeFilter) {
-                null -> true
-                "game" -> item.kind == "GAME"
-                "audio" -> item.kind == "AUDIO"
-                else -> false
-            }
-            val matchesStatus = statusFilter == null || item.status == statusFilter
-            val matchesQuery = query.isBlank() || item.title.contains(query.trim(), ignoreCase = true)
-            matchesType && matchesStatus && matchesQuery
-        }
+    val sorted = remember(matches, sort, ascending, statusFilter) {
+        sortSeriesAnimes(matches.works.filter { statusFilter == null || it.status == statusFilter }, sort, ascending)
     }
-    val animationItems = sorted.filter { normalizeSubjectType(it.subjectType) == "anime" }
-    val readingItems = sorted.filter { normalizeSubjectType(it.subjectType) == "book" }
+    val filteredCrossMedia = remember(matches, statusFilter) {
+        matches.linked.filter { statusFilter == null || it.status == statusFilter }
+    }
+    val memberGroups = remember(sorted) { sorted.groupBy { normalizeSubjectType(it.subjectType) } }
+    val memberTypes = listOf("anime", "book", SUBJECT_TYPE_LIVE_ACTION)
+    val memberTypeCounts = remember(state.animes) {
+        state.animes.groupingBy { normalizeSubjectType(it.subjectType) }.eachCount()
+    }
     val gameItems = filteredCrossMedia.filter { it.kind == "GAME" }
     val audioItems = filteredCrossMedia.filter { it.kind == "AUDIO" }
+    val visibleCategoryCount = memberGroups.size + listOf(gameItems, audioItems).count { it.isNotEmpty() }
+    val hasMultipleVisibleCategories = visibleCategoryCount > 1
     val totalSeriesMembers = state.animes.size + state.linkedCrossMedia.size
     val visibleTotalCount = sorted.size + filteredCrossMedia.size
-    val coverUrl = state.series?.customCoverUrl
-        ?: state.animes.sortedByDescending(AnimeEntity::id).firstNotNullOfOrNull(AnimeEntity::coverUrl)
-        ?: state.linkedCrossMedia.firstOrNull { it.coverUrl.isNotBlank() }?.coverUrl
+    val coverUrl = remember(state.series?.customCoverUrl, state.animes, state.linkedCrossMedia) {
+        state.series?.customCoverUrl?.takeIf { it.isNotBlank() }
+            ?: state.animes.asSequence().filterNot { it.coverUrl.isNullOrBlank() }.maxByOrNull(AnimeEntity::id)?.coverUrl
+            ?: state.linkedCrossMedia.firstOrNull { it.coverUrl.isNotBlank() }?.coverUrl
+    }
 
-    BackHandler(enabled = selected) { viewModel.clearSelection() }
+    fun closeSearch() {
+        showSearch = false
+        query = ""
+        focusSearch = false
+    }
+    BackHandler(enabled = selected || showSearch) {
+        if (selected) viewModel.clearSelection() else closeSearch()
+    }
     LaunchedEffect(viewModel) {
         viewModel.messages.collect { message -> snackbar.showSnackbar(message) }
     }
@@ -202,7 +293,9 @@ fun SeriesDetailScreen(
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
-            TopAppBar(
+            if (showSearch && !selected) {
+                SeriesSearchBar(query, focusSearch, { focusSearch = false }, { query = it }, ::closeSearch)
+            } else TopAppBar(
                 title = {
                     Text(
                         if (selected) "已选 ${selectedIds.size} 项" else "系列",
@@ -224,11 +317,29 @@ fun SeriesDetailScreen(
                             Icon(AppIcons.SelectAll, contentDescription = "全选或取消全选")
                         }
                     } else {
+                        if (visual != null && state.series != null) {
+                            IconButton(onClick = {
+                                // When scrolled down, keep the current works on screen for selection.
+                                val atTop = gridState.firstVisibleItemIndex == 0 && gridState.firstVisibleItemScrollOffset == 0
+                                visual.open(
+                                    VisualOpenRequest(
+                                        targetPage = VisualPage.SERIES_DETAIL,
+                                        initialPart = if (atTop) Part.SERIES_HERO else Part.PAGE,
+                                        targetItemKey = if (atTop) "series_hero:${viewModel.seriesId}" else null,
+                                    )
+                                )
+                            }) {
+                                Icon(AppIcons.Palette, contentDescription = "实景编辑系列详情")
+                            }
+                        }
+                        IconButton(onClick = { showPinSheet = true }, enabled = state.animes.isNotEmpty()) {
+                            Icon(AppIcons.Pin, contentDescription = "置顶系列作品")
+                        }
                         IconButton(onClick = { showAddSheet = true }, enabled = state.series != null) {
                             Icon(AppIcons.AddCircle, contentDescription = "添加已有作品")
                         }
-                        IconButton(onClick = { showSearch = !showSearch; query = ""; viewModel.clearSelection() }) {
-                            Icon(if (showSearch) AppIcons.Close else AppIcons.Search, contentDescription = if (showSearch) "关闭系列搜索" else "搜索系列内作品")
+                        IconButton(onClick = { showSearch = true; focusSearch = true }) {
+                            Icon(AppIcons.Search, contentDescription = "搜索系列内作品")
                         }
                     }
                 },
@@ -240,12 +351,27 @@ fun SeriesDetailScreen(
                 enter = motionBarEnter(),
                 exit = motionBarExit(),
             ) {
+                val singleSelectedId = selectedIds.singleOrNull()
                 SeriesSelectionBar(
+                    allPinned = allSelectedPinned,
+                    onVisualEdit = if (singleSelectedId != null && visual != null) {
+                        {
+                            viewModel.clearSelection()
+                            visual.open(
+                                com.animeow.app.ui.visual.VisualOpenRequest(
+                                    targetItemKey = "anime:$singleSelectedId",
+                                    initialPart = com.animeow.app.ui.visual.Part.CARD,
+                                    onExitRestore = { viewModel.clearSelection() },
+                                ),
+                            )
+                        }
+                    } else null,
+                    onTogglePinned = { updateSeriesPins(selectedIds, !allSelectedPinned, clearSelectionAfter = true) },
                     onStatus = { showStatusSheet = true },
                     onRole = { showRoleSheet = true },
-                    onAddTag = { tagError = null; tagAction = TagAction.ADD },
-                    onRemoveTag = { tagError = null; tagAction = TagAction.REMOVE },
-                    onAutoMatch = { showMetadataOptions = true },
+                    onAddTag = { tagError = null; tagAction = TagAction.ADD to selectedIds.toSet() },
+                    onRemoveTag = { tagError = null; tagAction = TagAction.REMOVE to selectedIds.toSet() },
+                    onAutoMatch = { metadataTargets = selectedIds.toLongArray() },
                     onRemoveSeries = { showRemoveConfirmation = true },
                     onTrash = { showTrashConfirmation = true },
                 )
@@ -253,36 +379,87 @@ fun SeriesDetailScreen(
         },
     ) { padding ->
         if (state.series == null) {
-            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
-                if (!state.isLoaded) {
-                    CircularProgressIndicator()
-                } else {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Text("这个系列不存在或已被删除", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "作品资料仍会保留，可返回系列书架继续整理。",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            val activeOrigin = sharedTransitionState?.seriesOriginFor(viewModel.seriesId)
+            val snapshot = sharedTransitionState?.seriesSnapshotFor(viewModel.seriesId)
+            if (!state.isLoaded && activeOrigin != null && snapshot != null) {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(effectiveColumns),
+                    modifier = Modifier.fillMaxSize().padding(padding),
+                    contentPadding = PaddingValues(
+                    start = (12 * pageScale).dp,
+                    end = (12 * pageScale).dp,
+                    bottom = 28.dp + com.animeow.app.ui.visual.LocalVisualExtraBottomPadding.current,
+                ),
+                ) {
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "series_header") {
+                        SeriesHero(
+                            seriesId = viewModel.seriesId,
+                            sharedOrigin = activeOrigin,
+                            seriesName = snapshot.name,
+                            styles = seriesStyles,
+                            description = null,
+                            coverUrl = snapshot.coverUrl,
+                            coverCornerDp = trackerSettings.coverCornerDp,
+                            itemCount = 0,
+                            watchingCount = 0,
+                            watched = 0,
+                            total = 0,
+                            onCoverClick = {},
+                            onEdit = {},
+                            onChooseCover = {},
                         )
-                        FilledTonalButton(onClick = onBack) { Text("返回系列书架") }
+                    }
+                }
+            } else {
+                Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                    if (!state.isLoaded) {
+                        CircularProgressIndicator()
+                    } else {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text("这个系列不存在或已被删除", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "作品资料仍会保留，可返回系列书架继续整理。",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            FilledTonalButton(onClick = onBack) { Text("返回系列书架") }
+                        }
                     }
                 }
             }
         } else {
+            VisualScroll(gridState)
+            val seriesPositions = remember(trackerSettings.visualOffsets) {
+                Positions("series", trackerSettings.visualOffsets)
+            }
+            CompositionLocalProvider(
+                LocalPositions provides seriesPositions,
+                LocalFieldStyles provides seriesStyles,
+                LocalCardSubject provides "series",
+            ) {
             LazyVerticalGrid(
+                state = gridState,
                 columns = GridCells.Fixed(effectiveColumns),
-                modifier = Modifier.fillMaxSize().padding(padding),
-                contentPadding = PaddingValues(start = (12 * pageScale).dp, end = (12 * pageScale).dp, bottom = 28.dp),
-                horizontalArrangement = Arrangement.spacedBy((10 * pageScale).dp),
-                verticalArrangement = Arrangement.spacedBy((10 * pageScale).dp),
+                modifier = Modifier.fillMaxSize().padding(padding).imePadding(),
+                contentPadding = PaddingValues(
+                    start = (12 * pageScale).dp,
+                    end = (12 * pageScale).dp,
+                    bottom = 28.dp + com.animeow.app.ui.visual.LocalVisualExtraBottomPadding.current,
+                ),
+                horizontalArrangement = Arrangement.spacedBy(gridGap),
+                verticalArrangement = Arrangement.spacedBy(gridGap),
             ) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "series_header") {
+                    val currentSeries = state.series!!
                     SeriesHero(
-                        seriesName = state.series!!.name,
-                        description = state.series!!.description,
+                        seriesId = currentSeries.id,
+                        sharedOrigin = sharedTransitionState?.seriesOriginFor(currentSeries.id),
+                        seriesName = currentSeries.name,
+                        description = currentSeries.description,
                         coverUrl = coverUrl,
+                        coverCornerDp = trackerSettings.coverCornerDp,
                         itemCount = totalSeriesMembers,
                         watchingCount = state.animes.count { it.status == "在看" } + state.linkedCrossMedia.count { it.status in setOf("在玩", "在听") },
                         watched = state.animes.filter { it.subjectType != "book" }.sumOf(AnimeEntity::watchedEpisodes),
@@ -306,6 +483,9 @@ fun SeriesDetailScreen(
                         add("all")
                         add("anime")
                         add("book")
+                        if (memberTypeCounts.containsKey(SUBJECT_TYPE_LIVE_ACTION) || typeFilter == SUBJECT_TYPE_LIVE_ACTION) {
+                            add(SUBJECT_TYPE_LIVE_ACTION)
+                        }
                         if (gameTotal > 0 || typeFilter == "game") add("game")
                         if (audioTotal > 0 || typeFilter == "audio") add("audio")
                     }
@@ -316,8 +496,7 @@ fun SeriesDetailScreen(
                                 label = {
                                     Text(
                                         when (type) {
-                                            "anime" -> "动画 ${state.animes.count { it.subjectType != "book" }}"
-                                            "book" -> "书籍 ${state.animes.count { it.subjectType == "book" }}"
+                                            "anime", "book", SUBJECT_TYPE_LIVE_ACTION -> "${subjectTypeDisplayName(type)} ${memberTypeCounts[type] ?: 0}"
                                             "game" -> "游戏 $gameTotal"
                                             "audio" -> "音声 $audioTotal"
                                             else -> "全部类型 $totalSeriesMembers"
@@ -327,29 +506,13 @@ fun SeriesDetailScreen(
                         }
                     }
                 }
-                item(span = { GridItemSpan(maxLineSpan) }, key = "series_search") {
-                    AnimatedVisibility(
-                        visible = showSearch,
-                        enter = motionExpandIn(),
-                        exit = motionShrinkOut(),
-                    ) {
-                        OutlinedTextField(
-                            value = query,
-                            onValueChange = { query = it; viewModel.clearSelection() },
-                            modifier = Modifier.fillMaxWidth(),
-                            placeholder = { Text("搜索这个系列的作品") },
-                            leadingIcon = { Icon(AppIcons.Search, null) },
-                            singleLine = true,
-                            shape = MaterialTheme.shapes.large,
-                        )
-                    }
-                }
                 item(span = { GridItemSpan(maxLineSpan) }, key = "series_filters") {
-                    val counts = state.animes.groupingBy(AnimeEntity::status).eachCount()
-                    val statusOptions = (listOf("在看") + state.statuses.map { it.name } + counts.keys + listOfNotNull(statusFilter)).distinct()
+                    val counts = matches.statusCounts
+                    val statusOptions = (listOf("在看") + state.statuses.map { it.name } + counts.keys + listOfNotNull(statusFilter))
+                        .distinct().filter { it in counts || it == statusFilter }
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         item {
-                            FilterChip(statusFilter == null, { viewModel.setStatusFilter(null) }, label = { Text("全部 ${state.animes.size}") })
+                            FilterChip(statusFilter == null, { viewModel.setStatusFilter(null) }, label = { Text("全部 ${matches.works.size + matches.linked.size}") })
                         }
                         items(statusOptions, key = { it }) { status ->
                             FilterChip(statusFilter == status, { viewModel.setStatusFilter(status) }, label = { Text("$status ${counts[status] ?: 0}") })
@@ -395,19 +558,21 @@ fun SeriesDetailScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Text("这个系列还没有作品", style = MaterialTheme.typography.titleMedium)
-                                Text("点击添加已有动画、书籍、游戏或音声", color = MaterialTheme.colorScheme.primary)
+                                Text("点击从收藏添加作品", color = MaterialTheme.colorScheme.primary)
                             }
                         }
                     }
                 }
-                val hasMultipleVisibleCategories = listOf(animationItems, readingItems, gameItems, audioItems).count { it.isNotEmpty() } > 1
-                if (animationItems.isNotEmpty()) {
+                for (type in memberTypes) {
+                    val works = memberGroups[type].orEmpty()
+                    if (works.isEmpty()) continue
                     if (hasMultipleVisibleCategories) {
-                    item(span = { GridItemSpan(maxLineSpan) }, key = "animation_header") {
-                        SeriesSectionHeader("动画", animationItems.size, MaterialTheme.colorScheme.primary)
+                        item(span = { GridItemSpan(maxLineSpan) }, key = "members_$type") {
+                            val color = if (type == "book") MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary
+                            SeriesSectionHeader(subjectTypeDisplayName(type), works.size, color)
+                        }
                     }
-                    }
-                    gridItems(animationItems, key = AnimeEntity::id) { anime ->
+                    gridItems(works, key = AnimeEntity::id) { anime ->
                         SeriesAnimeCard(
                             modifier = motionAnimateItem(),
                             anime = anime,
@@ -415,32 +580,16 @@ fun SeriesDetailScreen(
                             trackerSettings = trackerSettings,
                             statusColor = state.statuses.firstOrNull { it.name == anime.status }?.color?.let(::Color) ?: MaterialTheme.colorScheme.primary,
                             selected = anime.id in selectedIds,
+                            selectionMode = selected,
+                            sharedOrigin = AnimeSharedOrigin.SERIES_DETAIL,
                             onClick = {
-                                if (selected) viewModel.toggleSelection(anime.id) else onAnimeClick(anime.id)
-                            },
-                            onLongClick = {
-                                feedback.longPress()
-                                viewModel.toggleSelection(anime.id)
-                            },
-                        )
-                    }
-                }
-                if (readingItems.isNotEmpty()) {
-                    if (hasMultipleVisibleCategories) {
-                    item(span = { GridItemSpan(maxLineSpan) }, key = "reading_header") {
-                        SeriesSectionHeader("书籍", readingItems.size, MaterialTheme.colorScheme.tertiary)
-                    }
-                    }
-                    gridItems(readingItems, key = AnimeEntity::id) { anime ->
-                        SeriesAnimeCard(
-                            modifier = motionAnimateItem(),
-                            anime = anime,
-                            appearance = appearance,
-                            trackerSettings = trackerSettings,
-                            statusColor = state.statuses.firstOrNull { it.name == anime.status }?.color?.let(::Color) ?: MaterialTheme.colorScheme.primary,
-                            selected = anime.id in selectedIds,
-                            onClick = {
-                                if (selected) viewModel.toggleSelection(anime.id) else onAnimeClick(anime.id)
+                                if (selected) {
+                                    sharedTransitionState?.clearOrigin(anime.id)
+                                    viewModel.toggleSelection(anime.id)
+                                } else {
+                                    sharedTransitionState?.markOpening(anime.id, AnimeSharedOrigin.SERIES_DETAIL)
+                                    onAnimeClick(anime.id)
+                                }
                             },
                             onLongClick = {
                                 feedback.longPress()
@@ -460,6 +609,7 @@ fun SeriesDetailScreen(
                             SeriesCrossMediaCard(
                                 entry = item,
                                 aspectRatio = appearance.coverAspectRatio.ratio,
+                                enabled = !selected,
                                 onClick = { activeCrossMediaKey = item.key },
                             )
                         }
@@ -476,11 +626,13 @@ fun SeriesDetailScreen(
                             SeriesCrossMediaCard(
                                 entry = item,
                                 aspectRatio = appearance.coverAspectRatio.ratio,
+                                enabled = !selected,
                                 onClick = { activeCrossMediaKey = item.key },
                             )
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -555,7 +707,12 @@ fun SeriesDetailScreen(
         SeriesSourceSheet(sourceState, state.animes, state.animes + state.availableAnimes,
             onSearch = viewModel::searchSeriesWorks, onRelated = viewModel::findSeriesRelations,
             onToggle = viewModel::toggleSourceWork, onSave = viewModel::importSourceWorks,
-            onOpen = { viewModel.closeSourceWorks(); showSourceSheet = false; onAnimeClick(it) },
+            onOpen = {
+                sharedTransitionState?.clearOrigin(it)
+                viewModel.closeSourceWorks()
+                showSourceSheet = false
+                onAnimeClick(it)
+            },
             onDismiss = { viewModel.closeSourceWorks(); showSourceSheet = false })
     }
     if (showRoleSheet) AlertDialog(onDismissRequest = { showRoleSheet = false },
@@ -571,10 +728,12 @@ fun SeriesDetailScreen(
             sort = sort,
             ascending = ascending,
             columnsOverride = columnsOverride,
-            homeColumns = appearance.gridColumns.coerceIn(2, 5),
+            homeColumns = homeColumns,
+            effectiveColumns = effectiveColumns,
             onSortChange = viewModel::setSort,
             onDirectionChange = viewModel::setAscending,
             onColumnsChange = viewModel::setColumns,
+            onVisualEdit = if (visual != null) ({ showDisplaySheet = false; visual.open() }) else null,
             onDismiss = { showDisplaySheet = false },
         )
     }
@@ -588,10 +747,27 @@ fun SeriesDetailScreen(
             onDismiss = { showStatusSheet = false },
         )
     }
-    tagAction?.let { action ->
+    if (showPinSheet && state.animes.isNotEmpty()) {
+        com.animeow.app.ui.tracker.PinSelectionSheet(
+            candidates = state.animes,
+            statusOrder = state.statuses.map { it.name },
+            title = "置顶系列作品",
+            onConfirmPin = { ids ->
+                showPinSheet = false
+                updateSeriesPins(ids, pinned = true, clearSelectionAfter = false)
+            },
+            onUnpinAll = { ids ->
+                showPinSheet = false
+                updateSeriesPins(ids, pinned = false, clearSelectionAfter = false)
+            },
+            onDismiss = { showPinSheet = false },
+        )
+    }
+    tagAction?.let { (action, targets) ->
         BatchTagSheet(
             tags = state.tags,
-            selectedCount = selectedIds.size,
+            selectedCount = targets.size,
+            hiddenCount = targets.size - sorted.count { it.id in targets },
             busy = tagBusy,
             errorMessage = tagError,
             initialRemove = action == TagAction.REMOVE,
@@ -601,9 +777,11 @@ fun SeriesDetailScreen(
                     tagError = null
                     tagScope.launch {
                         try {
-                            viewModel.updateTagsForSelected(tagIds, remove, drafts)
+                            viewModel.updateTagsForSelected(tagIds, remove, drafts, targets)
                             tagAction = null
-                            snackbar.showSnackbar(if (remove) "已从所选作品移除标签" else "已为所选作品添加标签")
+                            tagScope.launch {
+                                snackbar.showSnackbar(if (remove) "已从 ${targets.size} 部作品移除标签" else "已为 ${targets.size} 部作品添加标签")
+                            }
                         } catch (error: CancellationException) {
                             throw error
                         } catch (error: IllegalArgumentException) {
@@ -645,14 +823,17 @@ fun SeriesDetailScreen(
             onDismiss = { showTrashConfirmation = false },
         )
     }
-    if (showMetadataOptions) {
+    metadataTargets?.let { ids ->
+        val targets = remember(ids) { ids.toSet() }
         com.animeow.app.ui.screens.BatchMetadataOptionsDialog(
-            selectedCount = selectedIds.size,
+            previousReport = viewModel::previousMetadataReport,
+            selectedCount = targets.size,
+            hiddenCount = targets.size - sorted.count { it.id in targets },
             onStart = {
-                showMetadataOptions = false
-                viewModel.startBatchMetadataMatch(it)
+                metadataTargets = null
+                viewModel.startBatchMetadataMatch(it, targets)
             },
-            onDismissRequest = { showMetadataOptions = false },
+            onDismissRequest = { metadataTargets = null },
         )
     }
     if (batchState.isRunning || batchState.message != null) {
@@ -674,11 +855,76 @@ fun SeriesDetailScreen(
     }
 }
 
+internal fun seriesGridColumns(requested: Int, width: Float, gap: Float, fontScale: Float): Int {
+    val columns = requested.coerceIn(2, 5)
+    if (width <= 0f) return columns
+    val minWidth = if (fontScale >= 1.2f) 84f * fontScale else 48f
+    return ((width + gap) / (minWidth + gap)).toInt().coerceIn(1, columns)
+}
+
+internal data class SeriesMemberMatches(
+    val works: List<AnimeEntity>,
+    val linked: List<SeriesLinkedCrossMediaEntry>,
+) {
+    val statusCounts = (works.asSequence().map { it.status } + linked.asSequence().map { it.status })
+        .groupingBy { it }.eachCount()
+}
+
+internal fun seriesMemberMatches(
+    animes: List<AnimeEntity>,
+    linked: List<SeriesLinkedCrossMediaEntry>,
+    query: String,
+    typeFilter: String?,
+): SeriesMemberMatches {
+    val needle = query.trim()
+    val works = if (typeFilter == "game" || typeFilter == "audio") emptyList()
+        else filterSeriesAnimes(animes, null, needle, typeFilter)
+    val media = linked.filter { item ->
+        (typeFilter == null || typeFilter == "game" && item.kind == "GAME" ||
+            typeFilter == "audio" && item.kind == "AUDIO") &&
+            (needle.isEmpty() || item.title.contains(needle, ignoreCase = true))
+    }
+    return SeriesMemberMatches(works, media)
+}
+
 @Composable
-private fun SeriesHero(
+internal fun SeriesSearchBar(
+    query: String,
+    focusSearch: Boolean,
+    onFocused: () -> Unit,
+    onQuery: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    val focusRequester = remember { FocusRequester() }
+    OutlinedTextField(
+        value = query,
+        onValueChange = onQuery,
+        modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 12.dp, vertical = 6.dp)
+            .focusRequester(focusRequester),
+        placeholder = { Text("搜索这个系列的作品", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        singleLine = true,
+        shape = MaterialTheme.shapes.large,
+        leadingIcon = { IconButton(onClick = onClose) { Icon(AppIcons.Back, "关闭系列搜索") } },
+        trailingIcon = if (query.isNotEmpty()) {
+            { IconButton(onClick = { onQuery("") }) { Icon(AppIcons.Close, "清空搜索") } }
+        } else null,
+    )
+    LaunchedEffect(focusSearch) {
+        if (focusSearch) {
+            focusRequester.requestFocus()
+            onFocused()
+        }
+    }
+}
+
+@Composable
+internal fun SeriesHero(
+    seriesId: Long,
+    sharedOrigin: String?,
     seriesName: String,
     description: String?,
     coverUrl: String?,
+    coverCornerDp: Float = 12f,
     itemCount: Int,
     watchingCount: Int,
     watched: Int,
@@ -686,9 +932,19 @@ private fun SeriesHero(
     onCoverClick: () -> Unit,
     onEdit: () -> Unit,
     onChooseCover: () -> Unit,
+    styles: Map<String, FieldStyle> = LocalFieldStyles.current,
 ) {
+    val coverScale = SeriesHeroElement.COVER.percent(styles) / 100f
+    val titleScale = SeriesHeroElement.TITLE.percent(styles) / 100f
+    val summaryScale = SeriesHeroElement.SUMMARY.percent(styles) / 100f
+    val titleStyle = MaterialTheme.typography.titleLarge
+    val summaryStyle = MaterialTheme.typography.bodySmall.let {
+        it.copy(fontSize = it.fontSize * summaryScale, lineHeight = it.lineHeight * summaryScale)
+    }
+    val coverShape = RoundedCornerShape(coverCornerDp.coerceAtLeast(0f).dp)
+    CompositionLocalProvider(com.animeow.app.ui.visual.LocalVisualItemKey provides "series_hero:$seriesId") {
     ElevatedCard(
-        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+        modifier = Modifier.fillMaxWidth().padding(top = 4.dp).visual(Part.SERIES_HERO),
         colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         elevation = CardDefaults.elevatedCardElevation(defaultElevation = 0.dp),
     ) {
@@ -698,7 +954,9 @@ private fun SeriesHero(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
-                modifier = Modifier.size(width = 76.dp, height = 108.dp).clip(MaterialTheme.shapes.medium)
+                modifier = Modifier.size(width = 76.dp * coverScale, height = 108.dp * coverScale)
+                    .seriesSharedCover(seriesId, sharedOrigin, coverShape)
+                    .clip(coverShape)
                     .background(MaterialTheme.colorScheme.primary).clickable(
                         enabled = !coverUrl.isNullOrBlank(),
                         role = Role.Button,
@@ -714,13 +972,20 @@ private fun SeriesHero(
                 }
             }
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                Text(seriesName, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(
+                    seriesName,
+                    modifier = Modifier.seriesSharedTitle(seriesId, sharedOrigin),
+                    style = titleStyle.copy(fontSize = titleStyle.fontSize * titleScale, lineHeight = titleStyle.lineHeight * titleScale),
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 description?.takeIf(String::isNotBlank)?.let {
-                    Text(it, maxLines = 2, style = MaterialTheme.typography.bodySmall, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(it, maxLines = 2, style = summaryStyle, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Text(
                     "$itemCount 部作品 · $watchingCount 部在看",
-                    style = MaterialTheme.typography.bodySmall,
+                    style = summaryStyle,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 if (total > 0) {
@@ -729,16 +994,24 @@ private fun SeriesHero(
                         modifier = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape),
                     )
                 }
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    item {
-                        AssistChip(onClick = onEdit, label = { Text("编辑资料") }, leadingIcon = { Icon(AppIcons.Edit, null) })
-                    }
-                    item {
-                        AssistChip(onClick = onChooseCover, label = { Text("系列封面") }, leadingIcon = { Icon(AppIcons.PhotoLibrary, null) })
-                    }
-                }
             }
         }
+        Row(
+            Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FilledTonalButton(
+                onClick = onEdit,
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+            ) { Text("编辑资料") }
+            FilledTonalButton(
+                onClick = onChooseCover,
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+            ) { Text("系列封面") }
+        }
+    }
     }
 }
 
@@ -765,30 +1038,39 @@ internal fun SeriesAnimeCard(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
+    sharedOrigin: String? = null,
+    selectionMode: Boolean = selected,
 ) {
     val defaultRatio = appearance.coverAspectRatio.ratio
     val isFramedLandscapeInPortraitGrid = anime.coverOrientation == "landscape" && defaultRatio < 1f
     val cardRatio = if (isFramedLandscapeInPortraitGrid) defaultRatio
         else com.animeow.app.data.local.coverAspectRatio(anime.coverOrientation, defaultRatio)
+    val coverShape = RoundedCornerShape(trackerSettings.coverCornerDp.dp)
     val showDetails = seriesCardHasDetails(anime, appearance, trackerSettings)
 
+    CompositionLocalProvider(com.animeow.app.ui.visual.LocalVisualItemKey provides "anime:${anime.id}") {
     ElevatedCard(
         modifier = modifier.fillMaxWidth()
             .semantics { this.selected = selected }
+            .visual(Part.CARD)
             .combinedClickable(
                 role = Role.Button,
-                onClickLabel = "查看《${anime.title}》",
+                onClickLabel = when {
+                    selected -> "取消选择《${anime.title}》"
+                    selectionMode -> "选择《${anime.title}》"
+                    else -> "查看《${anime.title}》"
+                },
                 onLongClickLabel = if (selected) "取消选择《${anime.title}》" else "选择《${anime.title}》",
                 onClick = onClick,
                 onLongClick = onLongClick,
             ),
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface,
-        ),
+        shape = coverShape,
+        colors = com.animeow.app.ui.components.collectionCardColors(selected, trackerSettings),
+        elevation = com.animeow.app.ui.components.collectionCardElevation(selected, trackerSettings),
     ) {
         Column {
             Box(
-                modifier = Modifier.fillMaxWidth().aspectRatio(cardRatio)
+                modifier = Modifier.fillMaxWidth().aspectRatio(cardRatio).clip(coverShape).visual(Part.COVER)
                     .background(if (isFramedLandscapeInPortraitGrid) Color(0xFF141A24) else MaterialTheme.colorScheme.surfaceVariant),
             ) {
                 if (isFramedLandscapeInPortraitGrid && !anime.coverUrl.isNullOrBlank()) {
@@ -802,11 +1084,17 @@ internal fun SeriesAnimeCard(
                     com.animeow.app.ui.screens.TrackerCoverImage(
                         anime.coverUrl,
                         anime.title,
-                        Modifier.align(Alignment.Center).fillMaxWidth().aspectRatio(16f / 9f),
+                        Modifier.align(Alignment.Center).fillMaxWidth().aspectRatio(16f / 9f)
+                            .animeSharedCover(anime.id, sharedOrigin, coverShape),
                         trackerSettings,
                     )
                 } else {
-                    com.animeow.app.ui.screens.TrackerCoverImage(anime.coverUrl.orEmpty(), anime.title, Modifier.fillMaxSize(), trackerSettings)
+                    com.animeow.app.ui.screens.TrackerCoverImage(
+                        anime.coverUrl.orEmpty(),
+                        anime.title,
+                        Modifier.fillMaxSize().animeSharedCover(anime.id, sharedOrigin, coverShape),
+                        trackerSettings,
+                    )
                 }
                 PosterBadges(anime, appearance, trackerSettings, statusColor, selected = selected, includeBottomBar = false)
                 val titleOnCover = appearance.showTitle && appearance.coverTitlePosition == CoverTitlePosition.OVERLAY
@@ -815,8 +1103,7 @@ internal fun SeriesAnimeCard(
                 if (titleOnCover || showBottomBadgeBar) {
                     Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
                         if (titleOnCover) {
-                            Text(
-                                anime.title,
+                            Box(
                                 modifier = Modifier.fillMaxWidth()
                                     .background(
                                         Brush.verticalGradient(
@@ -826,12 +1113,18 @@ internal fun SeriesAnimeCard(
                                         ),
                                     )
                                     .padding(horizontal = 8.dp, vertical = 6.dp),
-                                color = Color.White.copy(alpha = trackerSettings.infoTextOpacity),
-                                maxLines = if (cardRatio > 1.2f && showBottomBadgeBar) 1 else 2,
-                                overflow = TextOverflow.Ellipsis,
-                                fontWeight = FontWeight.SemiBold,
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
+                            ) {
+                                CollectionTitle(
+                                    trackerSettings,
+                                    anime.title,
+                                    modifier = Modifier.visual(Part.TITLE).animeSharedTitle(anime.id, sharedOrigin),
+                                    color = Color.White.copy(alpha = trackerSettings.infoTextOpacity),
+                                    maxLines = if (cardRatio > 1.2f && showBottomBadgeBar) 1 else 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                            }
                         }
                         if (showBottomBadgeBar) {
                             com.animeow.app.ui.screens.PosterBottomBadgeBar(anime, appearance, trackerSettings, statusColor)
@@ -850,16 +1143,19 @@ internal fun SeriesAnimeCard(
             }
             if (showDetails) Column(Modifier.padding(9.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (appearance.showTitle && appearance.coverTitlePosition == CoverTitlePosition.BELOW) {
-                    Text(anime.title, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
+                    CollectionTitle(trackerSettings, anime.title, Modifier.visual(Part.TITLE).animeSharedTitle(anime.id, sharedOrigin), maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
                 }
                 if (appearance.showStatus && !trackerSettings.showCoverStatus) {
-                    WatchStatusBadge(anime.status, statusColor, trackerSettings, filled = appearance.statusChipFilled)
+                    WatchStatusBadge(anime.status, statusColor, trackerSettings, modifier = Modifier.visual(Part.STATUS, badge = true), filled = appearance.statusChipFilled)
                 }
-                anime.seriesRole?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary) }
+                anime.seriesRole?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                }
                 SeriesAnimeMetadataLine(anime, trackerSettings)
                 if (appearance.showProgress && trackerSettings.showCoverProgress) {
                 Text(
                     seriesProgressText(anime),
+                    modifier = Modifier.visual(Part.PROGRESS),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodySmall,
@@ -875,13 +1171,15 @@ internal fun SeriesAnimeCard(
             }
         }
     }
+    }
 }
 
 internal fun seriesCardHasDetails(
     anime: AnimeEntity,
     appearance: com.animeow.app.ui.theme.AppearanceSettings,
     trackerSettings: TrackerSettings,
-): Boolean = (appearance.showTitle && appearance.coverTitlePosition == CoverTitlePosition.BELOW) ||
+): Boolean = !anime.seriesRole.isNullOrBlank() ||
+    (appearance.showTitle && appearance.coverTitlePosition == CoverTitlePosition.BELOW) ||
     (appearance.showStatus && !trackerSettings.showCoverStatus) ||
     (appearance.showProgress && trackerSettings.showCoverProgress) ||
     trackerSettings.showCoverSubjectType ||
@@ -889,6 +1187,9 @@ internal fun seriesCardHasDetails(
 
 @Composable
 private fun SeriesSelectionBar(
+    allPinned: Boolean,
+    onVisualEdit: (() -> Unit)? = null,
+    onTogglePinned: () -> Unit,
     onStatus: () -> Unit,
     onAddTag: () -> Unit,
     onRemoveTag: () -> Unit,
@@ -902,6 +1203,22 @@ private fun SeriesSelectionBar(
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        if (onVisualEdit != null) {
+            item {
+                Button(onClick = onVisualEdit) {
+                    Icon(AppIcons.Palette, null)
+                    Spacer(Modifier.size(5.dp))
+                    Text("编辑外观")
+                }
+            }
+        }
+        item {
+            FilledTonalButton(onClick = onTogglePinned) {
+                Icon(AppIcons.Pin, null)
+                Spacer(Modifier.size(5.dp))
+                Text(if (allPinned) "取消置顶" else "置顶")
+            }
+        }
         item { FilledTonalButton(onClick = onRole) { Text("系列关系") } }
         item { FilledTonalButton(onClick = onStatus) { Text("状态") } }
         item { FilledTonalButton(onClick = onAddTag) { Text("标签+") } }
@@ -1001,13 +1318,14 @@ private fun SeriesCoverSheet(
 }
 
 @Composable
-private fun SeriesCrossMediaCard(
-    entry: com.animeow.app.data.local.SeriesLinkedCrossMediaEntry,
+internal fun SeriesCrossMediaCard(
+    entry: SeriesLinkedCrossMediaEntry,
     aspectRatio: Float,
+    enabled: Boolean,
     onClick: () -> Unit,
 ) {
     ElevatedCard(
-        modifier = Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "管理《${entry.title}》系列关联", onClick = onClick),
+        modifier = Modifier.fillMaxWidth().clickable(enabled = enabled, role = Role.Button, onClickLabel = "管理《${entry.title}》系列关联", onClick = onClick),
     ) {
         Column {
             Box(
@@ -1197,14 +1515,16 @@ private fun SeriesDisplaySheet(
     ascending: Boolean,
     columnsOverride: Int?,
     homeColumns: Int,
+    effectiveColumns: Int,
     onSortChange: (SeriesSort) -> Unit,
     onDirectionChange: (Boolean) -> Unit,
     onColumnsChange: (Int?) -> Unit,
+    onVisualEdit: (() -> Unit)?,
     onDismiss: () -> Unit,
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
-            Modifier.fillMaxWidth().navigationBarsPadding().padding(20.dp),
+            Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text("系列显示", style = MaterialTheme.typography.headlineSmall)
@@ -1221,13 +1541,23 @@ private fun SeriesDisplaySheet(
             }
             HorizontalDivider()
             Text("封面列数", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            if (effectiveColumns != (columnsOverride ?: homeColumns)) {
+                Text("为适应当前宽度和字号，暂时显示 $effectiveColumns 列。", style = MaterialTheme.typography.bodySmall)
+            }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(columnsOverride == null, { onColumnsChange(null) }, label = { Text("跟随首页 ($homeColumns)") })
                 (2..5).forEach { columns ->
                     FilterChip(columnsOverride == columns, { onColumnsChange(columns) }, label = { Text("$columns 列") })
                 }
             }
-            TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) { Text("完成") }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                if (onVisualEdit != null) {
+                    androidx.compose.material3.OutlinedButton(onClick = onVisualEdit) { Text("实景编辑") }
+                } else {
+                    Spacer(Modifier.width(1.dp))
+                }
+                TextButton(onClick = onDismiss) { Text("完成") }
+            }
         }
     }
 }
@@ -1330,6 +1660,7 @@ private fun SeriesAnimeMetadataLine(anime: AnimeEntity, trackerSettings: Tracker
     if (labels.isNotEmpty()) {
         Text(
             labels.joinToString(" · "),
+            modifier = Modifier.visual(Part.META),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.labelSmall,

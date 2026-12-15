@@ -390,7 +390,7 @@ internal fun CommunityProfileEditorDialog(
                     }
                 }
                 Text(
-                    if (profile.supportsImageModeration) "自定义头像会交由服务器配置的审核服务检测，通过后自动替换。待审期间保留原头像。" else "当前服务器尚未支持头像审核，请先使用预设头像。",
+                    if (profile.supportsImageModeration) "自定义头像会提交审核，通过后自动替换。待审或未通过时保留原头像。" else "暂时无法提交自定义头像，请先使用预设头像。",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 profile.avatarReview?.let { review ->

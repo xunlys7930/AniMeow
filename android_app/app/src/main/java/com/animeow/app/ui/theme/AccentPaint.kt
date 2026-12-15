@@ -19,6 +19,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.lerp
 import kotlin.math.PI
 import kotlin.math.cos
@@ -45,14 +47,50 @@ data class AccentGradientSettings(
 
 class AccentPaint(val colors: List<Color>, val settings: AccentGradientSettings, private val phase: State<Float>) {
     fun withSettings(value: AccentGradientSettings) = AccentPaint(colors, value, phase)
-    fun brush(size: Size, animate: Boolean = true): Brush {
-        if (settings.mode == AccentMode.SOLID) return SolidColor(colors.first())
-        val time = if (animate && settings.mode == AccentMode.FLOW) phase.value else 0f
-        val angle = settings.angleDegrees / 180f * PI + sin(time) * 0.3
-        val reach = (kotlin.math.abs(cos(angle)) * size.width + kotlin.math.abs(sin(angle)) * size.height).toFloat() / 2f
-        val center = Offset(size.width / 2f + sin(time) * size.width * 0.18f, size.height / 2f)
-        val vector = Offset(cos(angle).toFloat() * reach, sin(angle).toFloat() * reach)
-        return Brush.linearGradient(colors, start = center - vector, end = center + vector)
+    // One brush per draw cache, never shared across icons or badges of different sizes.
+    // Only the returned lambda reads the frame clock. Reading it while creating the
+    // cache would invalidate the whole shader on every animation frame.
+    internal fun cachedBrush(size: Size, animate: Boolean = true): () -> Brush {
+        if (settings.mode == AccentMode.SOLID || colors.size < 2 || size.isEmpty()) {
+            val brush = SolidColor(colors.first())
+            return { brush }
+        }
+        val base = settings.angleDegrees / 180f * PI
+        if (settings.mode != AccentMode.FLOW || !animate) {
+            val dx = cos(base).toFloat()
+            val dy = sin(base).toFloat()
+            val reach = (kotlin.math.abs(dx) * size.width + kotlin.math.abs(dy) * size.height) / 2f
+            val vector = Offset(dx * reach, dy * reach)
+            val center = Offset(size.width / 2f, size.height / 2f)
+            val brush = Brush.linearGradient(colors, start = center - vector, end = center + vector)
+            return { brush }
+        }
+        val shader = android.graphics.LinearGradient(0f, 0f, 1f, 0f,
+            IntArray(colors.size) { colors[it].toArgb() }, null, android.graphics.Shader.TileMode.CLAMP)
+        val brush = ShaderBrush(shader)
+        val matrix = android.graphics.Matrix()
+        val values = FloatArray(9).also { it[8] = 1f }
+        var last = Float.NaN
+        return {
+            val wave = sin(phase.value)
+            if (last != wave) {
+                last = wave
+                val angle = base + wave * 0.3
+                val dx = cos(angle).toFloat()
+                val dy = sin(angle).toFloat()
+                val length = kotlin.math.abs(dx) * size.width + kotlin.math.abs(dy) * size.height
+                // Map the unit gradient onto the projected diameter through the moving center.
+                values[0] = dx * length
+                values[1] = -dy * length
+                values[2] = (0.5f + wave * 0.18f) * size.width - values[0] / 2f
+                values[3] = dy * length
+                values[4] = dx * length
+                values[5] = (size.height - values[3]) / 2f
+                matrix.setValues(values)
+                shader.setLocalMatrix(matrix)
+            }
+            brush
+        }
     }
 }
 
@@ -96,5 +134,6 @@ internal fun ProvideAccentPaint(settings: AppearanceSettings, primary: Color, se
 
 /** Read the shared animation phase during drawing, without recomposing an entire screen. */
 fun Modifier.accentBackground(paint: AccentPaint, alpha: Float = 1f): Modifier = drawWithCache {
-    onDrawBehind { drawRect(paint.brush(size), alpha = alpha) }
+    val brush = paint.cachedBrush(size)
+    onDrawBehind { if (alpha > 0f) drawRect(brush(), alpha = alpha) }
 }

@@ -34,6 +34,9 @@ class ReminderManagementViewModel(
         }
     }
 
+    fun pendingOccurrence(anime: AnimeEntity, leadMinutes: Int) =
+        app.reminderScheduler.pendingOccurrence(anime, leadMinutes)
+
     fun getReminderLimit(animeId: Long): Pair<Int?, String?> = app.reminderScheduler.getReminderLimit(animeId)
 
     val reminders: StateFlow<List<AnimeEntity>> = repository.observeAnimes()

@@ -1,12 +1,16 @@
 package com.animeow.app.ui.screens
 
+import com.animeow.app.ui.visual.Part
+import com.animeow.app.ui.visual.visual
+import com.animeow.app.ui.components.displayStatus
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import com.animeow.app.data.preferences.CardProgressPlacement
 import androidx.compose.foundation.layout.FlowRow
 
 import com.animeow.app.ui.icons.AppIcons
 import com.animeow.app.ui.components.AniMeowCoverImage
-import com.animeow.app.ui.components.appCardColors
+import com.animeow.app.ui.components.collectionCardColors
+import com.animeow.app.ui.components.collectionCardElevation
 import com.animeow.app.ui.theme.densityFor
 import com.animeow.app.ui.theme.tabularNumbers
 
@@ -31,6 +35,7 @@ import androidx.annotation.RequiresApi
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -49,6 +54,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -106,7 +112,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -127,6 +137,7 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -147,9 +158,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.animeow.app.data.local.AnimeEntity
+import com.animeow.app.data.local.episodeUnitLabel
+import com.animeow.app.data.local.isBookSubjectType
+import com.animeow.app.data.local.SUBJECT_TYPE_LIVE_ACTION
+import com.animeow.app.ui.components.liveActionYear
 import com.animeow.app.data.local.TagEntity
-import com.animeow.app.data.local.formatAnimeRating
-import com.animeow.app.data.local.normalizeAnimeRatingGrade
 import com.animeow.app.data.local.normalizeSubjectType
 import com.animeow.app.data.RemoteMetadataFields
 import com.animeow.app.data.preferences.HomeBottomScope
@@ -166,6 +179,8 @@ import com.animeow.app.data.preferences.StatusBadgeBackground
 import com.animeow.app.ui.components.animatedPressClick
 import com.animeow.app.ui.components.animeSharedCover
 import com.animeow.app.ui.components.animeSharedTitle
+import com.animeow.app.ui.components.seriesSharedCover
+import com.animeow.app.ui.components.seriesSharedTitle
 import com.animeow.app.ui.tracker.libraryItemClick
 import com.animeow.app.ui.components.NewTagDialog
 import com.animeow.app.ui.components.motionFadeIn
@@ -178,6 +193,7 @@ import com.animeow.app.ui.theme.ContentDensity
 import com.animeow.app.ui.theme.CoverAspectRatio
 import com.animeow.app.ui.theme.HomeLayout
 import com.animeow.app.ui.theme.DetailLayout
+import com.animeow.app.ui.components.motionAnimationSpec
 import com.animeow.app.ui.theme.LocalMotionLevel
 import com.animeow.app.ui.theme.MotionLevel
 import com.animeow.app.ui.theme.SwipeAction
@@ -214,6 +230,7 @@ internal fun LibraryListItemCard(
     swipeEnabled: Boolean,
     onSwipe: (AnimeEntity, SwipeAction) -> Unit,
     sharedOrigin: String? = null,
+    seriesSharedOrigin: String? = null,
 ) {
     when (item) {
         is LibraryDisplayItem.AnimeItem -> AnimeListCard(
@@ -235,7 +252,101 @@ internal fun LibraryListItemCard(
             selected = selected,
             onClick = onClick,
             onLongClick = onLongClick,
+            sharedOrigin = seriesSharedOrigin,
         )
+    }
+}
+
+@Composable
+private fun InlineRating(rating: String, settings: AppearanceSettings, tracker: TrackerSettings, style: androidx.compose.ui.text.TextStyle) {
+    if (tracker.ratingFillOpacity > 0f) {
+        com.animeow.app.ui.components.CoverRatingBadge(rating, settings, tracker, style, Modifier.visual(Part.RATING, badge = true))
+    } else {
+        val ink = com.animeow.app.ui.visual.fieldStyle(Part.RATING)?.ink?.takeIf { it >= 0 }?.let { Color(it) }
+            ?: MaterialTheme.colorScheme.onSurfaceVariant
+        com.animeow.app.ui.icons.RatingText(
+            text = rating, modifier = Modifier.visual(Part.RATING, badge = tracker.ratingFillOpacity == 0f),
+            ratingIcon = settings.ratingIconStyle, color = ink.copy(alpha = ink.alpha * tracker.infoTextOpacity), style = style,
+        )
+    }
+}
+
+@Composable
+internal fun CollectionTitle(
+    tracker: TrackerSettings,
+    text: String,
+    modifier: Modifier,
+    style: androidx.compose.ui.text.TextStyle = androidx.compose.material3.LocalTextStyle.current,
+    color: Color = Color.Unspecified,
+    fontWeight: FontWeight,
+    minLines: Int = 1,
+    maxLines: Int = Int.MAX_VALUE,
+    overflow: TextOverflow = TextOverflow.Clip,
+) {
+    val title = com.animeow.app.ui.visual.fieldStyle(Part.TITLE)
+    val lineLimit = title?.titleLines ?: tracker.cardTitleLines
+    val lines = lineLimit.takeIf { it > 0 } ?: maxLines
+    val size = title?.titleSizeSp ?: tracker.cardTitleSizeSp
+    val weight = title?.titleWeight ?: tracker.cardTitleWeight
+    Text(
+        text = text, modifier = modifier, color = color,
+        style = if (size == 0) style else style.copy(fontSize = size.sp, lineHeight = (size * 1.3f).sp),
+        fontWeight = if (weight == 0) fontWeight else FontWeight(weight),
+        minLines = minOf(minLines, lines), maxLines = lines,
+        overflow = if (lineLimit > 0) TextOverflow.Ellipsis else overflow,
+    )
+}
+
+private fun Modifier.captionCorners(radius: Float): Modifier {
+    val bottom = radius.dp
+    return if (bottom > 0.dp) clip(RoundedCornerShape(bottomStart = bottom, bottomEnd = bottom)) else this
+}
+
+internal fun effectiveSeriesCornerDp(tracker: TrackerSettings): Float =
+    if (tracker.seriesCoverCornerDp >= 0f) tracker.seriesCoverCornerDp else tracker.coverCornerDp
+
+internal fun effectiveSeriesAspectRatio(settings: AppearanceSettings, tracker: TrackerSettings): Float =
+    com.animeow.app.ui.theme.CoverAspectRatio.entries
+        .firstOrNull { it.storageKey == tracker.seriesCoverAspectRatio }
+        ?.ratio ?: settings.coverAspectRatio.ratio
+
+@Composable
+internal fun SeriesCollectionTitle(
+    tracker: TrackerSettings,
+    text: String,
+    modifier: Modifier,
+    style: androidx.compose.ui.text.TextStyle = androidx.compose.material3.LocalTextStyle.current,
+    color: Color = Color.Unspecified,
+    fontWeight: FontWeight,
+    minLines: Int = 1,
+    maxLines: Int = Int.MAX_VALUE,
+    overflow: TextOverflow = TextOverflow.Clip,
+) {
+    val effectiveLines = if (tracker.seriesTitleLines > 0) tracker.seriesTitleLines else tracker.cardTitleLines
+    val lines = effectiveLines.takeIf { it > 0 } ?: maxLines
+    val size = if (tracker.seriesTitleSizeSp > 0) tracker.seriesTitleSizeSp else tracker.cardTitleSizeSp
+    Text(
+        text = text, modifier = modifier, color = color,
+        style = if (size == 0) style else style.copy(fontSize = size.sp, lineHeight = (size * 1.3f).sp),
+        fontWeight = if (tracker.cardTitleWeight == 0) fontWeight else FontWeight(tracker.cardTitleWeight),
+        minLines = minOf(minLines, lines), maxLines = lines,
+        overflow = if (effectiveLines > 0) TextOverflow.Ellipsis else overflow,
+    )
+}
+
+internal fun stackedSeriesCoverUrls(
+    mainCover: String?,
+    members: List<AnimeEntity>,
+    maxLayers: Int,
+): List<String> = buildList {
+    if (maxLayers <= 0) return@buildList
+    if (!mainCover.isNullOrBlank()) add(mainCover)
+    if (size == maxLayers) return@buildList
+    for (member in members) {
+        val url = member.coverUrl ?: continue
+        if (url.isBlank() || url in this) continue
+        add(url)
+        if (size == maxLayers) break
     }
 }
 
@@ -246,27 +357,25 @@ internal fun SeriesStackedCover(
     modifier: Modifier = Modifier,
     showCountPill: Boolean = true,
     pillPadding: Dp = 8.dp,
+    sharedOrigin: String? = null,
 ) {
-    val cornerShape = RoundedCornerShape(trackerSettings.coverCornerDp.dp)
+    val seriesCornerDp = effectiveSeriesCornerDp(trackerSettings)
+    val cornerShape = RoundedCornerShape(seriesCornerDp.dp)
     val backgroundContainer = MaterialTheme.colorScheme.primaryContainer
 
-    val memberCovers = item.members
-        .mapNotNull { it.coverUrl }
-        .filter { it.isNotBlank() }
-        .distinct()
     val mainCover = item.coverUrl
 
-    val covers = remember(item.members, mainCover) {
-        buildList {
-            if (!mainCover.isNullOrBlank()) add(mainCover)
-            memberCovers.forEach { url ->
-                if (url != mainCover && size < 3) add(url)
-            }
-        }
+    val maxStackLayers = when (trackerSettings.seriesCoverStackStyle) {
+        com.animeow.app.data.preferences.SeriesCoverStackStyle.THREE_LAYER -> 3
+        com.animeow.app.data.preferences.SeriesCoverStackStyle.TWO_LAYER -> 2
+        com.animeow.app.data.preferences.SeriesCoverStackStyle.SINGLE -> 1
+    }
+    val covers = remember(item.members, mainCover, maxStackLayers) {
+        stackedSeriesCoverUrls(mainCover, item.members, maxStackLayers)
     }
 
-    Box(modifier = modifier) {
-        if (covers.size >= 3) {
+    Box(modifier = modifier.visual(Part.SERIES_COVER)) {
+        if (maxStackLayers >= 3 && covers.size >= 3) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -283,7 +392,7 @@ internal fun SeriesStackedCover(
                 TrackerCoverImage(covers[2], item.title, Modifier.fillMaxSize(), trackerSettings)
             }
         }
-        if (covers.size >= 2) {
+        if (maxStackLayers >= 2 && covers.size >= 2) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -303,6 +412,7 @@ internal fun SeriesStackedCover(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .seriesSharedCover(item.series.id, sharedOrigin, cornerShape)
                 .clip(cornerShape)
                 .background(backgroundContainer),
         ) {
@@ -320,7 +430,7 @@ internal fun SeriesStackedCover(
             val hasQuickEdit = LocalSeriesQuickEdit.current != null
             val safePillPadding = maxOf(
                 pillPadding,
-                (trackerSettings.coverCornerDp.coerceAtLeast(0f) * 0.42f).coerceAtMost(14f).dp,
+                (seriesCornerDp.coerceAtLeast(0f) * 0.42f).coerceAtMost(14f).dp,
             )
             InfoPill(
                 text = seriesCountLabel(item, trackerSettings),
@@ -330,13 +440,18 @@ internal fun SeriesStackedCover(
                     .padding(
                         start = safePillPadding,
                         top = safePillPadding,
-                        end = if (hasQuickEdit) 50.dp else safePillPadding,
-                    ),
+                        end = if (hasQuickEdit) (maxOf(trackerSettings.seriesQuickEditSizeDp, 32) + 8).dp else safePillPadding,
+                    )
+                    .visual(Part.SERIES_BADGE, badge = true),
             )
         }
-        if (showCountPill) {
-            val editInset = maxOf(2f, (trackerSettings.coverCornerDp.coerceAtLeast(0f) * 0.38f) - 6f).dp
-            SeriesQuickEditButton(item, Modifier.align(Alignment.TopEnd).padding(top = editInset, end = editInset))
+        if (showCountPill && LocalSeriesQuickEdit.current != null) {
+            val editInset = maxOf(2f, (seriesCornerDp.coerceAtLeast(0f) * 0.38f) - 6f).dp
+            SeriesQuickEditButton(
+                item = item,
+                modifier = Modifier.align(Alignment.TopEnd).padding(top = editInset, end = editInset),
+                trackerSettings = trackerSettings,
+            )
         }
 
     }
@@ -350,17 +465,22 @@ internal fun SeriesListCard(
     selected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    sharedOrigin: String? = null,
 ) {
     val densityScale = settings.densityFor("tracker").scale
     val itemScale = settings.densityFor("tracker").itemScale
+    val sharedTransitionState = LocalAnimeSharedTransitionState.current
+    CompositionLocalProvider(com.animeow.app.ui.visual.LocalVisualItemKey provides item.stableKey) {
     ElevatedCard(
         modifier = Modifier.fillMaxWidth()
             .semantics { this.selected = selected }
-            .libraryItemClick(item, onLongClick, onClick),
+            .visual(Part.SERIES_CARD).libraryItemClick(item, onLongClick) {
+                if (sharedOrigin != null) sharedTransitionState?.markSeriesOpening(item.series.id, sharedOrigin, item.title, item.coverUrl)
+                onClick()
+            },
         shape = MaterialTheme.shapes.large,
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface,
-        ),
+        colors = collectionCardColors(selected, trackerSettings),
+        elevation = collectionCardElevation(selected, trackerSettings),
     ) {
         Box {
         Row(
@@ -373,10 +493,17 @@ internal fun SeriesListCard(
                 trackerSettings = trackerSettings,
                 modifier = Modifier.size((56 * itemScale).dp, (76 * itemScale).dp),
                 showCountPill = false,
+                sharedOrigin = sharedOrigin,
             )
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy((5 * densityScale).dp)) {
                 if (settings.showTitle) {
-                    Text(item.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    SeriesCollectionTitle(
+                        trackerSettings,
+                        item.title,
+                        Modifier.visual(Part.SERIES_TITLE).seriesSharedTitle(item.series.id, sharedOrigin),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
                 SeriesMetadataLine(item, trackerSettings)
                 item.series.description?.takeIf(String::isNotBlank)?.let {
@@ -389,11 +516,12 @@ internal fun SeriesListCard(
                     )
                 }
             }
-            InfoPill(seriesCountLabel(item, trackerSettings), trackerSettings)
-            SeriesQuickEditButton(item)
+            InfoPill(seriesCountLabel(item, trackerSettings), trackerSettings, modifier = Modifier.visual(Part.SERIES_BADGE, badge = true))
+            SeriesQuickEditButton(item, trackerSettings = trackerSettings)
         }
         SelectionOverlay(selected, Alignment.CenterEnd)
         }
+    }
     }
 }
 
@@ -405,25 +533,31 @@ internal fun LargeSeriesCard(
     selected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    sharedOrigin: String? = null,
 ) {
     val densityScale = settings.densityFor("tracker").scale
     val itemScale = settings.densityFor("tracker").itemScale
+    val sharedTransitionState = LocalAnimeSharedTransitionState.current
     val metadata = seriesMetadataLabels(item, trackerSettings.showSubjectType, trackerSettings.showUpdateWeekday)
     val description = item.series.description?.takeIf(String::isNotBlank)
+    CompositionLocalProvider(com.animeow.app.ui.visual.LocalVisualItemKey provides item.stableKey) {
     ElevatedCard(
         modifier = Modifier.fillMaxWidth()
             .semantics { this.selected = selected }
-            .libraryItemClick(item, onLongClick, onClick),
-        shape = RoundedCornerShape(trackerSettings.coverCornerDp.dp),
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface,
-        ),
+            .visual(Part.SERIES_CARD).libraryItemClick(item, onLongClick) {
+                if (sharedOrigin != null) sharedTransitionState?.markSeriesOpening(item.series.id, sharedOrigin, item.title, item.coverUrl)
+                onClick()
+            },
+        shape = RoundedCornerShape(effectiveSeriesCornerDp(trackerSettings).dp),
+        colors = collectionCardColors(selected, trackerSettings),
+        elevation = collectionCardElevation(selected, trackerSettings),
     ) {
         Column {
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .height((176 * itemScale).dp),
+                    .height((176 * itemScale).dp)
+                    .captionCorners(effectiveSeriesCornerDp(trackerSettings)),
             ) {
                 SeriesStackedCover(
                     item = item,
@@ -431,6 +565,7 @@ internal fun LargeSeriesCard(
                     modifier = Modifier.fillMaxSize(),
                     showCountPill = true,
                     pillPadding = (10 * densityScale).dp,
+                    sharedOrigin = sharedOrigin,
                 )
                 SelectionOverlay(selected)
             }
@@ -439,7 +574,13 @@ internal fun LargeSeriesCard(
                 verticalArrangement = Arrangement.spacedBy((6 * densityScale).dp),
             ) {
                 if (settings.showTitle) {
-                    Text(item.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    SeriesCollectionTitle(
+                        trackerSettings,
+                        item.title,
+                        Modifier.visual(Part.SERIES_TITLE).seriesSharedTitle(item.series.id, sharedOrigin),
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
                 }
                 SeriesMetadataLine(item, trackerSettings, labels = metadata)
                 description?.let {
@@ -447,6 +588,34 @@ internal fun LargeSeriesCard(
                 }
             }
         }
+    }
+    }
+}
+
+/** Landscape thumbnails can be shorter than the title and badges together.
+ * Keep the normal poster grid on the direct composition path. */
+@Composable
+private fun PosterFrame(
+    ratio: Float,
+    tracker: TrackerSettings,
+    series: Boolean = false,
+    content: @Composable (captionBelow: Boolean, badgesBelow: Boolean) -> Unit,
+) {
+    if (ratio <= 1.2f) {
+        Column { content(false, false) }
+        return
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val height = maxWidth / ratio
+        val font = LocalDensity.current.fontScale
+        val badgeSpace = (68 * tracker.infoScale * font).dp
+        val style = if (series) null else com.animeow.app.ui.visual.fieldStyle(Part.TITLE)
+        val titleSize = if (series && tracker.seriesTitleSizeSp > 0) tracker.seriesTitleSizeSp
+            else style?.titleSizeSp ?: tracker.cardTitleSizeSp
+        val lines = if (series && tracker.seriesTitleLines > 0) tracker.seriesTitleLines
+            else style?.titleLines ?: tracker.cardTitleLines
+        val captionSpace = (28 + (maxOf(14, titleSize) * 1.3f * maxOf(2, lines) + 48) * font).dp
+        Column { content(height < maxOf(captionSpace, badgeSpace), height < badgeSpace) }
     }
 }
 
@@ -459,20 +628,26 @@ internal fun PosterSeriesCard(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
+    sharedOrigin: String? = null,
 ) {
     val densityScale = settings.densityFor("tracker").scale
+    val sharedTransitionState = LocalAnimeSharedTransitionState.current
     val belowMetadata = seriesMetadataLabels(item, trackerSettings.showCoverSubjectType, trackerSettings.showCoverUpdateWeekday)
+    CompositionLocalProvider(com.animeow.app.ui.visual.LocalVisualItemKey provides item.stableKey) {
     ElevatedCard(
         modifier = modifier.semantics { this.selected = selected }
-            .libraryItemClick(item, onLongClick, onClick),
-        shape = RoundedCornerShape(trackerSettings.coverCornerDp.dp),
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface,
-        ),
+            .visual(Part.SERIES_CARD).libraryItemClick(item, onLongClick) {
+                if (sharedOrigin != null) sharedTransitionState?.markSeriesOpening(item.series.id, sharedOrigin, item.title, item.coverUrl)
+                onClick()
+            },
+        shape = RoundedCornerShape(effectiveSeriesCornerDp(trackerSettings).dp),
+        colors = collectionCardColors(selected, trackerSettings),
+        elevation = collectionCardElevation(selected, trackerSettings),
     ) {
-        Column {
+        PosterFrame(effectiveSeriesAspectRatio(settings, trackerSettings), trackerSettings, series = true) { captionBelow, _ ->
             Box(
-                Modifier.fillMaxWidth().aspectRatio(settings.coverAspectRatio.ratio),
+                Modifier.fillMaxWidth().aspectRatio(effectiveSeriesAspectRatio(settings, trackerSettings))
+                    .captionCorners(effectiveSeriesCornerDp(trackerSettings)),
             ) {
                 SeriesStackedCover(
                     item = item,
@@ -480,10 +655,10 @@ internal fun PosterSeriesCard(
                     modifier = Modifier.fillMaxSize(),
                     showCountPill = true,
                     pillPadding = (7 * densityScale).dp,
+                    sharedOrigin = sharedOrigin,
                 )
-                if (settings.showTitle && settings.coverTitlePosition == CoverTitlePosition.OVERLAY) {
-                    Text(
-                        item.title,
+                if (!captionBelow && settings.showTitle && settings.coverTitlePosition == CoverTitlePosition.OVERLAY) {
+                    Box(
                         modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth()
                             .background(
                                 Brush.verticalGradient(
@@ -496,23 +671,30 @@ internal fun PosterSeriesCard(
                                 horizontal = (9 * densityScale).dp,
                                 vertical = (7 * densityScale).dp,
                             ),
-                        color = Color.White.copy(alpha = trackerSettings.infoTextOpacity),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        fontWeight = FontWeight.SemiBold,
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
+                    ) {
+                        SeriesCollectionTitle(
+                            trackerSettings,
+                            item.title,
+                            modifier = Modifier.visual(Part.SERIES_TITLE).seriesSharedTitle(item.series.id, sharedOrigin),
+                            color = Color.White.copy(alpha = trackerSettings.infoTextOpacity),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
                 }
                 SelectionOverlay(selected)
             }
-            val titleBelow = settings.showTitle && settings.coverTitlePosition == CoverTitlePosition.BELOW
+            val titleBelow = settings.showTitle && (settings.coverTitlePosition == CoverTitlePosition.BELOW ||
+                (captionBelow && settings.coverTitlePosition == CoverTitlePosition.OVERLAY))
             val progressBelow = settings.showProgress && trackerSettings.showCoverProgress &&
                 trackerSettings.progressPlacement == CardProgressPlacement.DEFAULT
-            val metadataBelow = trackerSettings.showCoverSubjectType ||
-                trackerSettings.showCoverUpdateWeekday ||
-                belowMetadata.isNotEmpty()
-            val hasBelowContent = titleBelow || progressBelow || metadataBelow
-            if (hasBelowContent) {
+            val summary = buildList {
+                if (progressBelow) add(seriesCountLabel(item, trackerSettings))
+                addAll(belowMetadata)
+            }.joinToString(" · ")
+            if (titleBelow || summary.isNotBlank()) {
                 Column(
                     Modifier
                         .padding(
@@ -522,22 +704,19 @@ internal fun PosterSeriesCard(
                     verticalArrangement = Arrangement.spacedBy((2 * densityScale).dp),
                 ) {
                     if (titleBelow) {
-                        Text(
-                            item.title,
-                            minLines = 2,
+                        SeriesCollectionTitle(trackerSettings,
+                            item.title, Modifier.visual(Part.SERIES_TITLE).seriesSharedTitle(item.series.id, sharedOrigin),
+                            minLines = 1,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             fontWeight = FontWeight.SemiBold,
                             style = MaterialTheme.typography.bodySmall.copy(lineHeight = 16.sp),
                         )
                     }
-                    if (progressBelow || metadataBelow) {
-                        val summary = buildList {
-                            if (progressBelow) add(seriesCountLabel(item, trackerSettings))
-                            addAll(belowMetadata)
-                        }.joinToString(" · ")
+                    if (summary.isNotBlank()) {
                         Text(
-                            text = summary.ifBlank { " " },
+                            text = summary,
+                            modifier = Modifier.visual(Part.SERIES_SUMMARY),
                             style = MaterialTheme.typography.labelSmall.tabularNumbers,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             minLines = 1,
@@ -549,6 +728,7 @@ internal fun PosterSeriesCard(
             }
         }
     }
+    }
 }
 
 @Composable
@@ -559,17 +739,22 @@ internal fun CompactSeriesRow(
     selected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    sharedOrigin: String? = null,
 ) {
     val densityScale = settings.densityFor("tracker").scale
     val itemScale = settings.densityFor("tracker").itemScale
+    val sharedTransitionState = LocalAnimeSharedTransitionState.current
+    CompositionLocalProvider(com.animeow.app.ui.visual.LocalVisualItemKey provides item.stableKey) {
     ElevatedCard(
         modifier = Modifier.fillMaxWidth()
             .semantics { this.selected = selected }
-            .libraryItemClick(item, onLongClick, onClick),
+            .visual(Part.SERIES_CARD).libraryItemClick(item, onLongClick) {
+                if (sharedOrigin != null) sharedTransitionState?.markSeriesOpening(item.series.id, sharedOrigin, item.title, item.coverUrl)
+                onClick()
+            },
         shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface,
-        ),
+        colors = collectionCardColors(selected, trackerSettings),
+        elevation = collectionCardElevation(selected, trackerSettings),
     ) {
         Box {
         Row(
@@ -585,17 +770,63 @@ internal fun CompactSeriesRow(
                 trackerSettings = trackerSettings,
                 modifier = Modifier.size((34 * itemScale).dp, (46 * itemScale).dp),
                 showCountPill = false,
+                sharedOrigin = sharedOrigin,
             )
             if (settings.showTitle) {
-                Text(item.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+                Box(Modifier.weight(1f)) {
+                    SeriesCollectionTitle(
+                        trackerSettings,
+                        item.title,
+                        Modifier.visual(Part.SERIES_TITLE).seriesSharedTitle(item.series.id, sharedOrigin),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
             } else {
                 Spacer(Modifier.weight(1f))
             }
-            InfoPill(seriesCountLabel(item, trackerSettings), trackerSettings)
-            SeriesQuickEditButton(item)
+            InfoPill(seriesCountLabel(item, trackerSettings), trackerSettings, modifier = Modifier.visual(Part.SERIES_BADGE, badge = true))
+            SeriesQuickEditButton(item, trackerSettings = trackerSettings)
         }
         SelectionOverlay(selected, Alignment.CenterEnd)
         }
+    }
+    }
+}
+
+@Composable
+private fun CardCheckIn(
+    anime: AnimeEntity,
+    onCheckIn: () -> Unit,
+    densityScale: Float,
+    compact: Boolean = false,
+    includeUnit: Boolean = false,
+) {
+    if (LocalTrackerSelectionMode.current) {
+        // Keep the trailing check mark clear of text, without consuming the card's click.
+        if (!includeUnit) Spacer(Modifier.width(40.dp))
+        return
+    }
+    val finished = anime.totalEpisodes > 0 && anime.watchedEpisodes >= anime.totalEpisodes
+    val action = "+1 ${episodeUnitLabel(anime.subjectType)}"
+    val done = if (anime.subjectType.isBookSubjectType()) "已读完" else "已看完"
+    val label = if (finished) "${anime.title} $done" else "${anime.title} 进度加一"
+    if (compact) {
+        IconButton(onClick = onCheckIn, enabled = !finished,
+            modifier = Modifier.size(48.dp).semantics { contentDescription = label }) {
+            Icon(if (finished) AppIcons.Check else AppIcons.Add, contentDescription = if (finished) null else action)
+        }
+    } else {
+        FilledTonalButton(
+            onClick = onCheckIn,
+            enabled = !finished,
+            modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = label },
+            contentPadding = PaddingValues(
+                horizontal = (10 * densityScale.coerceAtLeast(0.82f)).dp,
+                vertical = (6 * densityScale.coerceAtLeast(0.82f)).dp,
+            ),
+        ) { Text(if (finished) "✓" else if (includeUnit) action else "+1") }
     }
 }
 
@@ -612,10 +843,7 @@ internal fun AnimeListCard(
     onSwipe: (AnimeEntity, SwipeAction) -> Unit,
     sharedOrigin: String? = null,
 ) {
-    if (settings.frontendMode == com.animeow.app.ui.theme.FrontendMode.LEGACY) {
-        ClassicAnimeListCard(anime, settings, trackerSettings, selected, onClick, onLongClick, onCheckIn, swipeEnabled, onSwipe)
-        return
-    }
+    val rating = if (settings.showRating) cardRatingLabel(anime, trackerSettings.showBangumiCardRating) else ""
     val densityScale = settings.densityFor("tracker").scale
     val itemScale = settings.densityFor("tracker").itemScale
     val sharedTransitionState = LocalAnimeSharedTransitionState.current
@@ -632,12 +860,13 @@ internal fun AnimeListCard(
         modifier = Modifier
             .fillMaxWidth()
             .semantics { this.selected = selected }
-            .libraryItemClick(LibraryDisplayItem.AnimeItem(anime), onLongClick) {
+            .visual(Part.CARD).libraryItemClick(LibraryDisplayItem.AnimeItem(anime), onLongClick) {
                 if (sharedOrigin != null) sharedTransitionState?.markOpening(anime.id, sharedOrigin)
                 onClick()
             },
         shape = MaterialTheme.shapes.large,
-        colors = appCardColors(selected = selected),
+        colors = collectionCardColors(selected, trackerSettings),
+        elevation = collectionCardElevation(selected, trackerSettings),
     ) {
         Box {
         Row(
@@ -657,9 +886,9 @@ internal fun AnimeListCard(
                 settings.cardInfoOrder.forEach { field ->
                     when (field) {
                         CardInfoField.TITLE -> if (settings.showTitle) {
-                            Text(
+                            CollectionTitle(trackerSettings,
                                 text = anime.title,
-                                modifier = Modifier.animeSharedTitle(anime.id, sharedOrigin),
+                                modifier = Modifier.visual(Part.TITLE).animeSharedTitle(anime.id, sharedOrigin),
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.titleMedium,
@@ -668,19 +897,26 @@ internal fun AnimeListCard(
                         }
                         CardInfoField.METADATA -> AnimeMetadataLine(anime, trackerSettings)
                         CardInfoField.STATUS -> if (settings.showStatus) {
-                            val sColor = trackerStatusColor(anime.status)
-                            WatchStatusBadge(anime.status, sColor, trackerSettings, filled = settings.statusChipFilled, style = MaterialTheme.typography.labelMedium)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                WatchStatusBadge(anime.displayStatus(), trackerStatusColor(anime.status), trackerSettings, modifier = Modifier.visual(Part.STATUS, badge = true),
+                                    filled = settings.statusChipFilled, style = MaterialTheme.typography.labelMedium)
+                                anime.liveActionYear()?.let { year ->
+                                    Text(year, style = MaterialTheme.typography.labelMedium.tabularNumbers,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                                }
+                            }
                         }
                         CardInfoField.PROGRESS -> if ((settings.showProgress && trackerSettings.progressPlacement == CardProgressPlacement.DEFAULT)) {
                             Column {
                                 Text(
-                                    progressLabel(anime),
+                                    progressLabel(anime), Modifier.visual(Part.PROGRESS),
                                     style = MaterialTheme.typography.bodySmall.tabularNumbers,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 if (anime.totalEpisodes > 0) {
+                                    val progress = rememberCollectionProgress(anime)
                                     LinearProgressIndicator(
-                                        progress = { (anime.watchedEpisodes.toFloat() / anime.totalEpisodes).coerceIn(0f, 1f) },
+                                        progress = { progress.value },
                                         modifier = Modifier
                                             .padding(top = 4.dp, bottom = 2.dp)
                                             .fillMaxWidth(0.85f)
@@ -692,74 +928,17 @@ internal fun AnimeListCard(
                                 }
                             }
                         }
-                        CardInfoField.RATING -> if (settings.showRating && (anime.rating != null || !anime.ratingGrade.isNullOrBlank())) {
-                            com.animeow.app.ui.icons.RatingText(
-                                text = ratingLabel(anime), ratingIcon = settings.ratingIconStyle,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                style = MaterialTheme.typography.labelMedium,
-                            )
+                        CardInfoField.RATING -> if (rating.isNotEmpty()) {
+                            InlineRating(rating, settings, trackerSettings, MaterialTheme.typography.labelMedium)
                         }
                     }
                 }
             }
-            val finished = anime.totalEpisodes > 0 && anime.watchedEpisodes >= anime.totalEpisodes
-            FilledTonalButton(
-                onClick = onCheckIn,
-                enabled = !finished,
-                modifier = Modifier.semantics {
-                    contentDescription = if (finished) "${anime.title} 已看完" else "${anime.title} 进度加一"
-                },
-                contentPadding = PaddingValues(
-                    horizontal = (10 * densityScale.coerceAtLeast(0.82f)).dp,
-                    vertical = (6 * densityScale.coerceAtLeast(0.82f)).dp,
-                ),
-            ) { Text(if (finished) "✓" else "+1") }
+            CardCheckIn(anime, onCheckIn, densityScale = densityScale)
         }
         SelectionOverlay(selected, Alignment.CenterEnd)
         }
     }
-    }
-}
-
-@Composable
-internal fun ClassicAnimeListCard(
-    anime: AnimeEntity, settings: AppearanceSettings, trackerSettings: TrackerSettings, selected: Boolean,
-    onClick: () -> Unit, onLongClick: () -> Unit, onCheckIn: () -> Unit,
-    swipeEnabled: Boolean, onSwipe: (AnimeEntity, SwipeAction) -> Unit,
-) {
-    val scale = settings.densityFor("tracker").itemScale
-    SwipeActionContainer(anime, settings.swipeStartAction, settings.swipeEndAction, swipeEnabled,
-        settings.hapticFeedback, settings.soundFeedback, onSwipe) {
-        Surface(modifier = Modifier.fillMaxWidth().semantics { this.selected = selected }
-            .libraryItemClick(LibraryDisplayItem.AnimeItem(anime), onLongClick, onClick),
-            shape = MaterialTheme.shapes.large, color = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow) {
-            Box {
-                Column {
-                    Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        AnimeCover(anime, width = (72 * scale).dp, height = (108 * scale).dp, trackerSettings = trackerSettings, showProgress = settings.showProgress)
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (settings.showTitle) Text(anime.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            AnimeMetadataLine(anime, trackerSettings)
-                            if (settings.showStatus) WatchStatusBadge(anime.status, trackerStatusColor(anime.status), trackerSettings, filled = settings.statusChipFilled, style = MaterialTheme.typography.labelMedium)
-                            if (settings.showRating && (anime.rating != null || !anime.ratingGrade.isNullOrBlank())) com.animeow.app.ui.icons.RatingText(ratingLabel(anime), ratingIcon = settings.ratingIconStyle, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                if ((settings.showProgress && trackerSettings.progressPlacement == CardProgressPlacement.DEFAULT)) Text(progressLabel(anime), Modifier.weight(1f), style = MaterialTheme.typography.labelMedium.tabularNumbers, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                else Spacer(Modifier.weight(1f))
-                                FilledTonalIconButton(onClick = onCheckIn, enabled = anime.totalEpisodes <= 0 || anime.watchedEpisodes < anime.totalEpisodes) {
-                                    Icon(AppIcons.Add, "${anime.title} 进度加一")
-                                }
-                            }
-                        }
-                    }
-                    if ((settings.showProgress && trackerSettings.progressPlacement == CardProgressPlacement.DEFAULT) && anime.totalEpisodes > 0) LinearProgressIndicator(
-                        progress = { (anime.watchedEpisodes.toFloat() / anime.totalEpisodes).coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth().height(4.dp), color = MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.primaryContainer,
-                    )
-                }
-                SelectionOverlay(selected)
-            }
-        }
     }
 }
 
@@ -776,6 +955,7 @@ internal fun LargeAnimeCard(
     onSwipe: (AnimeEntity, SwipeAction) -> Unit,
     sharedOrigin: String? = null,
 ) {
+    val rating = if (settings.showRating) cardRatingLabel(anime, trackerSettings.showBangumiCardRating) else ""
     val densityScale = settings.densityFor("tracker").scale
     val itemScale = settings.densityFor("tracker").itemScale
     val sharedTransitionState = LocalAnimeSharedTransitionState.current
@@ -792,12 +972,13 @@ internal fun LargeAnimeCard(
         modifier = Modifier
             .fillMaxWidth()
             .semantics { this.selected = selected }
-            .libraryItemClick(LibraryDisplayItem.AnimeItem(anime), onLongClick) {
+            .visual(Part.CARD).libraryItemClick(LibraryDisplayItem.AnimeItem(anime), onLongClick) {
                 if (sharedOrigin != null) sharedTransitionState?.markOpening(anime.id, sharedOrigin)
                 onClick()
             },
         shape = RoundedCornerShape(trackerSettings.coverCornerDp.dp),
-        colors = appCardColors(selected = selected),
+        colors = collectionCardColors(selected, trackerSettings),
+        elevation = collectionCardElevation(selected, trackerSettings),
     ) {
         Column {
             val coverShape = RoundedCornerShape(trackerSettings.coverCornerDp.dp)
@@ -805,12 +986,13 @@ internal fun LargeAnimeCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height((176 * itemScale).dp)
+                    .captionCorners(trackerSettings.coverCornerDp)
                     .background(MaterialTheme.colorScheme.primaryContainer),
             ) {
                 TrackerCoverImage(
                     model = anime.coverUrl,
                     contentDescription = anime.title,
-                    modifier = Modifier.fillMaxSize().animeSharedCover(anime.id, sharedOrigin, coverShape),
+                    modifier = Modifier.fillMaxSize().visual(Part.COVER).animeSharedCover(anime.id, sharedOrigin, coverShape),
                     trackerSettings = trackerSettings,
                     placeholderTitle = anime.title,
                     subjectType = anime.subjectType,
@@ -834,9 +1016,9 @@ internal fun LargeAnimeCard(
                         settings.cardInfoOrder.forEach { field ->
                             when (field) {
                                 CardInfoField.TITLE -> if (settings.showTitle) {
-                                    Text(
+                                    CollectionTitle(trackerSettings,
                                         anime.title,
-                                        modifier = Modifier.animeSharedTitle(anime.id, sharedOrigin),
+                                        modifier = Modifier.visual(Part.TITLE).animeSharedTitle(anime.id, sharedOrigin),
                                         style = MaterialTheme.typography.titleLarge,
                                         fontWeight = FontWeight.Bold,
                                     )
@@ -844,22 +1026,18 @@ internal fun LargeAnimeCard(
                                 CardInfoField.METADATA -> AnimeMetadataLine(anime, trackerSettings)
                                 CardInfoField.STATUS -> if (settings.showStatus) {
                                     val sColor = trackerStatusColor(anime.status)
-                                    WatchStatusBadge(anime.status, sColor, trackerSettings, filled = settings.statusChipFilled)
+                                    WatchStatusBadge(anime.displayStatus(), sColor, trackerSettings, modifier = Modifier.visual(Part.STATUS, badge = true), filled = settings.statusChipFilled)
                                 }
                                 CardInfoField.PROGRESS -> if ((settings.showProgress && trackerSettings.progressPlacement == CardProgressPlacement.DEFAULT)) {
-                                    Text(progressLabel(anime), style = MaterialTheme.typography.bodyMedium.tabularNumbers, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(progressLabel(anime), Modifier.visual(Part.PROGRESS), style = MaterialTheme.typography.bodyMedium.tabularNumbers, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
-                                CardInfoField.RATING -> if (settings.showRating && hasAnimeRating(anime)) {
-                                    com.animeow.app.ui.icons.RatingText(
-                                        ratingLabel(anime), ratingIcon = settings.ratingIconStyle,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        style = MaterialTheme.typography.labelMedium,
-                                    )
+                                CardInfoField.RATING -> if (rating.isNotEmpty()) {
+                                    InlineRating(rating, settings, trackerSettings, MaterialTheme.typography.labelMedium)
                                 }
                             }
                         }
                     }
-                    FilledTonalButton(onClick = onCheckIn) { Text("+1 集") }
+                    CardCheckIn(anime, onCheckIn, densityScale = densityScale, includeUnit = true)
                 }
             }
         }
@@ -894,14 +1072,15 @@ internal fun PosterAnimeCard(
     ) {
     ElevatedCard(
         modifier = modifier.semantics { this.selected = selected }
-            .libraryItemClick(LibraryDisplayItem.AnimeItem(anime), onLongClick) {
+            .visual(Part.CARD).libraryItemClick(LibraryDisplayItem.AnimeItem(anime), onLongClick) {
                 if (sharedOrigin != null) sharedTransitionState?.markOpening(anime.id, sharedOrigin)
                 onClick()
             },
         shape = RoundedCornerShape(trackerSettings.coverCornerDp.dp),
-        colors = appCardColors(selected = selected),
+        colors = collectionCardColors(selected, trackerSettings),
+        elevation = collectionCardElevation(selected, trackerSettings),
     ) {
-        Column {
+        PosterFrame(settings.coverAspectRatio.ratio, trackerSettings) { captionBelow, badgesBelow ->
             val defaultRatio = settings.coverAspectRatio.ratio
             val isFramedLandscapeInPortraitGrid = anime.coverOrientation == "landscape" && defaultRatio < 1f
             val boxRatio = defaultRatio
@@ -910,6 +1089,7 @@ internal fun PosterAnimeCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(boxRatio)
+                    .captionCorners(trackerSettings.coverCornerDp)
                     .background(
                         if (isFramedLandscapeInPortraitGrid) Color(0xFF141A24)
                         else MaterialTheme.colorScheme.primaryContainer,
@@ -932,7 +1112,7 @@ internal fun PosterAnimeCard(
                                 .align(Alignment.Center)
                                 .fillMaxWidth()
                                 .aspectRatio(16f / 9f)
-                                .animeSharedCover(anime.id, sharedOrigin, coverShape),
+                                .visual(Part.COVER).animeSharedCover(anime.id, sharedOrigin, coverShape),
                             trackerSettings = trackerSettings,
                             placeholderTitle = anime.title,
                             subjectType = anime.subjectType,
@@ -941,7 +1121,7 @@ internal fun PosterAnimeCard(
                         TrackerCoverImage(
                             model = anime.coverUrl,
                             contentDescription = anime.title,
-                            modifier = Modifier.fillMaxSize().animeSharedCover(anime.id, sharedOrigin, coverShape),
+                            modifier = Modifier.fillMaxSize().visual(Part.COVER).animeSharedCover(anime.id, sharedOrigin, coverShape),
                             trackerSettings = trackerSettings,
                             placeholderTitle = anime.title,
                             subjectType = anime.subjectType,
@@ -951,23 +1131,23 @@ internal fun PosterAnimeCard(
                     AniMeowCoverImage(
                         model = null,
                         contentDescription = anime.title,
-                        modifier = Modifier.fillMaxSize().animeSharedCover(anime.id, sharedOrigin, coverShape),
+                        modifier = Modifier.fillMaxSize().visual(Part.COVER).animeSharedCover(anime.id, sharedOrigin, coverShape),
                         placeholderTitle = anime.title,
                         subjectType = anime.subjectType,
                     )
                 }
-                PosterBadges(
+                if (!badgesBelow) PosterBadges(
                     anime = anime,
                     settings = settings,
                     trackerSettings = trackerSettings,
                     selected = selected,
                     includeBottomBar = false,
                 )
-                val titleOnCover = settings.showTitle && settings.coverTitlePosition == CoverTitlePosition.OVERLAY
-                val showCoverProgress = settings.showProgress && trackerSettings.showCoverProgress &&
+                val titleOnCover = !captionBelow && settings.showTitle && settings.coverTitlePosition == CoverTitlePosition.OVERLAY
+                val showCoverProgress = !captionBelow && settings.showProgress && trackerSettings.showCoverProgress &&
                     trackerSettings.progressPlacement == CardProgressPlacement.COVER_BOTTOM
                 val progressWithTitle = titleOnCover && showCoverProgress
-                val showBottomBadgeBar = settings.coverBadgeStyle == CoverBadgeStyle.BOTTOM_BAR &&
+                val showBottomBadgeBar = !badgesBelow && settings.coverBadgeStyle == CoverBadgeStyle.BOTTOM_BAR &&
                     hasVisiblePosterBadges(anime, settings, trackerSettings)
                 if (titleOnCover || showCoverProgress || showBottomBadgeBar) {
                     val horizontalPadding = maxOf(9f * densityScale, trackerSettings.coverCornerDp.coerceAtLeast(0f) * 0.38f).dp
@@ -980,18 +1160,18 @@ internal fun PosterAnimeCard(
                                     .background(
                                         Brush.verticalGradient(
                                             0f to Color.Transparent,
-                                            0.3f to Color.Black.copy(alpha = backgroundAlpha * 0.6f),
+                                            0.32f to Color.Black.copy(alpha = backgroundAlpha * 0.82f),
                                             1f to Color.Black.copy(alpha = backgroundAlpha),
                                         ),
                                     )
                                     .padding(
-                                        horizontal = horizontalPadding,
-                                        vertical = (5 * densityScale).dp,
+                                        start = horizontalPadding, end = horizontalPadding,
+                                        top = (18 * densityScale).dp, bottom = (7 * densityScale).dp,
                                     ),
                             ) {
-                                Text(
+                                CollectionTitle(trackerSettings,
                                     anime.title,
-                                    modifier = Modifier.animeSharedTitle(anime.id, sharedOrigin),
+                                    modifier = Modifier.visual(Part.TITLE).animeSharedTitle(anime.id, sharedOrigin),
                                     color = Color.White.copy(alpha = trackerSettings.infoTextOpacity),
                                     maxLines = if (boxRatio > 1.2f && showBottomBadgeBar) 1 else 2,
                                     overflow = TextOverflow.Ellipsis,
@@ -999,7 +1179,9 @@ internal fun PosterAnimeCard(
                                     style = MaterialTheme.typography.bodyMedium,
                                 )
                                 if (progressWithTitle) {
-                                    Text(progressLabel(anime), color = Color.White, style = MaterialTheme.typography.labelSmall.tabularNumbers)
+                                    Text(progressLabel(anime), Modifier.visual(Part.PROGRESS), color = Color.White,
+                                        style = MaterialTheme.typography.labelSmall.tabularNumbers,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         } else if (showCoverProgress) {
@@ -1016,11 +1198,20 @@ internal fun PosterAnimeCard(
                 }
                 SelectionOverlay(selected)
             }
-            val titleBelow = settings.showTitle && settings.coverTitlePosition == CoverTitlePosition.BELOW
+            if (badgesBelow && hasVisiblePosterBadges(anime, settings, trackerSettings)) {
+                Box(Modifier.fillMaxWidth()) { PosterBadges(anime, settings, trackerSettings) }
+            }
+            val titleBelow = settings.showTitle && (settings.coverTitlePosition == CoverTitlePosition.BELOW ||
+                (captionBelow && settings.coverTitlePosition == CoverTitlePosition.OVERLAY))
             val progressBelow = settings.showProgress && trackerSettings.showCoverProgress &&
-                trackerSettings.progressPlacement == CardProgressPlacement.DEFAULT
-            val metadataBelow = trackerSettings.showCoverSubjectType || trackerSettings.showCoverUpdateWeekday
-            if (titleBelow || progressBelow || metadataBelow) {
+                (trackerSettings.progressPlacement == CardProgressPlacement.DEFAULT ||
+                    (captionBelow && trackerSettings.progressPlacement == CardProgressPlacement.COVER_BOTTOM))
+            val summary = buildList {
+                if (progressBelow) add(progressLabel(anime))
+                if (trackerSettings.showCoverSubjectType) add(subjectTypeLabel(anime.subjectType))
+                if (trackerSettings.showCoverUpdateWeekday) animeUpdateWeekday(anime)?.let { add(weekdayLabel(it)) }
+            }.joinToString(" · ")
+            if (titleBelow || summary.isNotBlank()) {
                 Column(
                     modifier = Modifier
                         .padding(
@@ -1030,24 +1221,30 @@ internal fun PosterAnimeCard(
                     verticalArrangement = Arrangement.spacedBy((2 * densityScale).dp),
                 ) {
                     if (titleBelow) {
-                        Text(
+                        CollectionTitle(trackerSettings,
                             anime.title,
-                            modifier = Modifier.animeSharedTitle(anime.id, sharedOrigin),
-                            minLines = 2,
+                            modifier = Modifier.visual(Part.TITLE).animeSharedTitle(anime.id, sharedOrigin),
+                            minLines = 1,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             fontWeight = FontWeight.SemiBold,
                             style = MaterialTheme.typography.bodySmall.copy(lineHeight = 16.sp),
                         )
                     }
-                    if (progressBelow || metadataBelow) {
-                        val summary = buildList {
-                            if (progressBelow) add(progressLabel(anime))
-                            if (trackerSettings.showCoverSubjectType) add(subjectTypeLabel(anime.subjectType))
-                            if (trackerSettings.showCoverUpdateWeekday) animeUpdateWeekday(anime)?.let { add(weekdayLabel(it)) }
-                        }.joinToString(" · ")
+                    if (summary.isNotBlank()) {
+                        if (progressBelow && anime.subjectType == SUBJECT_TYPE_LIVE_ACTION && anime.totalEpisodes > 0) {
+                            val progress = rememberCollectionProgress(anime)
+                            LinearProgressIndicator(
+                                progress = { progress.value },
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp).height(3.dp),
+                                color = MaterialTheme.colorScheme.primary,
+                                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                drawStopIndicator = {},
+                            )
+                        }
                         Text(
-                            text = summary.ifBlank { " " },
+                            text = summary,
+                            modifier = Modifier.visual(if (progressBelow) Part.PROGRESS else Part.META),
                             style = MaterialTheme.typography.labelSmall.tabularNumbers,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             minLines = 1,
@@ -1083,10 +1280,11 @@ internal fun hasVisiblePosterBadges(
     trackerSettings: TrackerSettings,
 ): Boolean {
     val showStatus = settings.showStatus && trackerSettings.showCoverStatus
-    val showRating = settings.showRating && trackerSettings.showCoverRating && hasAnimeRating(anime)
+    val showRating = settings.showRating && trackerSettings.showCoverRating && cardRatingLabel(anime, trackerSettings.showBangumiCardRating).isNotEmpty()
     return showStatus || showRating
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PosterBottomBadgeBar(
     anime: AnimeEntity,
@@ -1095,12 +1293,13 @@ internal fun PosterBottomBadgeBar(
     statusColor: Color = trackerStatusColor(anime.status),
     modifier: Modifier = Modifier,
 ) {
+    val rating = if (settings.showRating) cardRatingLabel(anime, trackerSettings.showBangumiCardRating) else ""
     val showStatus = settings.showStatus && trackerSettings.showCoverStatus
-    val showRating = settings.showRating && trackerSettings.showCoverRating && hasAnimeRating(anime)
+    val showRating = trackerSettings.showCoverRating && rating.isNotEmpty()
     if (!showStatus && !showRating) return
     val cornerSafeHorizontal = maxOf(8f * trackerSettings.infoScale, trackerSettings.coverCornerDp.coerceAtLeast(0f) * 0.42f).dp
     val cornerSafeBottom = maxOf(5f * trackerSettings.infoScale, trackerSettings.coverCornerDp.coerceAtLeast(0f) * 0.3f).dp
-    Row(
+    FlowRow(
         modifier = modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.scrim.copy(alpha = trackerSettings.infoDarkBackgroundOpacity))
@@ -1110,22 +1309,19 @@ internal fun PosterBottomBadgeBar(
                 top = (5 * trackerSettings.infoScale).dp,
                 bottom = cornerSafeBottom,
             ),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = if (showStatus) Arrangement.SpaceBetween else Arrangement.End,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         if (showStatus) {
-            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                WatchStatusBadge(anime.status, statusColor, trackerSettings)
-            }
-        } else {
-            Spacer(Modifier.weight(1f))
+            WatchStatusBadge(anime.displayStatus(), statusColor, trackerSettings,
+                modifier = Modifier.visual(Part.STATUS, badge = true), filled = settings.statusChipFilled)
         }
         if (showRating) {
             com.animeow.app.ui.components.CoverRatingBadge(
-                ratingLabel(anime),
+                rating,
                 settings,
                 trackerSettings,
-                textStyle = scaledInfoTextStyle(trackerSettings),
+                modifier = Modifier.visual(Part.RATING, badge = true), textStyle = scaledInfoTextStyle(trackerSettings),
             )
         }
     }
@@ -1141,7 +1337,10 @@ internal fun BoxScope.PosterBadges(
     includeBottomBar: Boolean = true,
 ) {
     val showStatus = settings.showStatus && trackerSettings.showCoverStatus
-    val showRating = settings.showRating && trackerSettings.showCoverRating && hasAnimeRating(anime)
+    val rating = if (settings.showRating && trackerSettings.showCoverRating) {
+        cardRatingLabel(anime, trackerSettings.showBangumiCardRating)
+    } else ""
+    val showRating = rating.isNotEmpty()
     if (!showStatus && !showRating) return
     if (settings.coverBadgeStyle == CoverBadgeStyle.BOTTOM_BAR) {
         if (includeBottomBar) {
@@ -1156,38 +1355,44 @@ internal fun BoxScope.PosterBadges(
         return
     }
     val padding = coverBadgeInset(settings.coverBadgeStyle, trackerSettings.coverCornerDp)
-    Row(
-        modifier = Modifier
-            .align(Alignment.TopCenter)
-            .fillMaxWidth()
-            .padding(padding)
-            .padding(end = if (selected) 30.dp else 0.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.Top,
-    ) {
-        if (showStatus) {
-            Box(Modifier.weight(1f), contentAlignment = Alignment.TopStart) {
-                WatchStatusBadge(anime.status, statusColor, trackerSettings)
+    val inset = padding.calculateTopPadding()
+    // Measure both labels at their natural widths. A wrapped rating can use the whole
+    // second row, even when the check mark takes up the first row's trailing corner.
+    Layout(
+        modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth()
+            .padding(if (selected) PaddingValues(horizontal = minOf(inset, 10.dp), vertical = inset) else padding),
+        content = {
+            Box {
+                if (showStatus) WatchStatusBadge(anime.displayStatus(), statusColor, trackerSettings,
+                    modifier = Modifier.visual(Part.STATUS, badge = true), filled = settings.statusChipFilled)
             }
-        } else {
-            Spacer(Modifier.weight(1f))
-        }
-        if (showRating) {
-            com.animeow.app.ui.components.CoverRatingBadge(
-                text = ratingLabel(anime),
-                settings = settings,
-                trackerSettings = trackerSettings,
-                textStyle = scaledInfoTextStyle(trackerSettings),
-            )
+            Box {
+                if (showRating) com.animeow.app.ui.components.CoverRatingBadge(
+                    rating, settings, trackerSettings, scaledInfoTextStyle(trackerSettings),
+                    modifier = Modifier.visual(Part.RATING, badge = true),
+                )
+            }
+        },
+    ) { children, constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val status = children[0].measure(loose)
+        val score = children[1].measure(loose)
+        val clearance = if (selected) (34.dp - minOf(inset, 10.dp)).roundToPx() else 0
+        val gap = if (showStatus && showRating) 4.dp.roundToPx() else 0
+        val width = if (constraints.hasBoundedWidth) constraints.maxWidth else status.width + gap + score.width + clearance
+        val rowEnd = width - clearance
+        val statusY = if (status.width > rowEnd) 32.dp.roundToPx() else 0
+        val wrap = status.width + gap + score.width > rowEnd
+        val scoreY = if (wrap && showRating) {
+            maxOf(statusY + status.height + 2.dp.roundToPx(), if (selected) 32.dp.roundToPx() else 0)
+        } else 0
+        val height = maxOf(statusY + status.height, scoreY + score.height).coerceIn(constraints.minHeight, constraints.maxHeight)
+        layout(width, height) {
+            status.placeRelative(0, statusY)
+            score.placeRelative(if (wrap) 0 else rowEnd - score.width, scoreY)
         }
     }
 }
-
-internal fun ratingLabel(anime: AnimeEntity): String =
-    normalizeAnimeRatingGrade(anime.ratingGrade) ?: formatAnimeRating(anime.rating)
-
-internal fun hasAnimeRating(anime: AnimeEntity): Boolean =
-    anime.rating != null || !anime.ratingGrade.isNullOrBlank()
 
 @Composable
 internal fun trackerStatusColor(status: String): Color =
@@ -1212,6 +1417,7 @@ internal fun CompactAnimeRow(
     onSwipe: (AnimeEntity, SwipeAction) -> Unit,
     sharedOrigin: String? = null,
 ) {
+    val rating = if (settings.showRating) cardRatingLabel(anime, trackerSettings.showBangumiCardRating) else ""
     val densityScale = settings.densityFor("tracker").scale
     val itemScale = settings.densityFor("tracker").itemScale
     val sharedTransitionState = LocalAnimeSharedTransitionState.current
@@ -1228,12 +1434,13 @@ internal fun CompactAnimeRow(
         modifier = Modifier
             .fillMaxWidth()
             .semantics { this.selected = selected }
-            .libraryItemClick(LibraryDisplayItem.AnimeItem(anime), onLongClick) {
+            .visual(Part.CARD).libraryItemClick(LibraryDisplayItem.AnimeItem(anime), onLongClick) {
                 if (sharedOrigin != null) sharedTransitionState?.markOpening(anime.id, sharedOrigin)
                 onClick()
             },
         shape = MaterialTheme.shapes.medium,
-        colors = appCardColors(selected = selected),
+        colors = collectionCardColors(selected, trackerSettings),
+        elevation = collectionCardElevation(selected, trackerSettings),
     ) {
         Box {
         Row(
@@ -1254,9 +1461,9 @@ internal fun CompactAnimeRow(
             )
             Column(modifier = Modifier.weight(1f)) {
                 if (settings.showTitle) {
-                    Text(
+                    CollectionTitle(trackerSettings,
                         anime.title,
-                        modifier = Modifier.animeSharedTitle(anime.id, sharedOrigin),
+                        modifier = Modifier.visual(Part.TITLE).animeSharedTitle(anime.id, sharedOrigin),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         fontWeight = FontWeight.Medium,
@@ -1264,18 +1471,14 @@ internal fun CompactAnimeRow(
                 }
                 AnimeMetadataLine(anime, trackerSettings)
             }
-            if (settings.showStatus || (settings.showProgress && trackerSettings.progressPlacement == CardProgressPlacement.DEFAULT) || settings.showRating && hasAnimeRating(anime)) {
+            if (settings.showStatus || (settings.showProgress && trackerSettings.progressPlacement == CardProgressPlacement.DEFAULT) || rating.isNotEmpty()) {
                 Column(horizontalAlignment = Alignment.End) {
                     if (settings.showStatus) {
                         val sColor = trackerStatusColor(anime.status)
-                        WatchStatusBadge(anime.status, sColor, trackerSettings, filled = settings.statusChipFilled)
+                        WatchStatusBadge(anime.displayStatus(), sColor, trackerSettings, modifier = Modifier.visual(Part.STATUS, badge = true), filled = settings.statusChipFilled)
                     }
-                    if (settings.showRating && hasAnimeRating(anime)) {
-                        com.animeow.app.ui.icons.RatingText(
-                            ratingLabel(anime), ratingIcon = settings.ratingIconStyle,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                    if (rating.isNotEmpty()) {
+                        InlineRating(rating, settings, trackerSettings, MaterialTheme.typography.labelSmall)
                     }
                     if ((settings.showProgress && trackerSettings.progressPlacement == CardProgressPlacement.DEFAULT)) {
                         Text(
@@ -1285,17 +1488,34 @@ internal fun CompactAnimeRow(
                     }
                 }
             }
-            IconButton(
-                onClick = onCheckIn,
-                modifier = Modifier.size((36 * itemScale.coerceAtLeast(1f)).dp),
-            ) {
-                Icon(AppIcons.Add, contentDescription = "+1 集")
-            }
+            CardCheckIn(anime, onCheckIn, densityScale = densityScale, compact = true)
         }
         SelectionOverlay(selected, Alignment.CenterEnd)
         }
     }
     }
+}
+
+// Start at the saved position. A card entering the viewport should never replay its history.
+@Composable
+internal fun rememberCollectionProgress(anime: AnimeEntity): State<Float> {
+    val target = if (anime.totalEpisodes > 0) {
+        (anime.watchedEpisodes.toFloat() / anime.totalEpisodes).coerceIn(0f, 1f)
+    } else 0f
+    if (LocalMotionLevel.current != MotionLevel.FULL) return rememberUpdatedState(target)
+
+    val progress = remember(anime.id) { mutableFloatStateOf(target) }
+    val scope = rememberCoroutineScope()
+    val spec = motionAnimationSpec<Float>(230)
+    DisposableEffect(progress, target) {
+        // Avoid launching a coroutine for every visible card on first layout.
+        val start = progress.floatValue
+        val job = if (start == target) null else scope.launch {
+            animate(start, target, animationSpec = spec) { value, _ -> progress.floatValue = value }
+        }
+        onDispose { job?.cancel() }
+    }
+    return progress
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1311,7 +1531,9 @@ internal fun SwipeActionContainer(
     content: @Composable () -> Unit,
 ) {
     if (!enabled || startAction == SwipeAction.NONE && endAction == SwipeAction.NONE) {
-        content()
+        CompositionLocalProvider(com.animeow.app.ui.visual.LocalVisualItemKey provides "anime:${anime.id}") {
+            content()
+        }
         return
     }
     val feedback = com.animeow.app.ui.components.LocalActionFeedback.current
@@ -1341,9 +1563,14 @@ internal fun SwipeActionContainer(
                 state.snapTo(SwipeToDismissBoxValue.Settled)
             }
         },
-        backgroundContent = {
-            val fromStart = state.targetValue == SwipeToDismissBoxValue.StartToEnd
+        backgroundContent = hint@{
+            // targetValue remains Settled until the threshold, even during a rightward drag.
+            val direction by remember(state) { derivedStateOf { state.dismissDirection } }
+            if (direction == SwipeToDismissBoxValue.Settled) return@hint
+            val fromStart = direction == SwipeToDismissBoxValue.StartToEnd
             val action = if (fromStart) startAction else endAction
+            if (action == SwipeAction.NONE) return@hint
+            val motion = LocalMotionLevel.current
             val color = when (action) {
                 SwipeAction.INCREMENT -> MaterialTheme.colorScheme.tertiary
                 SwipeAction.CYCLE_STATUS -> MaterialTheme.colorScheme.primary
@@ -1367,12 +1594,35 @@ internal fun SwipeActionContainer(
                 horizontalArrangement = if (fromStart) Arrangement.Start else Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(icon, contentDescription = null, tint = color)
-                Spacer(Modifier.size(7.dp))
-                Text(action.displayName, color = color, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.graphicsLayer {
+                        if (motion != MotionLevel.NONE) {
+                            val reveal = (abs(state.requireOffset()) / 80.dp.toPx()).coerceIn(0f, 1f)
+                            alpha = 0.35f + 0.65f * reveal
+                            if (motion == MotionLevel.FULL) {
+                                scaleX = 0.9f + 0.1f * reveal
+                                scaleY = scaleX
+                            }
+                        }
+                    },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(icon, contentDescription = null, tint = color)
+                    Spacer(Modifier.size(7.dp))
+                    Text(
+                        if (action == SwipeAction.INCREMENT) "+1 ${episodeUnitLabel(anime.subjectType)}" else action.displayName,
+                        color = color,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
             }
         },
-        content = { content() },
+        content = {
+            CompositionLocalProvider(com.animeow.app.ui.visual.LocalVisualItemKey provides "anime:${anime.id}") {
+                content()
+            }
+        },
     )
 }
 
@@ -1400,6 +1650,10 @@ internal fun Modifier.requireDeliberateCardSwipe(
         var pressed = true
         while (pressed) {
             val event = awaitPointerEvent(PointerEventPass.Main)
+            if (event.changes.size > 1) {
+                guard.isArmed = false
+                break
+            }
             val change = event.changes.firstOrNull { it.id == down.id } ?: break
             val delta = change.position - change.previousPosition
             totalX += delta.x
@@ -1428,7 +1682,9 @@ internal fun AnimeCover(
     val isLandscape = anime.coverOrientation == "landscape"
     val effectiveWidth = if (isLandscape) (height.value * 1.24f).dp else width
     val ratio = com.animeow.app.data.local.coverAspectRatio(anime.coverOrientation, width.value / height.value)
-    Box {
+    // The progress overlay fills its parent. Bound that parent to the thumbnail,
+    // otherwise the overlay can consume the entire row before the title is measured.
+    Box(Modifier.size(effectiveWidth, effectiveWidth / ratio).clip(RoundedCornerShape(trackerSettings.coverCornerDp.dp))) {
         LibraryCover(
             title = anime.title,
             coverUrl = anime.coverUrl,
@@ -1437,6 +1693,7 @@ internal fun AnimeCover(
             trackerSettings = trackerSettings,
             animeId = anime.id,
             sharedOrigin = sharedOrigin,
+            subjectType = anime.subjectType,
         )
         CoverProgressOverlay(anime, showProgress, trackerSettings, compact = effectiveWidth.value < 54)
     }
@@ -1453,7 +1710,7 @@ internal fun CoverProgressOverlayContent(
         modifier
             .fillMaxWidth()
             .background(Color.Black.copy(alpha = tracker.coverProgressAlpha.coerceIn(0.15f, 0.95f)))
-            .semantics { contentDescription = "${anime.title}，${progressLabel(anime)}" }
+            .visual(Part.PROGRESS).semantics { contentDescription = "${anime.title}，${progressLabel(anime)}" }
             .padding(horizontal = 3.dp, vertical = 2.dp),
     ) {
         Text(
@@ -1463,13 +1720,16 @@ internal fun CoverProgressOverlayContent(
             overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.labelSmall,
         )
-        if (anime.totalEpisodes > 0) LinearProgressIndicator(
-            progress = { (anime.watchedEpisodes.toFloat() / anime.totalEpisodes).coerceIn(0f, 1f) },
-            modifier = Modifier.fillMaxWidth().height(2.dp),
-            color = Color.White,
-            trackColor = Color.DarkGray,
-            drawStopIndicator = {},
-        )
+        if (anime.totalEpisodes > 0) {
+            val progress = rememberCollectionProgress(anime)
+            LinearProgressIndicator(
+                progress = { progress.value },
+                modifier = Modifier.fillMaxWidth().height(2.dp),
+                color = Color.White,
+                trackColor = Color.DarkGray,
+                drawStopIndicator = {},
+            )
+        }
     }
 }
 
@@ -1488,12 +1748,13 @@ internal fun LibraryCover(
     trackerSettings: TrackerSettings,
     animeId: Long = 0L,
     sharedOrigin: String? = null,
+    subjectType: String? = null,
 ) {
     val coverShape = RoundedCornerShape(trackerSettings.coverCornerDp.dp)
     Box(
         modifier = Modifier
             .size(width = width, height = height)
-            .animeSharedCover(animeId, sharedOrigin, coverShape)
+            .visual(Part.COVER).animeSharedCover(animeId, sharedOrigin, coverShape)
             .clip(coverShape)
             .background(MaterialTheme.colorScheme.primaryContainer),
         contentAlignment = Alignment.BottomStart,
@@ -1504,6 +1765,7 @@ internal fun LibraryCover(
             modifier = Modifier.fillMaxSize(),
             trackerSettings = trackerSettings,
             placeholderTitle = title,
+            subjectType = subjectType,
         )
     }
 }
@@ -1580,13 +1842,18 @@ internal fun AnimeMetadataLine(
         if (showUpdateWeekday) animeUpdateWeekday(anime)?.let { add(weekdayLabel(it)) }
     }
     if (labels.isNotEmpty()) {
-        Text(
-            labels.joinToString(" · "),
-            color = color,
-            style = scaledInfoTextStyle(settings),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (showSubjectType && anime.subjectType == SUBJECT_TYPE_LIVE_ACTION) {
+                Icon(AppIcons.Television, null, Modifier.padding(end = 4.dp).size(16.dp), tint = color)
+            }
+            Text(
+                labels.joinToString(" · "), Modifier.visual(Part.META),
+                color = color,
+                style = scaledInfoTextStyle(settings),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -1601,6 +1868,7 @@ internal fun SeriesMetadataLine(
     if (labels.isNotEmpty()) {
         Text(
             labels.joinToString(" · "),
+            modifier = Modifier.visual(Part.SERIES_SUMMARY),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             style = scaledInfoTextStyle(settings),
             maxLines = 1,
@@ -1637,6 +1905,7 @@ internal fun seriesCountLabel(item: LibraryDisplayItem.SeriesItem, settings: Tra
     if (settings.showSeriesCount) "系列 · ${item.members.size} 部" else "系列"
 
 internal fun subjectTypeLabel(value: String): String = when (normalizeSubjectType(value)) {
+    "live_action" -> "真人影视"
     "book" -> "书籍"
     else -> "动画"
 }
@@ -1705,10 +1974,6 @@ internal fun BentoCollectionHeader(
 
 @Composable
 internal fun SectionHeader(title: String, subtitle: String, modifier: Modifier = Modifier) {
-    if (com.animeow.app.ui.legacy.LocalFrontendMode.current == com.animeow.app.ui.theme.FrontendMode.LEGACY) {
-        com.animeow.app.ui.legacy.ClassicSectionHeading(title, subtitle, modifier)
-        return
-    }
     Row(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,

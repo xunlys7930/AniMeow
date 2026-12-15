@@ -133,7 +133,7 @@ internal fun AccentPalettePresets(settings: AppearanceSettings, onSelect: (Accen
                     settings.accentGradient.mode == preset.mode && settings.accentGradient.colors == preset.colors.drop(1),
                 onClick = { onSelect(preset) },
                 leadingIcon = { Box(Modifier.size(32.dp, 18.dp).clip(CircleShape).background(brush)) },
-                label = { Text("${preset.label} · ${preset.mode.label}") },
+                label = { Text(preset.label) },
             )
         }
     }

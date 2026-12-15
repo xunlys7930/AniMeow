@@ -1,3 +1,4 @@
+import { MotionControl } from './MotionControl'
 import React, { useEffect, useRef, useState } from 'react'
 import { formatBytes, STUDIO_DESKTOP_VERSION, studioApi } from '../api'
 import type { DesktopUpdaterController } from '../hooks/useDesktopUpdater'
@@ -49,6 +50,7 @@ interface SettingsModalProps {
   libraryStats: {
     total: number
     anime: number
+    liveAction: number
     book: number
     game: number
     audio: number
@@ -63,6 +65,26 @@ interface SettingsModalProps {
 
 export type SettingsSection = 'appearance' | 'system' | 'shortcuts' | 'playback' | 'sync' | 'storage'
 
+const searchTargets:[SettingsSection,string,string][]=[
+  ['appearance','视觉主题','主题 颜色 夜间 深色 黑色 纸张 浅色'],
+  ['appearance','界面字号密度','字体太小 调大文字 大小 界面缩放'],
+  ['appearance','藏品默认视图','画册 看板 律表 默认打开'],
+  ['appearance','背景壁纸','换背景 图片'],
+  ['appearance','顶部工作区页签顺序','导航排序 标签页'],
+  ['system','Windows 开机自动启动','开机启动 自启'],
+  ['system','关闭窗口时','托盘 后台运行'],
+  ['system','启动时静默检查新版本','关闭自动更新 启动更新'],
+  ['system','减弱界面动画效果','关闭动画 动效 减少动态效果 性能 流畅 轻量 帧率 自动适配'],
+  ['shortcuts','画册内浏览快捷键','按键 键盘 快捷键'],
+  ['playback','默认超分档位','画质增强 放映厅'],
+  ['playback','默认播放倍速','视频速度'],
+  ['playback','播完自动连播下一集','自动播放'],
+  ['playback','播放失败自动切换下一线路','换源'],
+  ['sync','桌面端设置随云端备份同步','同步配置'],
+  ['sync','云端下载默认恢复策略','覆盖 合并 数据恢复'],
+  ['storage','软件更新','检查更新 版本 升级'],
+  ['storage','数据存储目录','存档 本地路径 文件夹']
+]
 const SECTION_ITEMS: { id: SettingsSection; label: string; desc: string }[] = [
   { id: 'appearance', label: '外观与界面', desc: '主题、字号、壁纸与默认视图' },
   { id: 'system', label: '系统与启动', desc: '开机自启动、托盘、动效与自动更新' },
@@ -99,6 +121,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const dialog = useStudioDialog()
   const { zIndex: modalZ, bringToFront } = useFloatingLayer(open, 'modal')
   const { offset: modalOffset, isMoved: modalMoved, resetOffset: resetModalOffset, dragHandlers: modalDragHandlers } = useDraggablePanel({ open, resetOnOpen: true, minY: -220 })
+  const [lookup,search]=useState('')
   const [section, setSection] = useState<SettingsSection>(initialSection ?? 'appearance')
   const [dataInfo, setDataInfo] = useState<DataDirInfo | null>(null)
   const [coverStats, setCoverStats] = useState<CoverBaselineStats | null>(null)
@@ -290,6 +313,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         <div className="settings-modal-body">
           <nav className="settings-nav">
+            <input className="inline-input" style={{width:'100%',flexShrink:0}} placeholder="搜索设置" aria-label="搜索设置" value={lookup} onChange={e=>search(e.target.value)}/>
+            {lookup.trim()&&searchTargets.filter(([,title,words])=>(title+' '+words).toLowerCase().includes(lookup.trim().toLowerCase())).map(([target,title])=>
+              <button key={title} className="settings-nav-item" onClick={()=>{
+                setSection(target);search('')
+                requestAnimationFrame(()=>{
+                  const el=Array.from(modalRef.current?.querySelectorAll<HTMLElement>('.settings-group-title,.settings-row-label')??[]).find(e=>e.textContent?.includes(title))
+                  el?.scrollIntoView({block:'center'})
+                  if(el){el.tabIndex=-1;el.focus({preventScroll:true});el.style.outline='2px solid var(--accent)';setTimeout(()=>el.style.outline='',2200)}
+                })
+              }}>{title}</button>)}
+
             {SECTION_ITEMS.map((item) => (
               <button
                 key={item.id}
@@ -544,7 +578,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       onChange={(e) => {
                         const next = e.target.checked
                         onChange({ closeToTray: next })
-                        void studioApi.setCloseToTray(next).catch(() => {})
                         flashNotice(next ? '关闭窗口时将最小化到系统托盘' : '关闭窗口时将直接退出追番喵')
                       }}
                     />
@@ -574,12 +607,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <div className="settings-group">
                   <div className="settings-group-title">界面动效与过渡</div>
+                  <MotionControl/>
 
                   <label className="settings-row settings-toggle-row">
                     <div>
                       <div className="settings-row-label">减弱界面动画效果</div>
                       <div className="settings-row-hint">
-                        默认启用柔和的弹窗过渡、切页淡入与等待旋转/骨架动画；勾选后将尽量减少界面动效
+                        优先于上方模式，减少切页、弹窗与重排动效。
                       </div>
                     </div>
                     <input
@@ -917,7 +951,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div className="settings-row-label">当前资料库规模</div>
                       <div className="settings-row-hint">
-                        共 {libraryStats.total} 项（动画 {libraryStats.anime} · 书籍{' '}
+                        共 {libraryStats.total} 项（动画 {libraryStats.anime} · 真人影视 {libraryStats.liveAction} · 书籍{' '}
                         {libraryStats.book} · 游戏 {libraryStats.game} · 音声 {libraryStats.audio}）
                       </div>
                       {coverStats && (

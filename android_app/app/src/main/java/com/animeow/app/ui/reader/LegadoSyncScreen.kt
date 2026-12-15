@@ -402,7 +402,7 @@ fun LegadoSyncScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("已勾选 $selectedCount / ${state.previewItems.size} 本小说", fontWeight = FontWeight.SemiBold)
                             Text(
-                                "仅同步到书籍收藏，不会改动任何动画条目",
+                                "单向导入本机书籍，不回写来源。包含筛选外已选的 ${(selectedCount - filteredPreview.count { it.selected }).coerceAtLeast(0)} 本",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -613,7 +613,7 @@ fun LegadoSyncScreen(
                     val protectedCount = state.previewItems.count { it.unitMismatchProtected }
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            "书架预检结果 · ${state.sourceLabel.orEmpty()}",
+                            "${state.sourceLabel.orEmpty()} → 本机书籍",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                         )
@@ -712,12 +712,16 @@ private fun LegadoPreviewItemCard(
             }
 
             val progressDesc = if (book.isUnread) {
-                "尚未开始阅读（将登记为「想看」）"
+                "尚未开始阅读（想读）"
             } else {
                 val totalPart = if (book.totalChapterNum > 0) " / ${book.totalChapterNum} 章" else " 章"
                 val titlePart = book.durChapterTitle?.let { " · $it" }.orEmpty()
                 "已读至第 ${book.readChapters}$totalPart$titlePart"
             }
+            Text(book.lastReadIso?.let { iso ->
+                val local = java.time.Instant.parse(iso).atZone(java.time.ZoneId.systemDefault())
+                "来源阅读时间 · " + local.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+            } ?: "来源未提供阅读时间", style = MaterialTheme.typography.labelSmall)
             Text(progressDesc, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
 
             Row(

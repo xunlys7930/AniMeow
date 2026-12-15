@@ -18,7 +18,7 @@ import java.time.YearMonth
 import org.json.JSONArray
 import org.json.JSONObject
 
-val COMPLETED_WATCH_STATUSES = setOf("看完", "已看", "已完成", "完成", "已读", "读完")
+val COMPLETED_WATCH_STATUSES = com.animeow.app.data.local.COMPLETED_WATCH_STATUSES
 
 internal fun fixedCustomModelTemperature(endpoint: String, model: String): Float? {
     val host = runCatching { URI(endpoint.trim()).host }.getOrNull()
@@ -51,8 +51,9 @@ internal class AnimeAnalysisService(
     suspend fun buildStats(): BuiltAnimeAnalysisStats {
         val animes = dao.getActiveAnimes()
         val tags = dao.getTags()
-        val links = dao.getAnimeTags()
-        val records = dao.getWatchRecords()
+        val activeIds = animes.mapTo(hashSetOf(), AnimeEntity::id)
+        val links = dao.getAnimeTags().filter { it.animeId in activeIds }
+        val records = dao.getWatchRecords().filter { it.animeId in activeIds }
         val statusCounts = animes.groupingBy { it.status.ifBlank { "未分类" } }.eachCount()
         val typeCounts = animes.groupingBy { normalizeSubjectType(it.subjectType) }.eachCount()
         val studioCounts = animes.mapNotNull { it.studio?.trim()?.takeIf(String::isNotEmpty) }

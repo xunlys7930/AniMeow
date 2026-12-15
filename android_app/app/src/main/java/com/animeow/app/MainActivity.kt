@@ -10,7 +10,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
+import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,12 +25,10 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.animeow.app.ui.AniMeowApp
 import com.animeow.app.ui.branding.BrandingSplash
-import com.animeow.app.ui.legacy.AniMeowFrontendTheme
 import com.animeow.app.ui.preferences.AppearanceViewModel
 import com.animeow.app.ui.preferences.BrandingViewModel
 import com.animeow.app.ui.theme.AniMeowTheme
 import com.animeow.app.ui.theme.NavigationBarStyle
-import com.animeow.app.ui.theme.FrontendMode
 import com.animeow.app.data.reminder.AnimeReminderNotifier
 import com.animeow.app.data.branding.LauncherAction
 import com.animeow.app.data.remote.CommunityLaunchRequest
@@ -83,111 +81,106 @@ class MainActivity : ComponentActivity() {
             val pendingBangumiOAuth by bangumiOAuthRequest.collectAsStateWithLifecycle()
 
             AniMeowTheme(settings = appearance) {
-                AniMeowFrontendTheme(settings = appearance) {
-                val darkSystemBarIcons = MaterialTheme.colorScheme.background.luminance() > 0.5f
-                SideEffect {
-                    WindowCompat.getInsetsController(window, window.decorView).apply {
-                        isAppearanceLightStatusBars = darkSystemBarIcons
-                        isAppearanceLightNavigationBars = darkSystemBarIcons
-                    }
+            val darkSystemBarIcons = MaterialTheme.colorScheme.background.luminance() > 0.5f
+            SideEffect {
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = darkSystemBarIcons
+                    isAppearanceLightNavigationBars = darkSystemBarIcons
                 }
-                val branding = brandingState.settings
-                if (branding == null || !appearanceLoaded) {
-                    Surface(modifier = Modifier.fillMaxSize()) {}
-                } else {
-                    val splashFile = brandingViewModel.splashFile(branding)
-                    val showSplash = splashPending && branding.customSplashEnabled && splashFile != null
-                    val splashFadeDuration = (320 * appearance.motionLevel.durationScale).toInt()
+            }
+            val branding = brandingState.settings
+            if (branding == null || !appearanceLoaded) {
+                Surface(modifier = Modifier.fillMaxSize()) {}
+            } else {
+                val splashFile = brandingState.splashAsset
+                val showSplash = splashPending && branding.customSplashEnabled && splashFile != null
+                val splashMotion = com.animeow.app.ui.theme.LocalMotionLevel.current
+                val splashFadeDuration = (320 * splashMotion.durationScale).toInt()
 
-                    LaunchedEffect(splashPending, branding.customSplashEnabled, splashFile) {
-                        if (splashPending && !showSplash) brandingViewModel.consumeSplash()
-                    }
+                LaunchedEffect(splashPending, branding.customSplashEnabled, splashFile) {
+                    if (splashPending && !showSplash) brandingViewModel.consumeSplash()
+                }
 
-                    Box(modifier = Modifier.fillMaxSize()) {
-                        AniMeowApp(
-                            settings = appearance,
-                            onFrontendModeSelected = appearanceViewModel::selectFrontendMode,
-                            onStyleSelected = appearanceViewModel::selectStyle,
-                            onThemeModeSelected = appearanceViewModel::selectThemeMode,
-                            onPredictiveBackEnabledChanged = appearanceViewModel::setPredictiveBackEnabled,
-                            onExitBehaviorChanged = appearanceViewModel::setExitBehavior,
-                            onCalendarLayoutPresetSelected = appearanceViewModel::setCalendarLayoutPreset,
-                            onHomeLayoutSelected = appearanceViewModel::selectHomeLayout,
-                            onDetailLayoutSelected = appearanceViewModel::selectDetailLayout,
-                            onContentDensitySelected = appearanceViewModel::selectContentDensity,
-                            onMotionLevelSelected = appearanceViewModel::selectMotionLevel,
-                            onFontScaleChanged = appearanceViewModel::setFontScale,
-                            onCornerScaleChanged = appearanceViewModel::setCornerScale,
-                            onGridColumnsChanged = appearanceViewModel::setGridColumns,
-                            onCoverAspectRatioSelected = appearanceViewModel::setCoverAspectRatio,
-                            onCoverTitlePositionSelected = appearanceViewModel::setCoverTitlePosition,
-                            onDetailCardStyleSelected = appearanceViewModel::setDetailCardStyle,
-                            onShowTitleChanged = appearanceViewModel::setShowTitle,
-                            onShowStatusChanged = appearanceViewModel::setShowStatus,
-                            onShowRatingChanged = appearanceViewModel::setShowRating,
-                            onShowProgressChanged = appearanceViewModel::setShowProgress,
-                            onCardInfoOrderChanged = appearanceViewModel::setCardInfoOrder,
-                            onRatingBadgeColorStyleSelected = appearanceViewModel::setRatingBadgeColorStyle,
-                            onRatingBadgeCustomColorSelected = appearanceViewModel::setRatingBadgeCustomColor,
-                            onShowDiscoveryChanged = appearanceViewModel::setShowDiscovery,
-                            onShowCalendarChanged = appearanceViewModel::setShowCalendar,
-                            onShowCommunityChanged = appearanceViewModel::setShowCommunity,
-                            onShowStatisticsChanged = appearanceViewModel::setShowStatistics,
-                            onShowAssistantChanged = appearanceViewModel::setShowAssistant,
-                            onShowAgentEntryInHomeChanged = appearanceViewModel::setShowAgentEntryInHome,
-                            onShowAgentEntryInProfileChanged = appearanceViewModel::setShowAgentEntryInProfile,
-                            onShowAgentEntryInDetailChanged = appearanceViewModel::setShowAgentEntryInDetail,
-                            onShowVersionInProfileChanged = appearanceViewModel::setShowVersionInProfile,
-                            onDetailModuleOrderChanged = appearanceViewModel::setDetailModuleOrder,
-                            onHiddenDetailModulesChanged = appearanceViewModel::setHiddenDetailModules,
-                            onCardSwipeActionsEnabledChanged = appearanceViewModel::setCardSwipeActionsEnabled,
-                            onSwipeStartActionSelected = appearanceViewModel::setSwipeStartAction,
-                            onSwipeEndActionSelected = appearanceViewModel::setSwipeEndAction,
-                            onAutoCompleteStatusChanged = appearanceViewModel::setAutoCompleteStatus,
-                            onCompletionStatusSelected = appearanceViewModel::setCompletionStatus,
-                            onAccentColorSelected = appearanceViewModel::setAccentColor,
-                            onNavigationOrderChanged = appearanceViewModel::setNavigationOrder,
-                            onStartDestinationSelected = appearanceViewModel::setStartDestination,
-                            onCharacterLayoutSelected = appearanceViewModel::setCharacterLayout,
-                            onCharacterImageAlignmentSelected = appearanceViewModel::setCharacterImageAlignment,
-                            onCharacterShowMetadataChanged = appearanceViewModel::setCharacterShowMetadata,
-                            onCharacterShowRatingChanged = appearanceViewModel::setCharacterShowRating,
-                            onNavigationBarStyleSelected = appearanceViewModel::setNavigationBarStyle,
-                            pendingAnimeId = pendingAnimeId,
-                            // A fresh activity created just to show one work (history/downloads list).
-                            animeDeepLinkAsRoot = deepLinkAsRoot,
-                            returnToPlaybackHistory = returnToHistory,
-                            onAnimeDeepLinkConsumed = { animeDeepLink.value = null },
-                            pendingCommunityRequest = pendingCommunityRequest.takeUnless { splashPending },
-                            onCommunityLaunchRequestConsumed = ::consumeCommunityLaunchRequest,
-                            pendingReviewRequest = pendingReviewRequest && !splashPending,
-                            onReviewRequestConsumed = { reviewLaunchRequest.value = false },
-                            pendingAnnouncementRequest = pendingAnnouncement && !splashPending,
-                            onAnnouncementRequestConsumed = { announcementLaunchRequest.value = false },
-                            pendingLibraryRequest = pendingLibraryRequest && !splashPending,
-                            onLibraryRequestConsumed = { libraryLaunchRequest.value = false },
-                            pendingShortcut = pendingShortcut.takeUnless { splashPending },
-                            onShortcutConsumed = { shortcutLaunchRequest.value = null },
-                            pendingBangumiOAuth = pendingBangumiOAuth.takeUnless { splashPending },
-                            onBangumiOAuthConsumed = ::consumeBangumiOAuthCallback,
-                            startupReady = !splashPending,
-                            onExitRequested = ::finish,
+                Box(modifier = Modifier.fillMaxSize()) {
+                    AniMeowApp(
+                        settings = appearance,
+                        onThemeModeSelected = appearanceViewModel::selectThemeMode,
+                        onPredictiveBackEnabledChanged = appearanceViewModel::setPredictiveBackEnabled,
+                        onExitBehaviorChanged = appearanceViewModel::setExitBehavior,
+                        onCalendarLayoutPresetSelected = appearanceViewModel::setCalendarLayoutPreset,
+                        onHomeLayoutSelected = appearanceViewModel::selectHomeLayout,
+                        onDetailLayoutSelected = appearanceViewModel::selectDetailLayout,
+                        onContentDensitySelected = appearanceViewModel::selectContentDensity,
+                        onFontScaleChanged = appearanceViewModel::setFontScale,
+                        onCornerScaleChanged = appearanceViewModel::setCornerScale,
+                        onGridColumnsChanged = appearanceViewModel::setGridColumns,
+                        onCoverAspectRatioSelected = appearanceViewModel::setCoverAspectRatio,
+                        onCoverTitlePositionSelected = appearanceViewModel::setCoverTitlePosition,
+                        onDetailCardStyleSelected = appearanceViewModel::setDetailCardStyle,
+                        onShowTitleChanged = appearanceViewModel::setShowTitle,
+                        onShowStatusChanged = appearanceViewModel::setShowStatus,
+                        onShowRatingChanged = appearanceViewModel::setShowRating,
+                        onShowProgressChanged = appearanceViewModel::setShowProgress,
+                        onCardInfoOrderChanged = appearanceViewModel::setCardInfoOrder,
+                        onRatingBadgeColorStyleSelected = appearanceViewModel::setRatingBadgeColorStyle,
+                        onRatingBadgeCustomColorSelected = appearanceViewModel::setRatingBadgeCustomColor,
+                        onShowDiscoveryChanged = appearanceViewModel::setShowDiscovery,
+                        onShowCalendarChanged = appearanceViewModel::setShowCalendar,
+                        onShowCommunityChanged = appearanceViewModel::setShowCommunity,
+                        onShowStatisticsChanged = appearanceViewModel::setShowStatistics,
+                        onShowAssistantChanged = appearanceViewModel::setShowAssistant,
+                        onShowAgentEntryInHomeChanged = appearanceViewModel::setShowAgentEntryInHome,
+                        onShowAgentEntryInProfileChanged = appearanceViewModel::setShowAgentEntryInProfile,
+                        onShowAgentEntryInDetailChanged = appearanceViewModel::setShowAgentEntryInDetail,
+                        onShowVersionInProfileChanged = appearanceViewModel::setShowVersionInProfile,
+                        onDetailModuleOrderChanged = appearanceViewModel::setDetailModuleOrder,
+                        onHiddenDetailModulesChanged = appearanceViewModel::setHiddenDetailModules,
+                        onCardSwipeActionsEnabledChanged = appearanceViewModel::setCardSwipeActionsEnabled,
+                        onSwipeStartActionSelected = appearanceViewModel::setSwipeStartAction,
+                        onSwipeEndActionSelected = appearanceViewModel::setSwipeEndAction,
+                        onAutoCompleteStatusChanged = appearanceViewModel::setAutoCompleteStatus,
+                        onCompletionStatusSelected = appearanceViewModel::setCompletionStatus,
+                        onNavigationOrderChanged = appearanceViewModel::setNavigationOrder,
+                        onStartDestinationSelected = appearanceViewModel::setStartDestination,
+                        onCharacterLayoutSelected = appearanceViewModel::setCharacterLayout,
+                        onCharacterImageAlignmentSelected = appearanceViewModel::setCharacterImageAlignment,
+                        onCharacterShowMetadataChanged = appearanceViewModel::setCharacterShowMetadata,
+                        onCharacterShowRatingChanged = appearanceViewModel::setCharacterShowRating,
+                        onNavigationBarStyleSelected = appearanceViewModel::setNavigationBarStyle,
+                        pendingAnimeId = pendingAnimeId,
+                        // A fresh activity created just to show one work (history/downloads list).
+                        animeDeepLinkAsRoot = deepLinkAsRoot,
+                        returnToPlaybackHistory = returnToHistory,
+                        onAnimeDeepLinkConsumed = { animeDeepLink.value = null },
+                        pendingCommunityRequest = pendingCommunityRequest.takeUnless { splashPending },
+                        onCommunityLaunchRequestConsumed = ::consumeCommunityLaunchRequest,
+                        pendingReviewRequest = pendingReviewRequest && !splashPending,
+                        onReviewRequestConsumed = { reviewLaunchRequest.value = false },
+                        pendingAnnouncementRequest = pendingAnnouncement && !splashPending,
+                        onAnnouncementRequestConsumed = { announcementLaunchRequest.value = false },
+                        pendingLibraryRequest = pendingLibraryRequest && !splashPending,
+                        onLibraryRequestConsumed = { libraryLaunchRequest.value = false },
+                        pendingShortcut = pendingShortcut.takeUnless { splashPending },
+                        onShortcutConsumed = { shortcutLaunchRequest.value = null },
+                        pendingBangumiOAuth = pendingBangumiOAuth.takeUnless { splashPending },
+                        onBangumiOAuthConsumed = ::consumeBangumiOAuthCallback,
+                        startupReady = !splashPending,
+                        onExitRequested = ::finish,
+                    )
+                    AnimatedVisibility(
+                        visible = showSplash,
+                        enter = EnterTransition.None,
+                        exit = fadeOut(tween(splashFadeDuration)),
+                    ) {
+                        BrandingSplash(
+                            settings = branding,
+                            imageFile = checkNotNull(androidx.compose.runtime.remember { splashFile }),
+                            motionLevel = splashMotion,
+                            onFinished = brandingViewModel::consumeSplash,
                         )
-                        AnimatedVisibility(
-                            visible = showSplash,
-                            enter = fadeIn(tween(splashFadeDuration)),
-                            exit = fadeOut(tween(splashFadeDuration)),
-                        ) {
-                            BrandingSplash(
-                                settings = branding,
-                                imageFile = checkNotNull(splashFile),
-                                motionLevel = appearance.motionLevel,
-                                onFinished = brandingViewModel::consumeSplash,
-                            )
-                        }
                     }
                 }
-                }
+            }
             }
         }
     }

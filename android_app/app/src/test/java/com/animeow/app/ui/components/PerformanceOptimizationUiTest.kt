@@ -39,6 +39,7 @@ import com.animeow.app.ui.theme.AniMeowTheme
 import com.animeow.app.ui.theme.AppearanceSettings
 import com.animeow.app.ui.theme.MotionLevel
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -147,6 +148,50 @@ class PerformanceOptimizationUiTest {
         assertEquals(1, unrelatedChildCompositions)
         assertEquals(2, routeReaderCompositions)
         compose.onNodeWithText("route=profile").assertIsDisplayed()
+    }
+
+    @Test
+    fun glassReusesAnEffectAcrossFramesAndRebuildsOnlyForResize() {
+        val sizes = mutableListOf<androidx.compose.ui.unit.IntSize>()
+        val cache = SizedGlassEffect { sizes += it; null }
+        val narrow = androidx.compose.ui.unit.IntSize(360, 48)
+        val wide = androidx.compose.ui.unit.IntSize(720, 48)
+        repeat(120) { cache.forSize(narrow) }
+        repeat(120) { cache.forSize(wide) }
+        assertEquals(listOf(narrow, wide), sizes)
+    }
+
+    @Test
+    fun consecutiveTapsReboundPromptlyAndSystemDisableRestoresScale() {
+        var level by mutableStateOf(MotionLevel.FULL)
+        var taps = 0
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            CompositionLocalProvider(com.animeow.app.ui.theme.LocalMotionLevel provides level) {
+                Box(Modifier.animatedPressClick { taps++ }) {
+                    Box(Modifier.width(160.dp).height(60.dp).testTag("scaled-content"))
+                }
+            }
+        }
+        val node = compose.onNodeWithTag("scaled-content", useUnmergedTree = true)
+        fun width() = node.fetchSemanticsNode().boundsInRoot.width
+        val full = width()
+        repeat(4) {
+            node.performTouchInput { down(center); up() }
+            compose.mainClock.advanceTimeBy(32)
+        }
+        assertEquals(4, taps)
+        assertTrue("快速点按应产生回弹", width() < full)
+        compose.mainClock.advanceTimeBy(320)
+        assertEquals(full, width(), 0.5f)
+        node.performTouchInput { down(center) }
+        compose.mainClock.advanceTimeBy(96)
+        assertTrue(width() < full)
+        compose.runOnIdle { level = MotionLevel.NONE }
+        compose.mainClock.advanceTimeBy(48)
+        assertEquals(full, width(), 0.5f)
+        node.performTouchInput { cancel() }
+        compose.mainClock.autoAdvance = true
     }
 
     @Test

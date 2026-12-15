@@ -215,13 +215,15 @@ fun AboutCenterScreen(
             }
             item {
                 ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                    Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(modifier = Modifier.fillMaxWidth().toggleable(
+                        value = updateState.autoCheckUpdates, role = Role.Switch, onValueChange = onAutoCheckChanged,
+                    ).padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(AppIcons.Refresh, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         Column(modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
                             Text("启动时检查更新", fontWeight = FontWeight.SemiBold)
                             Text("关闭后仍可手动检查", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        Switch(checked = updateState.autoCheckUpdates, onCheckedChange = onAutoCheckChanged)
+                        Switch(checked = updateState.autoCheckUpdates, onCheckedChange = null)
                     }
                     if (updateState.ignoredUpdateVersion.isNotBlank()) {
                         HorizontalDivider()
@@ -249,30 +251,61 @@ fun AboutCenterScreen(
                 )
             }
             item {
-                var showSwapDialog by remember { mutableStateOf(false) }
+                var preview by remember { mutableStateOf<List<com.animeow.app.data.local.AnimeEntity>?>(null) }
+                var busy by remember { mutableStateOf(false) }
+                val library = (context.applicationContext as com.animeow.app.AniMeowApplication).libraryRepository
+                fun runSwap(confirmed: List<com.animeow.app.data.local.AnimeEntity>? = null) {
+                    if (busy) return
+                    busy = true
+                    scope.launch {
+                        val message = try {
+                            if (confirmed == null) {
+                                preview = library.previewSynopsisSwap().takeIf { it.isNotEmpty() }
+                                if (preview == null) "没有需要互换的作品" else null
+                            } else {
+                                "已互换 ${library.swapSynopsisAndReviewBatchForAll(confirmed)} 部作品的简介与评价"
+                            }
+                        } catch (error: kotlinx.coroutines.CancellationException) {
+                            throw error
+                        } catch (_: IllegalArgumentException) {
+                            "资料库已变化，请重新预览"
+                        } catch (_: Exception) {
+                            "无法完成操作，请检查资料库后重新预览"
+                        } finally {
+                            busy = false
+                        }
+                        message?.let { snackbar.showSnackbar(it) }
+                    }
+                }
                 AboutActionCard(
                     icon = AppIcons.SwapHorizontal,
                     title = "批量互换简介与评价",
-                    subtitle = "将所有作品的「作品简介」与「我的评价」内容对调",
-                    actionLabel = "执行",
-                    onClick = { showSwapDialog = true },
+                    subtitle = "只处理两栏内容不同的作品，排除回收站",
+                    actionLabel = if (busy) "处理中" else "预览",
+                    onClick = { runSwap() },
                 )
-                if (showSwapDialog) {
+                preview?.let { rows ->
                     AlertDialog(
-                        onDismissRequest = { showSwapDialog = false },
-                        title = { Text("批量互换简介与评价") },
-                        text = { Text("这会交换资料库中所有作品的「作品简介」和「我的评价」，现有文字都会保留。确认要批量交换吗？") },
+                        onDismissRequest = { preview = null },
+                        title = { Text("互换 ${rows.size} 部作品的简介与评价？") },
+                        text = {
+                            Text(buildString {
+                                appendLine("我的评价将变为作品简介，原简介将成为评价。空白也会互换，请先检查私人内容。")
+                                rows.take(5).forEach {
+                                    appendLine("\n《${it.title}》")
+                                    appendLine("新简介  " + (it.review?.take(50) ?: "空"))
+                                    appendLine("新评价  " + (it.synopsis?.take(50) ?: "空"))
+                                }
+                                if (rows.size > 5) append("另有 ${rows.size - 5} 部也会互换")
+                            }, Modifier.verticalScroll(rememberScrollState()))
+                        },
                         confirmButton = {
                             FilledTonalButton(onClick = {
-                                showSwapDialog = false
-                                scope.launch {
-                                    val app = context.applicationContext as com.animeow.app.AniMeowApplication
-                                    val count = app.libraryRepository.swapSynopsisAndReviewBatchForAll()
-                                    snackbar.showSnackbar("已互换 $count 部作品的简介与评价")
-                                }
-                            }) { Text("确认互换") }
+                                preview = null
+                                runSwap(rows)
+                            }) { Text("确认互换 ${rows.size} 部") }
                         },
-                        dismissButton = { TextButton(onClick = { showSwapDialog = false }) { Text("取消") } },
+                        dismissButton = { TextButton(onClick = { preview = null }) { Text("取消") } },
                     )
                 }
             }
@@ -547,12 +580,13 @@ fun CacheManagementScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
-    var selected by rememberSaveable { mutableStateOf(emptySet<String>()) }
+    var selection by rememberSaveable { mutableStateOf<List<String>?>(null) }
     var confirmClear by rememberSaveable { mutableStateOf(false) }
+    val selected = state.categories.filter { selection?.contains(it.id) != false }
+    val selectedIds = selected.mapTo(linkedSetOf(), CacheCategory::id)
+    val selectedSize = formatBytes(selected.sumOf(CacheCategory::sizeBytes))
+    val busy = state.isClearing || state.isScanning
 
-    LaunchedEffect(state.categories) {
-        if (selected.isEmpty()) selected = state.categories.filter { it.sizeBytes > 0 }.mapTo(linkedSetOf(), CacheCategory::id)
-    }
     LaunchedEffect(state.message) {
         state.message?.let {
             snackbar.showSnackbar(it)
@@ -568,7 +602,7 @@ fun CacheManagementScreen(
                     IconButton(onClick = onBack) { Icon(AppIcons.Back, contentDescription = "返回") }
                 },
                 actions = {
-                    IconButton(onClick = viewModel::refresh, enabled = !state.isClearing) {
+                    IconButton(onClick = viewModel::refresh, enabled = !busy) {
                         Icon(AppIcons.Refresh, contentDescription = "重新统计")
                     }
                 },
@@ -595,7 +629,7 @@ fun CacheManagementScreen(
                         colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
                     ) {
                         Text(
-                            "资料、本地封面与自动恢复点属于个人数据，不会随下方缓存一起清理。",
+                            "保留资料、本地封面、电子书原件、离线下载、编辑中的图片和恢复点。播放缓冲请在观看页的离线缓存中单独管理。",
                             modifier = Modifier.padding(14.dp),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -605,10 +639,10 @@ fun CacheManagementScreen(
                 items(state.categories, key = CacheCategory::id) { category ->
                     CacheCategoryCard(
                         category = category,
-                        selected = category.id in selected,
-                        enabled = !state.isClearing && category.sizeBytes > 0,
+                        selected = category.id in selectedIds,
+                        enabled = !busy && category.sizeBytes > 0,
                         onSelectedChanged = { checked ->
-                            selected = if (checked) selected + category.id else selected - category.id
+                            selection = (if (checked) selectedIds + category.id else selectedIds - category.id).toList()
                         },
                     )
                 }
@@ -622,27 +656,26 @@ fun CacheManagementScreen(
             }
             FilledTonalButton(
                 onClick = { confirmClear = true },
-                enabled = selected.isNotEmpty() && !state.isClearing,
+                enabled = selected.isNotEmpty() && !busy,
                 modifier = Modifier.fillMaxWidth().padding(16.dp),
             ) {
                 Icon(AppIcons.DeleteSweep, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
-                Text("清理所选 ${formatBytes(state.categories.filter { it.id in selected }.sumOf(CacheCategory::sizeBytes))}")
+                Text("清理所选 $selectedSize")
             }
         }
     }
 
-    if (confirmClear) {
+    if (confirmClear && !busy && selected.isNotEmpty()) {
         AlertDialog(
             onDismissRequest = { confirmClear = false },
             title = { Text("清理所选缓存？") },
-            text = { Text("图片和网络内容下次使用时会重新加载；正在执行的导入或云同步可能暂时占用部分文件。") },
+            text = { Text("${selected.joinToString("、") { it.label }}，预计释放 $selectedSize。下次查看时将重新加载。") },
             confirmButton = {
                 FilledTonalButton(
                     onClick = {
                         confirmClear = false
-                        viewModel.clear(selected)
-                        selected = emptySet()
+                        viewModel.clear(selectedIds)
                     },
                 ) { Text("立即清理") }
             },
@@ -1047,6 +1080,38 @@ private fun openExternal(context: android.content.Context, url: String): Boolean
 
 private data class ChangelogEntry(val version: String, val date: String, val items: List<String>)
 private val CHANGELOG = listOf(
+    ChangelogEntry("2.4.0", "2026-12-14", listOf(
+        "实景编辑扩展到系列、详情、日历、统计、角色、社区和底栏，可直接调整组件位置与尺寸，支持撤销、重做和草稿恢复。",
+        "收藏页网格、列表、紧凑分别保存卡片样式，可单独调整底色、状态和评分的透明度。升级保留原有设置。",
+        "新增晴空三栏等外观预设，动效简化为强化和弱化两档，日历可分别设置日期格和日程封面。",
+        "恢复多种底栏样式的滑动切换，修复实景编辑保存后反复跳转、精修控件重叠和封面圆角变化。",
+        "新增独立重看轮次，可查看逐集记录、按日期补录，重看进度与首次看完记录分开保存。",
+        "Bangumi 收藏对比支持真人影视，可筛选仅远端存在的作品并批量补齐。",
+        "优化快速添加、设置搜索和阅读入口，批量补全可查看上次结果，合并重复作品前可预览保留内容。",
+        "导出备份前说明包含和排除的内容，提醒另存电子书原文件和小说分卷阅读位置。",
+    )),
+
+    ChangelogEntry("2.3.6", "2026-12-13", listOf(
+        "动画收藏可智能合并，也可选择以 Bangumi 或 AniMeow 为准，逐项调整同步方向。",
+        "导入本人收藏时可替换已有评分和短评，修改短评后不再重复追加。",
+        "修复部分作品在 Bangumi 标记看完后，导入仍显示在看的问题。",
+        "标签和短评可批量上传或采用，也可分别开启对比时自动上传，默认关闭。",
+        "完整对比合并后，可恢复最近一次从 Bangumi 采用的本机动画记录。",
+    )),
+    ChangelogEntry("2.3.5", "2026-12-12", listOf(
+        "收藏新增真人影视，可导入 Bangumi 作品并按电视剧、电影、特摄筛选。",
+        "搜索支持按作品名称或 Bangumi 编号查找真人影视。",
+        "旧版导入的真人作品也能识别为特摄，详情页补齐封面、进度和观看记录。",
+        "新增作品时可选择真人影视，最近观看跟随当前分类。",
+        "Bangumi 上报可同时处理多部作品，随时暂停、继续或停止后续。",
+    )),
+    ChangelogEntry("2.3.4", "2026-12-10", listOf(
+        "新版桌面图标可选白底、薄荷绿、雾蓝和浅薰衣草紫，保留旧版图标。",
+        "「获取小说」新增 Mojimoon，支持按卷下载重制 EPUB 和离线续读。",
+        "Bangumi 批量对比合并遇到单部作品读取不完整时，会继续处理后面的作品。",
+        "收藏卡片可切换我的评分与 Bangumi 大众评分。",
+        "补齐表格搬家字段，导入 Bangumi 收藏时可选填个人评分。",
+    )),
     ChangelogEntry("2.3.3", "2026-12-05", listOf(
         "修复 Android 8 和 9 打开发现页或在线添加动画时的闪退。",
         "追番日历可直接为选中的日期补录观看记录。",

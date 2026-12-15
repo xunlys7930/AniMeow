@@ -55,6 +55,7 @@ class DuplicateCleanupViewModel(application: Application) : AndroidViewModel(app
                 val result = repository.mergeAnimes(
                     keepId,
                     group.items.mapTo(mutableSetOf(), AnimeEntity::id),
+                    expected = group.items,
                 ) ?: error("重复项已发生变化，请返回后重新扫描")
                 var reminderFailed = false
                 result.sourceIds.forEach { animeId ->

@@ -1,6 +1,7 @@
 import { classifyBookSubkind } from '../api'
 import type {
   CuratorItem,
+  FilmGroup,
   MediaCarrier,
   TagManageItem,
   WatchStatusItem
@@ -11,7 +12,15 @@ import {
   sortAvailableTags
 } from './taxonomy'
 
-export type CarrierFilter = 'all' | MediaCarrier | 'book:novel' | 'book:manga' | 'book:other'
+export const filmLabels: Record<FilmGroup, string> = {
+  series: '电视剧', movie: '电影', tokusatsu: '特摄'
+}
+
+export function isFilmGroup(filter: CarrierFilter): filter is FilmGroup {
+  return Object.hasOwn(filmLabels, filter)
+}
+
+export type CarrierFilter = FilmGroup | 'all' | MediaCarrier | 'book:novel' | 'book:manga' | 'book:other'
 export type SmartFilter = 'none' | 'active' | 'with_vault' | 'with_review' | 'delta'
 export type RatingFilter = 'all' | 'rated' | 'unrated' | 'high'
 
@@ -28,6 +37,8 @@ export interface CuratorFilterCriteria {
 export interface LibraryCountsSummary {
   total: number
   anime: number
+  liveAction: number
+  filmCounts: Record<FilmGroup, number>
   book: number
   bookNovel: number
   bookManga: number
@@ -44,11 +55,14 @@ export interface LibraryCountsSummary {
   tagMetaMap: Map<string, TagManageItem>
 }
 
-/** 判断藏品是否命中当前载体与书籍细分筛选条件。 */
+/** 判断藏品是否命中当前载体与影视、书籍细分筛选条件。 */
 export function matchesCarrierFilter(
-  item: Pick<CuratorItem, 'kind' | 'mediaFormat' | 'tags'>,
+  item: Pick<CuratorItem, 'kind' | 'mediaFormat' | 'tags' | 'filmGroups'>,
   carrierFilter: CarrierFilter
 ): boolean {
+  if (isFilmGroup(carrierFilter)) {
+    return item.kind === 'live_action' && !!item.filmGroups?.includes(carrierFilter)
+  }
   if (carrierFilter === 'book:novel') {
     return item.kind === 'book' && classifyBookSubkind(item) === 'novel'
   }
@@ -72,6 +86,8 @@ export function computeLibraryCounts(
   tagMetaList: TagManageItem[]
 ): LibraryCountsSummary {
   let anime = 0
+  let liveAction = 0
+  const filmCounts = { series: 0, movie: 0, tokusatsu: 0 }
   let book = 0
   let bookNovel = 0
   let bookManga = 0
@@ -86,7 +102,10 @@ export function computeLibraryCounts(
 
   for (const it of items) {
     if (it.kind === 'anime') anime++
-    else if (it.kind === 'book') {
+    else if (it.kind === 'live_action') {
+      liveAction++
+      for (const group of it.filmGroups ?? []) filmCounts[group]++
+    } else if (it.kind === 'book') {
       book++
       const sub = classifyBookSubkind(it)
       if (sub === 'novel') bookNovel++
@@ -127,6 +146,8 @@ export function computeLibraryCounts(
   return {
     total: items.length,
     anime,
+    liveAction,
+    filmCounts,
     book,
     bookNovel,
     bookManga,
@@ -186,6 +207,7 @@ export function filterCuratorItems(
         it.mediaFormat ?? '',
         it.memo ?? '',
         it.review,
+        ...(it.filmGroups ?? []).map(group => filmLabels[group]),
         ...it.tags
       ]
         .join(' ')
@@ -240,7 +262,7 @@ export function buildAgentFilterLabel(
   >
 ): string {
   const parts: string[] = []
-  if (criteria.carrierFilter !== 'all') parts.push(`类型:${criteria.carrierFilter}`)
+  if (criteria.carrierFilter !== 'all') parts.push(`类型:${isFilmGroup(criteria.carrierFilter) ? filmLabels[criteria.carrierFilter] : criteria.carrierFilter}`)
   if (criteria.statusFilter !== 'all') parts.push(`状态:${criteria.statusFilter}`)
   if (criteria.seriesFilter) parts.push(`系列:${criteria.seriesFilter}`)
   if (criteria.tagFilter !== 'all') parts.push(`标签:${criteria.tagFilter}`)

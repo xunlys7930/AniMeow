@@ -13,6 +13,9 @@ import com.animeow.app.data.local.WatchRecordEntity
 import com.animeow.app.data.local.WatchStatusEntity
 import com.animeow.app.data.local.animeRatingSortValue
 import com.animeow.app.data.local.normalizeSubjectType
+import com.animeow.app.data.local.watchRecordDate
+import com.animeow.app.ui.calendar.LocalCalendarDay
+import com.animeow.app.ui.calendar.localCalendarDays
 import java.time.LocalDate
 import java.time.YearMonth
 import kotlinx.coroutines.flow.SharingStarted
@@ -30,10 +33,18 @@ data class NamedCount(
     val color: Long? = null,
 )
 
+data class MonthlyWorkActivity(
+    val animeId: Long,
+    val title: String,
+    val count: Int,
+    val repeatCount: Int,
+)
+
 data class StatisticsUiState(
     val totalAnime: Int = 0,
     val animeCount: Int = 0,
     val bookCount: Int = 0,
+    val liveActionCount: Int = 0,
     val watchedEpisodes: Int = 0,
     val watchHours: Int = 0,
     val averageRating: Double? = null,
@@ -46,6 +57,9 @@ data class StatisticsUiState(
     val genreCounts: List<NamedCount> = emptyList(),
     val yearCounts: List<NamedCount> = emptyList(),
     val watchMinutes: Long = watchHours.toLong() * 60,
+    val repeatEpisodes: Int = 0,
+    val repeatCompletions: Int = 0,
+    val activityByMonth: Map<String, List<MonthlyWorkActivity>> = emptyMap(),
 )
 
 class StatisticsViewModel(application: Application) : AndroidViewModel(application) {
@@ -54,24 +68,34 @@ class StatisticsViewModel(application: Application) : AndroidViewModel(applicati
     fun refreshDate() { dateRefresh.tryEmit(Unit) }
 
     private val statistics = combine(
-        combine(repository.observeAnimes(), repository.observeEpisodeDetailsWithDuration()) { animes, details ->
-            animes to details
+        combine(repository.observeAnimes(), repository.observeEpisodeDetailsWithDuration(),
+            (application as AniMeowApplication).database.libraryDao().observeAllRewatch()) { animes, details, events ->
+            Triple(animes, details, events)
         },
         repository.observeTags(),
         repository.observeAnimeTags(),
         repository.observeWatchStatuses(),
         repository.observeWatchRecords(),
     ) { library, tags, links, statuses, records ->
-        { today: LocalDate -> calculateStatistics(library.first, tags, links, records, statuses, today, library.second) }
+        { clock: LocalCalendarDay ->
+            calculateStatistics(
+                library.first, tags, links, records, statuses, clock.today, library.second, library.third, clock.zone,
+                includeActivityDetails = true,
+            )
+        }
     }
-    val state: StateFlow<StatisticsUiState> = combine(statistics, com.animeow.app.ui.tracker.homeDateUpdates(dateRefresh)) { calculate, today ->
-        calculate(today)
+    val state: StateFlow<StatisticsUiState> = combine(
+        statistics, com.animeow.app.ui.tracker.homeDateUpdates(dateRefresh, localCalendarDays(application)),
+    ) { calculate, clock ->
+        calculate(clock)
     }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = StatisticsUiState(),
     )
 }
+
+private class MonthlyActivityCounter(var count: Int = 0, var repeatCount: Int = 0)
 
 internal fun calculateStatistics(
     animes: List<AnimeEntity>,
@@ -81,6 +105,10 @@ internal fun calculateStatistics(
     statuses: List<WatchStatusEntity> = emptyList(),
     today: LocalDate = LocalDate.now(),
     episodeDetails: List<EpisodeDetailEntity> = emptyList(),
+    rewatchEvents: List<com.animeow.app.data.local.RewatchEvent> = emptyList(),
+    zone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
+    // Only the local statistics screen needs titles. Keep background and community summaries aggregate-only.
+    includeActivityDetails: Boolean = false,
 ): StatisticsUiState {
     val ratings = animes.mapNotNull(::animeRatingSortValue)
     val tagsById = tags.associateBy(TagEntity::id)
@@ -123,15 +151,43 @@ internal fun calculateStatistics(
         "0.1–5.9" to (1..59),
     ).map { (label, range) -> NamedCount(label, ratings.count(range::contains)) }
 
-    val parsedRecordDates = records.filter { it.animeId in activeAnimeIds }.mapNotNull { com.animeow.app.data.local.watchRecordDate(it.recordDate) }
+    val rounds = rewatchEvents.filter { it.animeId in activeAnimeIds }.groupBy { it.animeId }.values
+        .flatMap { com.animeow.app.data.local.watchRounds(it) }
     val months = (11 downTo 0).map { YearMonth.from(today).minusMonths(it.toLong()) }
+    val monthCounts = months.associateWith { 0 }.toMutableMap()
+    val streakDates = hashSetOf<LocalDate>()
+    val breakdown = mutableMapOf<YearMonth, MutableMap<Long, MonthlyActivityCounter>>()
+    fun recordActivity(id: Long, timestamp: String?, repeat: Boolean) {
+        val date = watchRecordDate(timestamp, zone) ?: return
+        streakDates.add(date)
+        val month = YearMonth.from(date)
+        val previous = monthCounts[month] ?: return
+        monthCounts[month] = previous + 1
+        if (includeActivityDetails) {
+            val counter = breakdown.getOrPut(month) { mutableMapOf() }.getOrPut(id) { MonthlyActivityCounter() }
+            counter.count++
+            if (repeat) counter.repeatCount++
+        }
+    }
+    for (round in rounds) for (event in round.episodes) recordActivity(event.animeId, event.recordedAt, repeat = true)
+    for (record in records) if (record.animeId in activeAnimeIds) {
+        recordActivity(record.animeId, record.recordDate, repeat = false)
+    }
     val monthly = months.map { month ->
         NamedCount(
             name = "${month.monthValue}月",
-            count = parsedRecordDates.count { YearMonth.from(it) == month },
+            count = monthCounts.getValue(month),
+            filterValue = month.toString(),
         )
     }
-    val streakDates = parsedRecordDates.toSet()
+    val activityByMonth = if (breakdown.isEmpty()) emptyMap() else {
+        val titles = animes.associate { it.id to it.title }
+        breakdown.entries.associate { (month, works) ->
+            month.toString() to works.map { (id, counter) ->
+                MonthlyWorkActivity(id, titles.getValue(id), counter.count, counter.repeatCount)
+            }.sortedWith(compareByDescending<MonthlyWorkActivity> { it.count }.thenBy { it.title }.thenBy { it.animeId })
+        }
+    }
     var cursor = if (today in streakDates) today else today.minusDays(1)
     var streak = 0
     while (cursor in streakDates) {
@@ -155,9 +211,12 @@ internal fun calculateStatistics(
     val yearCounts = calculateYearCounts(animes)
 
     return StatisticsUiState(
+        repeatEpisodes = rounds.sumOf { it.episodes.size },
+        repeatCompletions = rounds.count { it.state == com.animeow.app.data.local.RoundState.COMPLETED },
         totalAnime = animes.size,
         animeCount = animes.count { normalizeSubjectType(it.subjectType) == "anime" },
         bookCount = animes.count { normalizeSubjectType(it.subjectType) == "book" },
+        liveActionCount = animes.count { normalizeSubjectType(it.subjectType) == "live_action" },
         watchedEpisodes = watchedEpisodes,
         watchHours = (watchMinutes / 60).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
         watchMinutes = watchMinutes,
@@ -167,6 +226,7 @@ internal fun calculateStatistics(
         ratingCounts = ratingCounts,
         tagCounts = tagCounts,
         monthlyActivity = monthly,
+        activityByMonth = activityByMonth,
         adaptationTypeCounts = adaptationTypeCounts,
         genreCounts = genreCounts,
         yearCounts = yearCounts,

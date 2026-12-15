@@ -1,16 +1,33 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:id="@+id/widget_root" android:layout_width="match_parent" android:layout_height="match_parent"
     android:orientation="vertical" android:background="@drawable/widget_background">
-    <TextView android:layout_width="match_parent" android:layout_height="32dp"
-        android:gravity="center_vertical" android:text="@string/widget_tracker_title" android:textColor="#24573F" android:textStyle="bold" android:textSize="17sp" />
-    <LinearLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:gravity="center_vertical" android:orientation="horizontal">
-        <LinearLayout android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:orientation="vertical">
-            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/widget_preview_work" android:textColor="#20372C" android:textSize="15sp" />
-            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/widget_preview_progress" android:textColor="#486052" android:textSize="12sp" />
+    <TextView android:id="@+id/widget_heading" android:layout_width="match_parent" android:layout_height="48dp"
+        android:gravity="center_vertical" android:text="@string/widget_tracker_title" android:textColor="#24573F"
+        android:contentDescription="@string/widget_open_library" android:textStyle="bold" android:maxLines="1" android:ellipsize="end" android:includeFontPadding="false"
+                android:autoSizeTextType="uniform" android:autoSizeMinTextSize="11dp"
+                android:autoSizeMaxTextSize="17sp" android:autoSizeStepGranularity="1dp" />
+    <FrameLayout android:id="@+id/widget_row_one" android:layout_width="match_parent"
+        android:layout_height="0dp" android:layout_weight="1" >
+        <LinearLayout android:id="@+id/widget_open_one" android:layout_width="match_parent"
+            android:layout_marginEnd="56dp" android:layout_height="match_parent" android:gravity="center_vertical"
+            android:orientation="vertical">
+            <TextView android:id="@+id/widget_title_one" android:layout_width="match_parent"
+                android:layout_height="26dp" android:gravity="center_vertical" android:text="@string/widget_preview_work"
+                android:textColor="#20372C" android:textStyle="bold" android:maxLines="1" android:ellipsize="end" android:includeFontPadding="false"
+                android:autoSizeTextType="uniform" android:autoSizeMinTextSize="12dp"
+                android:autoSizeMaxTextSize="15sp" android:autoSizeStepGranularity="1dp" />
+            <TextView android:id="@+id/widget_progress_one" android:layout_width="match_parent"
+                android:layout_height="22dp" android:gravity="center_vertical" android:text="@string/widget_preview_progress"
+                android:textColor="#486052" android:maxLines="1" android:ellipsize="end" android:includeFontPadding="false"
+                android:autoSizeTextType="uniform" android:autoSizeMinTextSize="11dp"
+                android:autoSizeMaxTextSize="12sp" android:autoSizeStepGranularity="1dp" />
         </LinearLayout>
-        <Button android:layout_width="56dp" android:layout_height="48dp" android:text="@string/widget_add_episode" android:textColor="#24573F" android:backgroundTint="#D7E9D8" android:contentDescription="@string/widget_add_episode_accessible" />
-    </LinearLayout>
-    <TextView android:layout_width="match_parent" android:layout_height="30dp"
-        android:gravity="center_vertical" android:text="@string/widget_open_library" android:textColor="#24573F" android:textSize="12sp" />
+        <Button android:id="@+id/widget_add_one" android:layout_width="52dp" android:layout_height="48dp"
+            android:layout_gravity="end|center_vertical" android:padding="0dp"
+            android:text="@string/widget_add_episode" android:textColor="#24573F" android:backgroundTint="#D7E9D8"
+            android:contentDescription="@string/widget_add_episode_accessible" android:maxLines="1" android:ellipsize="end" android:includeFontPadding="false"
+                android:autoSizeTextType="uniform" android:autoSizeMinTextSize="13dp"
+                android:autoSizeMaxTextSize="16sp" android:autoSizeStepGranularity="1dp" />
+    </FrameLayout>
 </LinearLayout>

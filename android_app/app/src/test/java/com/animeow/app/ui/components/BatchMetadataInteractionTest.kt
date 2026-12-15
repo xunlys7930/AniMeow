@@ -6,6 +6,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import com.animeow.app.ui.screens.BatchMetadataProgressContent
+import com.animeow.app.ui.screens.BatchMetadataOptionsDialog
 import com.animeow.app.ui.tracker.*
 import org.junit.Assert.*
 import org.junit.Rule
@@ -20,6 +21,33 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class BatchMetadataInteractionTest {
     @get:Rule val compose = createComposeRule()
+    @Test fun viewingPriorReportIsReadOnlyAndKeepsTheCurrentSelection() {
+        var starts = 0
+        val receipt = BatchMetadataState(total = 1, completed = 1, failed = 1,
+            results = listOf(BatchMetadataResult(15, "上次的作品", BatchMetadataOutcome.FAILED, "资料已修改")),
+            message = "只读")
+        compose.setContent { MaterialTheme {
+            BatchMetadataOptionsDialog(10, { starts++ }, {}, hiddenCount = 3, previousReport = { receipt })
+        } }
+        compose.onNodeWithText("查看上次补全记录").performClick()
+        compose.onNodeWithText("资料已修改").assertIsDisplayed()
+        compose.onNodeWithText("仅重试待处理", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("返回补全设置").performClick()
+        compose.onNodeWithText("开始补全 10 部").assertIsDisplayed()
+        assertEquals(0, starts)
+    }
+
+    @Test fun metadataConfirmationIncludesHiddenWorksBeforeStarting() {
+        var starts = 0
+        compose.setContent { MaterialTheme {
+            BatchMetadataOptionsDialog(10, { starts++ }, {}, hiddenCount = 3)
+        } }
+        compose.onNodeWithText("共 10 部（可见 7 部，隐藏 3 部也会处理）").assertIsDisplayed()
+        assertEquals(0, starts)
+        compose.onNodeWithText("开始补全 10 部").performClick()
+        assertEquals(1, starts)
+    }
+
     @Test fun resultsStayVisibleAndFilteringAndRetryAreExplicit() {
         val rows = listOf(BatchMetadataResult(1, "成功作品", BatchMetadataOutcome.UPDATED, "已保存"),
             BatchMetadataResult(2, "失败作品", BatchMetadataOutcome.FAILED, "网络失败，可重试"), BatchMetadataResult(3, "待处理作品"))

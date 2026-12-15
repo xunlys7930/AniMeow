@@ -2,6 +2,7 @@ package com.animeow.app.ui.anime
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,12 +11,15 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -94,10 +98,37 @@ fun EpisodeInfoScreen(
     onOpenWatchDate: ((LocalDate) -> Unit)? = null,
     viewModel: EpisodeInfoViewModel = viewModel(),
     initialEpisode: Int? = null,
+    onRecords: ((Long, Int) -> Unit)? = null,
 ) {
     val anime by viewModel.anime.collectAsStateWithLifecycle()
     val episodes by viewModel.episodes.collectAsStateWithLifecycle()
     val numbering by viewModel.episodeNumbering.collectAsStateWithLifecycle()
+    EpisodeInfoContent(
+        onBack = onBack,
+        settings = settings,
+        onOpenWatchDate = onOpenWatchDate,
+        initialEpisode = initialEpisode,
+        onRecords = onRecords,
+        anime = anime,
+        episodes = episodes,
+        numbering = numbering,
+        saveEpisode = viewModel::save,
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun EpisodeInfoContent(
+    onBack: () -> Unit,
+    settings: AppearanceSettings,
+    anime: AnimeEntity?,
+    episodes: List<EpisodeDetailEntity>?,
+    numbering: EpisodeNumbering? = null,
+    initialEpisode: Int? = null,
+    onRecords: ((Long, Int) -> Unit)? = null,
+    onOpenWatchDate: ((LocalDate) -> Unit)? = null,
+    saveEpisode: suspend (Int, String, Int?, String, String, Int?) -> Boolean,
+) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     var editing by rememberSaveable { mutableStateOf<Int?>(null) }
@@ -105,7 +136,18 @@ fun EpisodeInfoScreen(
     var saving by remember { mutableStateOf(false) }
     var showBackfill by rememberSaveable { mutableStateOf(false) }
 
-    val current = anime
+    // A null first emission means Room is still loading. Do not seed an editor from an empty row.
+    val current = anime?.takeIf { episodes != null }
+    val details = remember(episodes) { episodes.orEmpty().associateBy(EpisodeDetailEntity::episode) }
+    // Keep scroll anchors outside AnimatedContent: the outgoing screen is disposed after a transition.
+    val listState = rememberLazyListState()
+    val total = current?.totalEpisodes ?: 0
+    val storedNumbers = details.keys
+    val numbers by remember(total, storedNumbers) {
+        lazy(LazyThreadSafetyMode.NONE) { episodeRowNumbers(total, storedNumbers) }
+    }
+    val readingState = rememberSaveable(viewing, saver = ScrollState.Saver) { ScrollState(0) }
+    var locating by rememberSaveable { mutableStateOf(false) }
     val onBackfill: (() -> Unit)? = current?.takeUnless { it.subjectType.isBookSubjectType() }
         ?.let { { showBackfill = true } }
     if (current != null && showBackfill) {
@@ -159,10 +201,6 @@ fun EpisodeInfoScreen(
             }
             else -> {
                 val unit = episodeUnitLabel(current.subjectType)
-                val details = remember(episodes) { episodes.associateBy(EpisodeDetailEntity::episode) }
-                val numbers = remember(current.totalEpisodes, episodes) {
-                    episodeRowNumbers(current.totalEpisodes, episodes.map(EpisodeDetailEntity::episode))
-                }
                 val numberingForWork = numbering?.takeIf { it.totalEpisodes == current.totalEpisodes }
                 when {
                     mode.startsWith("edit:") -> {
@@ -174,13 +212,14 @@ fun EpisodeInfoScreen(
                             initial = details[targetEpisode],
                             continuousNumber = numberingForWork?.numberForWatchedCount(targetEpisode),
                             saving = saving,
+                            snackbarHostState = snackbarHostState,
                             onCancel = { editing = null },
                             onSave = { title, duration, synopsis, review, rating ->
                                 if (!saving) {
                                     saving = true
                                     scope.launch {
                                         try {
-                                            val kept = viewModel.save(targetEpisode, title, duration, synopsis, review, rating)
+                                            val kept = saveEpisode(targetEpisode, title, duration, synopsis, review, rating)
                                             saving = false
                                             editing = null
                                             viewing = targetEpisode
@@ -210,33 +249,124 @@ fun EpisodeInfoScreen(
                             onBack = { if (initialEpisode == targetEpisode) onBack() else viewing = null },
                             onEdit = { editing = targetEpisode },
                             snackbarHostState = snackbarHostState,
-                            onBackfill = onBackfill,
+                            onRecords = onRecords?.let { open -> { open(current.id, targetEpisode) } },
+                            onBackfill = onBackfill?.takeIf { current.totalEpisodes <= 0 || targetEpisode <= current.totalEpisodes },
+                            // Avoid resetting the outgoing reader halfway through its back transition.
+                            scrollState = remember(targetEpisode) { readingState },
+                            backLabel = if (initialEpisode == targetEpisode) "返回" else "返回分集列表",
                         )
                     }
-                    else -> Scaffold(
-                        topBar = {
-                            TopAppBar(
-                                title = { Text("分集信息") },
-                                navigationIcon = {
-                                    IconButton(onClick = onBack) { AppIcon(AppIcons.Back, contentDescription = "返回") }
-                                },
-                                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-                            )
-                        },
-                        snackbarHost = { SnackbarHost(snackbarHostState) { EpisodeBackfillSnackbar(it) } },
-                    ) { padding ->
-                        EpisodeInfoList(
-                            anime = current,
-                            unit = unit,
-                            numbers = numbers,
-                            details = details,
-                            numbering = numberingForWork,
-                            onEdit = { editing = it },
-                            onView = { viewing = it },
-                            onBackfill = onBackfill,
-                            modifier = Modifier.fillMaxSize().padding(padding),
-                        )
+                    else -> {
+                        BackHandler(enabled = locating) { locating = false }
+                        Scaffold(
+                            topBar = {
+                                TopAppBar(
+                                    title = { Text(if (locating) "定位分集" else "分集信息") },
+                                    actions = {
+                                        if (!locating && numbers.isNotEmpty()) TextButton(onClick = { locating = true }) {
+                                            Text("定位")
+                                        }
+                                    },
+                                    navigationIcon = {
+                                        IconButton(onClick = { if (locating) locating = false else onBack() }) {
+                                            AppIcon(AppIcons.Back, contentDescription = "返回")
+                                        }
+                                    },
+                                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+                                )
+                            },
+                            snackbarHost = { SnackbarHost(snackbarHostState) { EpisodeBackfillSnackbar(it) } },
+                        ) { padding ->
+                            if (locating) {
+                                EpisodeLocator(
+                                    numbers = numbers,
+                                    details = details,
+                                    unit = unit,
+                                    modifier = Modifier.fillMaxSize().padding(padding),
+                                    onSelect = { number ->
+                                        locating = false
+                                        // The header is a separate item. Sparse saved rows need their real index.
+                                        val index = numbers.binarySearch(number)
+                                        if (index >= 0) {
+                                            listState.requestScrollToItem(index + 1)
+                                            viewing = number
+                                        }
+                                    },
+                                )
+                            } else {
+                                EpisodeInfoList(
+                                    anime = current,
+                                    unit = unit,
+                                    numbers = numbers,
+                                    listState = listState,
+                                    details = details,
+                                    numbering = numberingForWork,
+                                    onEdit = { editing = it },
+                                    onView = { viewing = it },
+                                    onBackfill = onBackfill,
+                                    modifier = Modifier.fillMaxSize().padding(padding),
+                                )
+                            }
+                        }
                     }
+                }
+            }
+        }
+    }
+}
+
+// Local episode storage is keyed by season number. Neither a repeated title nor the SP count
+// establishes a second numbering scheme, so the locator only returns rows already in the list.
+private val specialTitle = Regex("(?<![a-z])(?:sp|special)(?![a-z])|特[别別]篇", RegexOption.IGNORE_CASE)
+
+internal fun locateEpisodes(
+    numbers: List<Int>,
+    details: Map<Int, EpisodeDetailEntity>,
+    query: String,
+): List<Int> {
+    val term = query.trim()
+    if (term.isEmpty()) return numbers
+    term.toIntOrNull()?.let { return if (numbers.binarySearch(it) >= 0) listOf(it) else emptyList() }
+    val special = term.equals("SP", true) || term == "特别篇" || term == "特別篇"
+    return numbers.filter { number ->
+        val title = details[number]?.title ?: return@filter false
+        if (special) specialTitle.containsMatchIn(title) else title.contains(term, ignoreCase = true)
+    }
+}
+
+@Composable
+private fun EpisodeLocator(
+    numbers: List<Int>,
+    details: Map<Int, EpisodeDetailEntity>,
+    unit: String,
+    modifier: Modifier,
+    onSelect: (Int) -> Unit,
+) {
+    var query by rememberSaveable { mutableStateOf("") }
+    val matches = remember(numbers, details, query) { locateEpisodes(numbers, details, query) }
+    val results = rememberLazyListState()
+    Column(modifier.imePadding().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it; results.requestScrollToItem(0) },
+            label = { Text("本季${unit}号或标题") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("episode-locator-input"),
+        )
+        if (matches.isEmpty()) {
+            Text("没有匹配的资料，请核对本季${unit}号或标题。")
+        } else {
+            LazyColumn(Modifier.weight(1f), state = results) {
+                items(matches, key = { it }) { number ->
+                    val title = details[number]?.title?.takeIf(String::isNotBlank)
+                    Text(
+                        listOfNotNull("第 $number $unit", title).joinToString(" · "),
+                        modifier = Modifier.fillMaxWidth().testTag("episode-result-$number")
+                            .clickable { onSelect(number) }.heightIn(min = 48.dp)
+                            .padding(horizontal = 4.dp, vertical = 12.dp),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -248,6 +378,7 @@ private fun EpisodeInfoList(
     anime: AnimeEntity,
     unit: String,
     numbers: List<Int>,
+    listState: LazyListState,
     details: Map<Int, EpisodeDetailEntity>,
     numbering: EpisodeNumbering?,
     onEdit: (Int) -> Unit,
@@ -256,6 +387,7 @@ private fun EpisodeInfoList(
     modifier: Modifier = Modifier,
 ) {
     LazyColumn(
+        state = listState,
         modifier = modifier.testTag("episode-info-list"),
         contentPadding = PaddingValues(bottom = 24.dp),
     ) {
@@ -278,15 +410,18 @@ private fun EpisodeInfoList(
                 )
                 onBackfill?.let { OutlinedButton(onClick = it) { Text("按日期补录") } }
                 Text(
-                    "点选一集查看完整资料，点击铅笔编辑。",
+                    "点选查看资料，点铅笔编辑。修改资料不会改变进度。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary,
                 )
-                Text(
-                    "记录每一${unit}的标题、时长、简介与个人感想。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                if (anime.spEpisodes > 0 && !anime.subjectType.isBookSubjectType()) {
+                    Text(
+                        if (numbers.isEmpty()) "已标注 ${anime.spEpisodes} 集 SP，暂无对应的分集资料。"
+                        else "已标注 ${anime.spEpisodes} 集 SP。可在「定位」中按 SP 或特别篇标题查找。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 if (episodeListIsTruncated(anime.totalEpisodes)) {
                     Text(
                         "总集数超过 $EPISODE_ROW_LIMIT，这里只列出已记录的${unit}；如需整季显示，" +
@@ -305,7 +440,8 @@ private fun EpisodeInfoList(
         if (numbers.isEmpty()) {
             item(key = "empty") {
                 Text(
-                    "这部作品的总集数是 0，暂时无法按${unit}列出。请在「编辑完整资料」中填写总集数后再回来记录。",
+                    if (episodeListIsTruncated(anime.totalEpisodes)) "还没有单${unit}资料。"
+                    else "尚未填写总${unit}数。请先在「编辑完整资料」中填写。",
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -343,7 +479,7 @@ private fun EpisodeInfoList(
                         Text("$number", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         if (number <= anime.watchedEpisodes) {
                             Text(
-                                "已看",
+                                if (anime.subjectType.isBookSubjectType()) "已读" else "已看",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                             )
@@ -376,24 +512,36 @@ internal fun EpisodeReadingScreen(
     onEdit: () -> Unit,
     snackbarHostState: SnackbarHostState? = null,
     onBackfill: (() -> Unit)? = null,
+    onRecords: (() -> Unit)? = null,
+    scrollState: ScrollState = rememberScrollState(),
+    backLabel: String = "返回分集列表",
 ) {
     BackHandler(onBack = onBack)
     Scaffold(topBar = {
         TopAppBar(title = { Text("第 $episode $unit") },
-            navigationIcon = { IconButton(onClick = onBack) { AppIcon(AppIcons.Back, "返回分集列表") } },
+            navigationIcon = { IconButton(onClick = onBack) { AppIcon(AppIcons.Back, backLabel) } },
             actions = { TextButton(onClick = onEdit) { Text("编辑") } })
     }, snackbarHost = { snackbarHostState?.let { SnackbarHost(it) { data -> EpisodeBackfillSnackbar(data) } } }) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())
+        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scrollState)
             .padding(20.dp).navigationBarsPadding().testTag("episode-reading"),
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text(anime.title, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(detail?.title?.takeIf(String::isNotBlank) ?: "第 $episode $unit", style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold)
-            Text(listOfNotNull(if (episode <= anime.watchedEpisodes) "已看" else "未看",
+            val progressLabel = when {
+                anime.totalEpisodes > 0 && episode > anime.totalEpisodes -> "本季总${unit}数之外的资料"
+                anime.subjectType.isBookSubjectType() -> if (episode <= anime.watchedEpisodes) "已读" else "未读"
+                episode <= anime.watchedEpisodes -> "已看"
+                else -> "未看"
+            }
+            Text(listOfNotNull(progressLabel,
                 continuousNumber?.let { "连续集号 第 $it 集" },
                 detail?.durationMinutes?.let { "$it 分钟" },
                 detail?.rating?.let { "评分 ${formatAnimeRating(it)}" }).joinToString(" · "))
             onBackfill?.let { OutlinedButton(onClick = it) { Text("按日期补录") } }
+            if (onRecords != null && !anime.subjectType.isBookSubjectType()) {
+                OutlinedButton(onClick = onRecords) { Text("本集观看记录") }
+            }
             if (detail == null) {
                 Text("这一${unit}还没有补充资料。点击右上角「编辑」记录标题、时长、简介、评价和评分。",
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -416,6 +564,7 @@ private fun EpisodeEditorScreen(
     initial: EpisodeDetailEntity?,
     continuousNumber: Int?,
     saving: Boolean,
+    snackbarHostState: SnackbarHostState,
     onCancel: () -> Unit,
     onSave: (title: String, durationMinutes: Int?, synopsis: String, review: String, rating: Int?) -> Unit,
 ) {
@@ -449,16 +598,18 @@ private fun EpisodeEditorScreen(
     val canSave = !saving && durationError == null && ratingError == null
 
     fun requestClose() {
+        if (saving) return
         if (isDirty) showDiscardDialog = true else onCancel()
     }
     BackHandler(enabled = true) { requestClose() }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
-                title = { Text("第 $episode ${unit} · 编辑资料") },
+                title = { Text("第 $episode ${unit} · 编辑资料", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
-                    IconButton(onClick = { requestClose() }) { AppIcon(AppIcons.Back, contentDescription = "返回") }
+                    IconButton(enabled = !saving, onClick = { requestClose() }) { AppIcon(AppIcons.Back, contentDescription = "返回") }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
@@ -497,7 +648,7 @@ private fun EpisodeEditorScreen(
                 label = { Text("单集标题") },
                 placeholder = { Text("例如：初次见面") },
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().testTag("episode-title-input"),
             )
             OutlinedTextField(
                 value = duration,

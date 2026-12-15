@@ -63,10 +63,15 @@ fun BangumiImportScreen(
     onMerge: () -> Unit,
     modifier: Modifier = Modifier,
     viewModel: BangumiImportViewModel = viewModel(),
+    onAddMissing: () -> Unit = onMerge,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val boundAccount by viewModel.boundAccount.collectAsStateWithLifecycle()
     var username by rememberSaveable { mutableStateOf("") }
+    val comparing = (state as? BangumiImportUiState.Ready)?.showingComparison == true
+    val previewList = androidx.compose.foundation.lazy.rememberLazyListState()
+    val comparisonList = androidx.compose.foundation.lazy.rememberLazyListState()
+    androidx.activity.compose.BackHandler(enabled = comparing) { viewModel.toggleComparison() }
     val contentEnter = motionFadeIn()
     val contentExit = motionFadeOut()
 
@@ -76,7 +81,7 @@ fun BangumiImportScreen(
             TopAppBar(
                 title = { Text("导入 Bangumi 收藏") },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = { if (comparing) viewModel.toggleComparison() else onBack() }) {
                         Icon(AppIcons.Back, contentDescription = "返回")
                     }
                 },
@@ -84,6 +89,7 @@ fun BangumiImportScreen(
         },
     ) { padding ->
         LazyColumn(
+            state = if (comparing) comparisonList else previewList,
             modifier = Modifier.fillMaxSize().padding(padding),
             contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 40.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -107,9 +113,9 @@ fun BangumiImportScreen(
                         }
                         Text(
                             if (boundAccount != null) {
-                                "已绑定 @${boundAccount}。使用完整对比选择每个字段的合并方向；也可仅导入动画收藏，或输入其他用户名预览并导入公开动画收藏。"
+                                "已绑定 @${boundAccount}。使用完整对比选择每个字段的合并方向；也可仅导入动画与真人影视收藏，或输入其他用户名预览并导入公开动画与真人影视收藏。"
                             } else {
-                                "只读取公开可见的动画收藏。导入前会先展示新增、同名与回收站项目，不会直接修改本地资料库。"
+                                "只读取公开可见的动画与真人影视收藏。导入前会先展示新增、同名与回收站项目，不会直接修改本地资料库。"
                             },
                             style = MaterialTheme.typography.bodyMedium,
                         )
@@ -120,13 +126,19 @@ fun BangumiImportScreen(
             if (boundAccount != null) {
                 item {
                     Button(
+                        onClick = onAddMissing,
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = state !is BangumiImportUiState.Loading && state !is BangumiImportUiState.Importing,
+                    ) { Text("补齐本机缺少的收藏") }
+                    Text("Bangumi → 本机 · 动画、书籍、游戏、真人影视", style = MaterialTheme.typography.bodySmall)
+                    Button(
                         onClick = onMerge,
                         modifier = Modifier.fillMaxWidth(),
                         enabled = state !is BangumiImportUiState.Loading && state !is BangumiImportUiState.Importing,
-                    ) { Text("对比并合并收藏") }
+                    ) { Text("对比两边已有作品的差异") }
                     TextButton(onClick = viewModel::inspectMine, modifier = Modifier.fillMaxWidth(),
                         enabled = state !is BangumiImportUiState.Loading && state !is BangumiImportUiState.Importing) {
-                        Text("仅导入动画收藏（最多 1000 项）")
+                        Text("仅导入动画与真人影视收藏（每类最多 1000 项）")
                     }
                 }
             }
@@ -159,15 +171,15 @@ fun BangumiImportScreen(
                     when (current) {
                         BangumiImportUiState.Idle -> HintCard(
                             if (boundAccount != null) {
-                                "完整对比会认证读取所选分类，包含私密收藏；仅导入动画与下方公开导入最多读取 1000 项，不用于判断完整收藏差异。"
+                                "完整对比会认证读取所选分类，包含私密收藏；仅导入与下方公开导入只读取动画和真人影视，每类最多 1000 项，不用于判断完整收藏差异。"
                             } else {
-                                "输入用户名后先进行预检。公开收藏最多读取 1000 项。"
+                                "输入用户名后先进行预检。公开动画与真人影视收藏每类最多读取 1000 项，不包含私密收藏。"
                             },
                         )
                         is BangumiImportUiState.Loading -> BusyCard(
                             when {
                                 current.username.isBlank() -> "正在读取你的 Bangumi 收藏（离开此页也会在后台继续）"
-                                boundAccount != null && current.username == boundAccount -> "正在读取你的 Bangumi 收藏（含私密，离开此页也会在后台继续）"
+                                current.ownCollection -> "正在读取你的 Bangumi 收藏（含私密，离开此页也会在后台继续）"
                                 else -> "正在读取 ${current.username} 的公开收藏（离开此页也会在后台继续）"
                             },
                         )
@@ -195,8 +207,10 @@ fun BangumiImportScreen(
                                     onStrategySelected = viewModel::selectStrategy,
                                     onToggleAll = viewModel::toggleAll,
                                     onImportTagsChanged = viewModel::setImportTags,
+                                    onImportPersonalRatingChanged = viewModel::setImportPersonalRating,
                                     onImport = viewModel::confirmImport,
                                     onCompare = viewModel::toggleComparison,
+                                    onDiscard = viewModel::reset,
                                 )
                             }
                         }
@@ -226,29 +240,47 @@ fun BangumiImportScreen(
 }
 
 @Composable
-private fun PreviewSummary(
+internal fun PreviewSummary(
     state: BangumiImportUiState.Ready,
     onStrategySelected: (BangumiImportConflictStrategy) -> Unit,
     onToggleAll: () -> Unit,
     onImportTagsChanged: (Boolean) -> Unit,
+    onImportPersonalRatingChanged: (Boolean) -> Unit,
     onImport: () -> Unit,
     onCompare: () -> Unit,
+    onDiscard: () -> Unit,
 ) {
     val preview = state.preview
+    var confirming by remember(state) { mutableStateOf(false) }
     val selectedCount = state.selectedSubjectIds.size
+    if (confirming) androidx.compose.material3.AlertDialog(
+        onDismissRequest = { confirming = false },
+        title = { Text("采用 @${preview.username} 的收藏？") },
+        text = { Text("已选择 $selectedCount 项。相同编号的状态、非空短评" +
+            (if (state.importPersonalRating) "和有效评分" else "") +
+            "将替换本机内容。单独保留感想或需要可恢复快照，请返回使用「对比并合并收藏」。") },
+        confirmButton = { TextButton(onClick = { confirming = false; onImport() }) { Text("确认采用") } },
+        dismissButton = { TextButton(onClick = { confirming = false }) { Text("取消") } },
+    )
     ElevatedCard(modifier = Modifier.fillMaxWidth().motionAnimateContentSize()) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                "找到 ${preview.candidates.size} 项" + if (preview.viaToken) "（含私密收藏）" else "",
+                if (preview.viaToken) "本人收藏 · 含私密" else "公开收藏 · 不含私密",
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
             )
             Text(
-                "新增 ${preview.newCount} · 已存在 ${preview.duplicateCount} · 回收站 ${preview.trashedCount}" +
-                    if (preview.truncated) " · 公开收藏共 ${preview.reportedTotal} 项，本次达到读取上限" else "",
+                preview.coverage.joinToString(" · ") { it.label }.ifEmpty { "找到 ${preview.candidates.size} 项" },
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            if (preview.truncated) {
+                Text("仅读到部分收藏，未出现的作品不能判定为缺失。", color = MaterialTheme.colorScheme.error)
+            }
+            Text(
+                "新增 ${preview.newCount} · 已存在 ${preview.duplicateCount - preview.trashedCount} · 回收站 ${preview.trashedCount}",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             state.warning?.let {
@@ -265,7 +297,7 @@ private fun PreviewSummary(
             }
             Text("重复项策略", style = MaterialTheme.typography.labelLarge)
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(BangumiImportConflictStrategy.entries) { strategy ->
+                items(BangumiImportConflictStrategy.entries.filter { preview.viaToken || it != BangumiImportConflictStrategy.PREFER_MINE }) { strategy ->
                     FilterChip(
                         selected = state.strategy == strategy,
                         onClick = { onStrategySelected(strategy) },
@@ -273,6 +305,7 @@ private fun PreviewSummary(
                     )
                 }
             }
+            if (!preview.viaToken) Text("公开导入不会写入对方的短评。", style = MaterialTheme.typography.bodySmall)
             Text(state.strategy.description, style = MaterialTheme.typography.bodySmall)
             state.message?.let {
                 Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
@@ -289,16 +322,32 @@ private fun PreviewSummary(
                 Switch(checked = state.importTags, onCheckedChange = null)
                 Column {
                     Text("导入 Bangumi 标签", fontWeight = FontWeight.SemiBold)
-                    Text("关闭后只导入作品资料", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("将收藏标签追加到本机", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().toggleable(
+                    value = state.importPersonalRating,
+                    role = Role.Switch,
+                    onValueChange = onImportPersonalRatingChanged,
+                ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Switch(checked = state.importPersonalRating, onCheckedChange = null)
+                Column {
+                    Text("导入该账号的个人评分", fontWeight = FontWeight.SemiBold)
+                    Text(if (state.strategy == BangumiImportConflictStrategy.PREFER_MINE) "同一编号已有评分也会被替换" else "填入本机尚未评分的作品", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
             Button(
-                onClick = onImport,
+                onClick = { if (state.strategy == BangumiImportConflictStrategy.PREFER_MINE) confirming = true else onImport() },
                 modifier = Modifier.fillMaxWidth(),
                 enabled = selectedCount > 0,
             ) {
                 Text("导入 $selectedCount 项")
             }
+            TextButton(onClick = onDiscard, modifier = Modifier.fillMaxWidth()) { Text("放弃本次预检") }
         }
     }
 }
@@ -308,7 +357,7 @@ private fun ComparisonSummary(state: BangumiImportUiState.Ready, onBack: () -> U
     val rows = state.comparison.orEmpty()
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("动画收藏对比", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text("动画与真人影视收藏对比", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             Text("仅查看本次读取的快照，不会更改任何数据。只按 Bangumi 编号匹配；同名作品不会自动关联。")
             if (!state.preview.viaToken || state.preview.truncated) {
                 Text("远端收藏未完整读取，未出现的作品不能视为 Bangumi 没有收藏。", color = MaterialTheme.colorScheme.error)

@@ -220,7 +220,7 @@ internal fun AgentComposerBar(
                             val accent = if (input.isNotBlank() && tokens.style == AgentVisualStyle.FOLLOW_APP) {
                                 Modifier.accentBackground(paint, alpha = 0.16f)
                             } else if (input.isNotBlank() && tokens.glass) {
-                                Modifier.background(Brush.horizontalGradient(listOf(Color.Transparent, Color(0x402DD4BF))))
+                                Modifier.background(Brush.horizontalGradient(listOf(Color.Transparent, tokens.colors.primary.copy(alpha = 0.25f))))
                             } else Modifier
                             Box(Modifier.size(38.dp).clip(CircleShape).then(accent), contentAlignment = Alignment.Center) {
                                 VectorIcon(painterResource(AgentIcons.SendUp), "发送", Modifier.size(20.dp))

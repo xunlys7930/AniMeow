@@ -1,5 +1,6 @@
 import { memo, type MouseEvent } from 'react'
-import { formatItemCarrierLabel, spinePaletteColor } from '../api'
+import { CarrierBadge } from './CarrierBadge'
+import { spinePaletteColor } from '../api'
 import { CoverImage } from './CoverImage'
 import { measureRect, type InspectorMorphOrigin } from '../utils/continuityMotion'
 import { buildColorPillStyle } from '../utils/taxonomy'
@@ -84,7 +85,10 @@ export const ShelfCard = memo(function ShelfCard({
           alt={item.title}
           thumbWidth={360}
           fallback={
-            <div className="shelf-cover-fallback">
+            <div
+              className="shelf-cover-fallback"
+              style={{ justifyContent:'center',textAlign:'center',overflowWrap:'anywhere',paddingBlock:44 }}
+            >
               <span className="heading-font" style={{ fontSize: '1.0769rem', fontWeight: 700, lineHeight: 1.35 }}>
                 {item.title.slice(0, 16)}
               </span>
@@ -92,8 +96,8 @@ export const ShelfCard = memo(function ShelfCard({
           }
         />
 
-        <div className="shelf-cover-top">
-          <span className="shelf-glass-pill">{formatItemCarrierLabel(item)}</span>
+        <div className="shelf-cover-top" style={item.kind === 'live_action' ? { flexWrap: 'wrap' } : undefined}>
+          <CarrierBadge item={item} glass />
           {item.personalScore != null && (
             <span className="shelf-glass-pill shelf-score-pill mono">
               {item.personalScore.toFixed(1)} 分
@@ -102,7 +106,7 @@ export const ShelfCard = memo(function ShelfCard({
         </div>
 
         <div className="shelf-cover-actions" onDoubleClick={(e) => e.stopPropagation()}>
-          {item.kind === 'anime' && onWatchAnimeOnline && (
+          {(item.kind === 'anime' || item.kind === 'live_action') && onWatchAnimeOnline && (
             <button
               className="shelf-quick-btn shelf-watch-btn"
               onClick={(e) => {

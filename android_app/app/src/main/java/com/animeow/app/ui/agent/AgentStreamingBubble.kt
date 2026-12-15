@@ -24,11 +24,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -41,6 +44,11 @@ import com.animeow.app.ui.icons.AgentIcons
 import com.animeow.app.ui.icons.AppIcon
 import com.animeow.app.ui.icons.AppIcons
 import java.net.URI
+
+// The pulse changes every frame. Never read it while composing the conversation.
+internal fun Modifier.agentPulse(color: Color, pulse: State<Float>?): Modifier = drawBehind {
+    drawRoundRect(color, alpha = pulse?.value ?: 1f, cornerRadius = CornerRadius(size.minDimension / 2f))
+}
 
 @Composable
 internal fun StreamingAssistantBubble(
@@ -66,7 +74,7 @@ internal fun StreamingAssistantBubble(
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
             AssistantAvatarBadge(assistantDisplayName, assistantAvatarUri)
-            Box(Modifier.size(6.dp).background(colors.primary.copy(alpha = pulse?.value ?: 1f), CircleShape))
+            Box(Modifier.size(6.dp).agentPulse(colors.primary, pulse))
             Text(
                 active.statusText,
                 style = MaterialTheme.typography.labelMedium,
@@ -87,7 +95,7 @@ internal fun StreamingAssistantBubble(
                     if (active.streamingReasoning.isBlank()) {
                         Text("正在组织回答…", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                         listOf(0.68f, 0.42f).forEach { width ->
-                            Box(Modifier.fillMaxWidth(width).height(5.dp).background(colors.primary.copy(alpha = 0.18f * (pulse?.value ?: 1f)), CircleShape))
+                            Box(Modifier.fillMaxWidth(width).height(5.dp).agentPulse(colors.primary.copy(alpha = 0.18f), pulse))
                         }
                     }
                 } else {
@@ -96,7 +104,7 @@ internal fun StreamingAssistantBubble(
                         roleplayStyle = isRoleplay,
                         roleplayThreeTrack = roleplayThreeTrack,
                     )
-                    Box(Modifier.size(10.dp, 2.dp).background(colors.primary.copy(alpha = pulse?.value ?: 1f), CircleShape))
+                    Box(Modifier.size(10.dp, 2.dp).agentPulse(colors.primary, pulse))
                 }
             }
         }

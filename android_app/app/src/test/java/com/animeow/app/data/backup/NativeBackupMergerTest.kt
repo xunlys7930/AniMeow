@@ -15,6 +15,19 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [36])
 class NativeBackupMergerTest {
+    @Test fun rewatchEventsUseRemappedIdsAndRejectDivergentOfflineBranches() {
+        fun data(id: Int, key: String) = snapshot(
+            "animes" to rows(row("id" to id, "title" to "动画", "externalSource" to "bangumi", "externalId" to "19")),
+            "rewatch_events" to rows(row("id" to key, "roundId" to key, "animeId" to id, "sequence" to 1,
+                "action" to "START", "episode" to 0, "total" to 12, "recordedAt" to "2026-01-01T00:00:00Z")),
+        )
+        val local = data(1, "A")
+        val result = NativeBackupMerger.merge(local, data(2, "A"), true, false)
+        assertEquals(1, result.singleRow("rewatch_events").getInt("animeId"))
+        assertTrue(runCatching { NativeBackupMerger.merge(local, data(2, "B"), true, false) }.isFailure)
+        assertEquals("A", local.singleRow("rewatch_events").getString("id"))
+    }
+
     @Test fun privateMemoAndCrossMediaSeriesLinksMergeLosslesslyWithCanonicalGameSyncId() {
         val old = "2026-10-20T00:00:00Z"
         val recent = "2026-10-21T00:00:00Z"
@@ -645,6 +658,68 @@ class NativeBackupMergerTest {
         assertEquals(5, byTitle.getValue("作品B").getInt("watchedEpisodes"))
         assertFalse(byTitle.containsKey("作品C-跳过"))
         assertEquals(2, byTitle.getValue("作品D-仅本机").getInt("watchedEpisodes"))
+    }
+
+    @Test fun previewSeparatesYearsAndExternalIdsAndUsesTheSameTargetAsTheMerge() {
+        fun work(id: Int, year: Int, progress: Int) = row("id" to id, "title" to "同名剧",
+            "subjectType" to "live_action", "airDate" to "$year-01-01", "watchedEpisodes" to progress)
+        val local = snapshot("animes" to rows(work(1, 2011, 1), work(2, 2025, 2)))
+        val remote = snapshot("animes" to rows(work(8, 2025, 9), work(9, 2011, 8), work(10, 2024, 3)))
+        val diff = NativeBackupMerger.previewDiff(local, remote)
+        assertEquals(3, diff.map { it.itemKey }.distinct().size)
+        assertTrue(diff.all { it.kindLabel == "真人影视" })
+        val decisions = diff.associate { entry ->
+            entry.itemKey to when {
+                entry.localSummary.startsWith("2025") -> MergeItemDecision.USE_REMOTE
+                entry.localSummary.startsWith("2011") -> MergeItemDecision.KEEP_LOCAL
+                else -> MergeItemDecision.SKIP
+            }
+        }
+        val works = NativeBackupMerger.merge(local, remote, true, false, decisions).getJSONArray("animes")
+        assertEquals(2, works.length())
+        assertEquals(1, works.getJSONObject(0).getInt("watchedEpisodes"))
+        assertEquals(9, works.getJSONObject(1).getInt("watchedEpisodes"))
+        val a = work(1, 2011, 1).put("externalSource", "bangumi").put("externalId", "1")
+        val b = work(2, 2011, 1).put("externalSource", "bangumi").put("externalId", "2")
+        val different = NativeBackupMerger.previewDiff(snapshot("animes" to rows(a)), snapshot("animes" to rows(b)))
+        assertEquals(setOf(BackupDiffType.ONLY_LOCAL, BackupDiffType.ONLY_REMOTE), different.map { it.diffType }.toSet())
+    }
+
+    @Test fun crossTypeIdentityConflictCannotBindAnUnlinkedWorkAndCanBeSkipped() {
+        val local = snapshot("animes" to rows(
+            row("id" to 1, "subjectType" to "anime", "title" to "动画", "externalSource" to "bangumi", "externalId" to "42"),
+            row("id" to 2, "subjectType" to "book", "title" to "小说", "watchedEpisodes" to 1),
+        ))
+        val remote = snapshot("animes" to rows(
+            row("id" to 7, "subjectType" to "book", "title" to "小说", "watchedEpisodes" to 4,
+                "externalSource" to "bangumi", "externalId" to "42"),
+        ))
+        val error = runCatching { NativeBackupMerger.merge(local, remote, true, false) }.exceptionOrNull()
+        assertTrue(error is IllegalArgumentException)
+        val conflict = NativeBackupMerger.previewDiff(local, remote).single { it.typeConflict }
+        assertEquals(BackupDiffType.ONLY_REMOTE, conflict.diffType)
+        val key = conflict.itemKey
+        val skipped = NativeBackupMerger.merge(local, remote, true, false, mapOf(key to MergeItemDecision.SKIP))
+        assertTrue(skipped.getJSONArray("animes").getJSONObject(1).isNull("externalId"))
+    }
+
+    @Test fun readingMergeIsEditionScopedAndPreservesDistinctNotesAtOnePosition() {
+        fun sample(id: Int, fp: String, index: Int, note: String) = snapshot(
+            "animes" to rows(row("id" to id, "title" to "同一书籍", "subjectType" to "book")),
+            "book_reading_states" to rows(row("animeId" to id, "fileFingerprint" to fp, "blockIndex" to index,
+                "legadoBookUrl" to "fixture/$fp", "legadoChapterIndex" to index)),
+            "book_bookmarks" to rows(row("id" to 1, "animeId" to id, "note" to note)),
+        )
+        val local = sample(1, "A", 3, "本地")
+        val other = NativeBackupMerger.merge(local, sample(2, "B", 9, "其他版本"), true, false)
+        assertEquals(3, other.singleRow("book_reading_states").getInt("blockIndex"))
+        assertEquals(3, other.singleRow("book_reading_states").getInt("legadoChapterIndex"))
+        assertEquals("本地", other.singleRow("book_bookmarks").getString("note"))
+        val same = sample(2, "A", 5, "另一条笔记")
+        val first = NativeBackupMerger.merge(other, same, true, false)
+        val repeat = NativeBackupMerger.merge(first, same, true, false)
+        assertEquals(5, repeat.singleRow("book_reading_states").getInt("blockIndex"))
+        assertEquals(2, repeat.getJSONArray("book_bookmarks").length())
     }
 
     private fun JSONObject.ids(table: String): List<Long> = getJSONArray(table).let { array ->

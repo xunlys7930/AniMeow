@@ -74,9 +74,9 @@ class PlaybackFlowRenderTest {
                 while (!input.readLine().isNullOrBlank()) { }
                 if (path.contains("/resolve")) Thread.sleep(400)
                 val body = when {
-                    path.contains("/sources") -> """{"status":"success","data":[{"id":"giri","name":"giriGiriLove"},{"id":"seven","name":"7sefun"}]}"""
+                    path.contains("/sources") -> """{"status":"success","data":[{"id":"source-a","name":"来源 A"},{"id":"source-b","name":"来源 B"}]}"""
                     path.contains("/search") -> """{"status":"success","data":[{"id":"123","title":"搜索取得的动画示例","coverUrl":""}]}"""
-                    path.contains("/episodes") && path.contains("source=seven") -> """{"status":"success","data":{"lines":[{"id":"only","name":"线路 A","episodes":[{"id":"a-1","label":"第1集","number":1}]}]}}"""
+                    path.contains("/episodes") && path.contains("source=source-b") -> """{"status":"success","data":{"lines":[{"id":"only","name":"线路 A","episodes":[{"id":"a-1","label":"第1集","number":1}]}]}}"""
                     path.contains("/episodes") -> """{"status":"success","data":{"lines":[
                         {"id":"1","name":"线路 1","episodes":[{"id":"1-1","label":"第01集","number":1},{"id":"1-2","label":"SP01","number":null}]},
                         {"id":"2","name":"线路 2","episodes":[{"id":"2-1","label":"01","number":1}]},
@@ -108,10 +108,10 @@ class PlaybackFlowRenderTest {
             assertTrue(model.state.value.busy)
             waitUntil { model.state.value.session != null && !model.state.value.busy }
             val session = requireNotNull(model.state.value.session)
-            model.source("seven")
+            model.source("source-b")
             assertEquals("Switching a candidate source must preserve actual playback", session, model.state.value.session)
-            model.choose("giri", PlaybackWork("123", "经用户确认的来源作品", ""))
-            waitUntil { model.state.value.source == "giri" && !model.state.value.busy }
+            model.choose("source-a", PlaybackWork("123", "经用户确认的来源作品", ""))
+            waitUntil { model.state.value.source == "source-a" && !model.state.value.busy }
 
             model.sample(session.id, 0, 100_000, true, 1f)
             ShadowSystemClock.advanceBy(Duration.ofSeconds(1)); model.discontinuity(session.id)
@@ -126,9 +126,9 @@ class PlaybackFlowRenderTest {
             }
             waitUntil { model.state.value.undo != null }
             val undoBeforeSwitch = model.state.value.undo
-            model.source("seven")
-            model.choose("giri", PlaybackWork("123", "经用户确认的来源作品", ""))
-            waitUntil { model.state.value.source == "giri" && !model.state.value.busy }
+            model.source("source-b")
+            model.choose("source-a", PlaybackWork("123", "经用户确认的来源作品", ""))
+            waitUntil { model.state.value.source == "source-a" && !model.state.value.busy }
             assertEquals("Choosing another candidate must not discard undo for the playing episode", undoBeforeSwitch, model.state.value.undo)
 
             assertEquals(1, app.database.libraryDao().getAnime(id)?.watchedEpisodes)
@@ -172,7 +172,7 @@ class PlaybackFlowRenderTest {
             assertEquals(reopened.id, model.state.value.session?.id)
             assertEquals("1", model.state.value.line)
             assertEquals("2-1", model.state.value.openingTarget?.id)
-            assertEquals("giriGiriLove · 线路 2", model.state.value.openingLine)
+            assertEquals("来源 A · 线路 2", model.state.value.openingLine)
             failResolve.set(false)
             model.retry()
             waitUntil { model.state.value.session?.episode?.id == "2-1" && !model.state.value.busy }
@@ -180,12 +180,12 @@ class PlaybackFlowRenderTest {
             assertEquals(18_000L, model.state.value.session?.checkpoint?.positionMs)
             assertTrue(model.state.value.session?.checkpoint?.ranges.orEmpty().isEmpty())
 
-            model.choose("seven", PlaybackWork("123", "同一作品", ""), continuePlayback = true)
-            waitUntil { model.state.value.session?.source == "seven" && !model.state.value.busy }
+            model.choose("source-b", PlaybackWork("123", "同一作品", ""), continuePlayback = true)
+            waitUntil { model.state.value.session?.source == "source-b" && !model.state.value.busy }
             assertEquals("a-1", model.state.value.session?.episode?.id)
             assertEquals(18_000L, model.state.value.session?.checkpoint?.positionMs)
-            model.choose("giri", PlaybackWork("123", "同一作品", ""), continuePlayback = true)
-            waitUntil { model.state.value.session?.source == "giri" && !model.state.value.busy }
+            model.choose("source-a", PlaybackWork("123", "同一作品", ""), continuePlayback = true)
+            waitUntil { model.state.value.session?.source == "source-a" && !model.state.value.busy }
             model.line("3")
             waitUntil { model.state.value.session == null && !model.state.value.busy }
             assertEquals("3", model.state.value.line)

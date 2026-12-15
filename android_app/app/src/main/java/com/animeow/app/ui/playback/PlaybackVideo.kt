@@ -43,6 +43,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.animeow.app.data.playback.playbackSeekPosition
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -144,7 +145,7 @@ internal fun PlaybackVideo(session: PlaybackSession, model: PlaybackViewModel, f
                     PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "视频连接失败，请检查网络后重试"
                     PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> "视频地址失效或来源拒绝连接，请重新解析或换线路"
                     PlaybackException.ERROR_CODE_DECODING_FAILED, PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED -> "设备无法解码此视频，请换线路"
-                    else -> if (latestSession.offline) "本地视频数据不完整或无法读取，请查看下载" else "视频暂时无法播放，请重新解析或换线路"
+                    else -> if (latestSession.offline) "本地视频不完整或无法读取，请停止播放后在下载管理中选择“修复下载”" else "视频暂时无法播放，请重新解析或换线路"
                 }; visible = true; buffering = false; model.status("打开失败")
             }
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
@@ -226,16 +227,20 @@ internal fun PlaybackVideo(session: PlaybackSession, model: PlaybackViewModel, f
         preview = null
         previewTarget = 0
         if (dragging == null) return@LaunchedEffect
-        var attempts = 0
+        val samples = DragPreviewSamples()
         delay(250)
-        while (dragging != null) {
-            // Read the newest target after each extraction instead of queuing every pointer move.
-            val target = (dragging!! * duration).toLong()
-            // Two misses per drag settle on "unavailable" instead of looping on a stuck extractor.
-            if (attempts >= 2) { delay(350); continue }
-            attempts++
+        previewReader.startDrag()
+        while (!samples.exhausted && !previewReader.budgetExhausted) {
+            // Re-read the newest position after each extraction. A stationary finger costs no polls.
+            val target = snapshotFlow {
+                dragging?.takeIf { duration > 0 && !seekCancelled }?.let { (it * duration).toLong() }
+            }.first { it != null && samples.needsFrame(it) } ?: break
             val frame = previewReader.frame(target)
-            previewTarget = target; preview = frame
+            samples.record(target, frame != null)
+            if (frame != null) {
+                previewTarget = target
+                preview = frame
+            }
             delay(350)
         }
     }
@@ -245,7 +250,7 @@ internal fun PlaybackVideo(session: PlaybackSession, model: PlaybackViewModel, f
         buffered = player.bufferedPosition.coerceAtLeast(0)
         sample(); watch?.sample(position); delay(500)
     } }
-    LaunchedEffect(visible, playing, dragging, sliderDrag, error, locked) {
+    LaunchedEffect(visible, playing, dragging != null, sliderDrag != null, error, locked) {
         if (visible && (playing || locked) && dragging == null && sliderDrag == null && error == null) { delay(3500); visible = false }
     }
     LaunchedEffect(feedback) { if (feedback != null) { delay(1200); feedback = null } }
@@ -325,7 +330,7 @@ internal fun PlaybackVideo(session: PlaybackSession, model: PlaybackViewModel, f
             CircularProgressIndicator(Modifier.align(Alignment.Center).size(32.dp), color = Color.White)
         }
         if (!controlsBlocked && (visible || !locked && (error != null || !playing)) && dragging == null && (error == null || locked) && (!ended || locked)) {
-            PlaybackOverlay("${state.anime?.title ?: session.work.title} · ${session.episode.label}", position, duration, playing, locked, fullScreen, sliderDrag,
+            PlaybackOverlay("${state.anime?.title ?: session.work.title} · ${session.episode.label}${state.repeatProgress?.let { " · $it" }.orEmpty()} · ${state.sources.firstOrNull { it.id == session.source }?.name ?: session.source}${if (session.offline) " · 离线" else ""}", position, duration, playing, locked, fullScreen, sliderDrag,
                 togglePlay = { if (player.isPlaying) player.pause() else { if (player.playbackState == Player.STATE_ENDED) player.seekTo(0); player.play() } },
                 seekBack = { seek(-state.settings.skipSeconds * 1000L) }, seekForward = { seek(state.settings.skipSeconds * 1000L) },
                 toggleFullScreen = toggleFullScreen, toggleLock = toggleLock, back = back, episodes = episodes,

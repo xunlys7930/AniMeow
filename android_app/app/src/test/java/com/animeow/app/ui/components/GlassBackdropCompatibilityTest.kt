@@ -101,7 +101,8 @@ class GlassBackdropCompatibilityTest {
 
             // Changing invalidationKey should trigger re-record on next draw.
             invalidationKey = 2
-            shadowOf(Looper.getMainLooper()).idle()
+            // Compose applies the new key on the next frame, not necessarily in the current loop.
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(32))
             root.draw(canvas)
             assertEquals(2, backdrop.recordCount)
             bitmap.recycle()

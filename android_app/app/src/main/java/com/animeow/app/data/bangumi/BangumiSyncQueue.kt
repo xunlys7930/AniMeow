@@ -76,6 +76,10 @@ internal fun bangumiSubjectIdOf(anime: AnimeEntity): Long? =
         ?.takeIf { it > 0 }
         ?.takeIf { anime.externalSource.equals(BANGUMI_SOURCE, ignoreCase = true) }
 
+internal fun BangumiPendingSyncEntity.matchesBinding(anime: AnimeEntity?): Boolean =
+    anime != null && anime.deletedAt == null && anime.id == animeId && bangumiSubjectIdOf(anime) == subjectId &&
+        (kind != BangumiSyncKind.EPISODES || com.animeow.app.data.local.normalizeSubjectType(anime.subjectType) == "anime")
+
 internal fun encodeCollectionType(type: Int): String = JSONObject().put("type", type).toString()
 
 internal fun decodeCollectionType(json: String): Int? =
@@ -120,7 +124,7 @@ class BangumiSyncQueue(
         if (add.isEmpty() && remove.isEmpty()) return false
         // 同一集既加又减时以「取消」为准，避免矛盾增量上网
         val incoming = BangumiEpisodeDelta(add = add - remove, remove = remove)
-        val existing = dao.getBangumiPendingSync(animeId, BangumiSyncKind.EPISODES)
+        val existing = dao.getBangumiPendingSync(animeId, BangumiSyncKind.EPISODES)?.takeIf { it.subjectId == subjectId }
         val merged = existing
             ?.let { BangumiEpisodeDelta.decode(it.payloadJson).mergeWith(incoming) }
             ?: incoming
@@ -145,7 +149,7 @@ class BangumiSyncQueue(
 
     suspend fun enqueueStatus(animeId: Long, subjectId: Long, type: Int): Boolean {
         if (!progressSyncEnabled()) return false
-        val existing = dao.getBangumiPendingSync(animeId, BangumiSyncKind.STATUS)
+        val existing = dao.getBangumiPendingSync(animeId, BangumiSyncKind.STATUS)?.takeIf { it.subjectId == subjectId }
         dao.upsertBangumiPendingSync(
             BangumiPendingSyncEntity(
                 animeId = animeId,
@@ -161,7 +165,7 @@ class BangumiSyncQueue(
 
     suspend fun enqueueRating(animeId: Long, subjectId: Long, rate: Int): Boolean {
         if (!ratingSyncEnabled()) return false
-        val existing = dao.getBangumiPendingSync(animeId, BangumiSyncKind.RATING)
+        val existing = dao.getBangumiPendingSync(animeId, BangumiSyncKind.RATING)?.takeIf { it.subjectId == subjectId }
         dao.upsertBangumiPendingSync(
             BangumiPendingSyncEntity(
                 animeId = animeId,

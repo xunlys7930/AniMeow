@@ -20,6 +20,17 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [36])
 class GameModuleTest {
+    @Test fun pendingRetryRequiresExactReviewedGameAndVersion() {
+        val game = GameEntity(id = 1, bangumiId = 2, title = "合成游戏")
+        val row = GamePendingSync(game.id, game.syncId, 2, 3, 4, 1, 7, game.updatedAt)
+        assertTrue(row.matches(game))
+        assertFalse(row.matches(game.copy(updatedAt = "new")))
+        assertFalse(row.matches(game.copy(syncId = "other")))
+        assertFalse(row.matches(game.copy(bangumiId = 5)))
+        assertFalse(row.matches(game.copy(deletedAt = "removed")))
+        assertFalse(row.copy(rate = 3) in setOf(row))
+    }
+
     @Test fun missingGameFieldsAreFilledWithoutReplacingExistingMetadataOrRecords() = runBlocking {
         val db = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), AniMeowDatabase::class.java).allowMainThreadQueries().build()
         try {

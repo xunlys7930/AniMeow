@@ -91,6 +91,7 @@ class OperationLogService internal constructor(
         storageLock.withLock {
             try {
                 crashes.recover(store)
+                store.pruneExpired()
                 mutableStorageStatus.update { it.copy(recoveryFailed = false) }
             } catch (error: Exception) {
                 Log.w(TAG, "Unable to recover pending crashes: ${error.javaClass.simpleName}")

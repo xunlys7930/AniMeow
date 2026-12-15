@@ -18,7 +18,7 @@ fun appearanceChanges(before: ConfigurationBundle, after: ConfigurationBundle): 
         personalizationFields.forEach { (section, fields) ->
             val a = left.optJSONObject(section) ?: return@forEach
             val b = right.optJSONObject(section) ?: return@forEach
-            fields.filter { it.compared }.forEach { field ->
+            fields.filter { it.compared && b.has(it.key) }.forEach { field ->
                 if (a.opt(field.key)?.toString() != b.opt(field.key)?.toString()) {
                     add(AppearanceChange(field.category, field.label, valueLabel(field.key, a.opt(field.key)), valueLabel(field.key, b.opt(field.key))))
                 }
@@ -28,6 +28,7 @@ fun appearanceChanges(before: ConfigurationBundle, after: ConfigurationBundle): 
         for (section in listOf("discovery", "calendar", "editor", "branding")) {
             val a = left.optJSONObject(section) ?: continue
             val b = right.optJSONObject(section) ?: continue
+            if (section == "calendar" && after.omittedCalendarDateCovers) a.remove("showDateCovers")
             if (a.toString() != b.toString()) add(AppearanceChange(section, personalizationCategoryTitle(section), "当前配置", "配置已调整"))
         }
     }
@@ -54,6 +55,8 @@ private fun valueLabel(key: String, value: Any?): String = when {
         else -> value.toString()
     }
     key == "sortAscending" -> if (value == true) "升序" else "降序"
+    key in setOf("statusFillOpacity", "ratingFillOpacity", "cardSurfaceOpacity") && value is Number ->
+        if (value.toDouble() < 0) "跟随样式" else "${(value.toDouble() * 100).roundToInt()}%"
     key == "coverProgressAlpha" && value is Number -> "${(value.toDouble() * 100).roundToInt()}%"
     key == "detailModuleOrder" -> DetailModule.parseOrder(value?.toString()).joinToString(" → ") { it.displayName }
     key == "hiddenDetailModules" -> DetailModule.parseSet(value?.toString()).joinToString("、") { it.displayName }.ifEmpty { "全部显示" }
@@ -109,6 +112,7 @@ private fun valueLabel(key: String, value: Any?): String = when {
     key == "ratingBadgeColorStyle" -> RatingBadgeColorStyle.fromStorage(value.toString()).displayName
     key == "coverFitMode" -> CoverFitMode.fromStorage(value.toString()).displayName
     key == "homeBottomScope" -> HomeBottomScope.fromStorage(value.toString()).displayName
+    key == "layoutCardStyles" -> if (value.toString().isBlank()) "沿用原样式" else "按布局单独保存"
     key == "bentoCollectionLayout" -> BentoCollectionLayout.fromStorage(value.toString()).displayName
     key == "timelineGroupField" -> TimelineGroupField.fromStorage(value.toString()).displayName
     key == "profileSearchStyle" -> ProfileSearchStyle.fromStorage(value.toString()).displayName

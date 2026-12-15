@@ -2,6 +2,9 @@ package com.animeow.app.data
 
 import androidx.room.Room
 import com.animeow.app.data.local.*
+import com.animeow.app.util.withDataTransferLock
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -13,6 +16,54 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [36])
 class BatchTagsTest {
+    @Test fun waitingForTransferFreezesWorksTagsAndDrafts() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), AniMeowDatabase::class.java).allowMainThreadQueries().build()
+        try {
+            val dao = db.libraryDao()
+            val repository = LibraryRepository(db)
+            val first = dao.insertAnime(AnimeEntity(title = "原选中"))
+            val other = dao.insertAnime(AnimeEntity(title = "未选中"))
+            val tag = dao.insertTag(TagEntity(name = "原标签"))
+            val works = mutableSetOf(first)
+            val tags = mutableSetOf(tag)
+            val drafts = mutableListOf(BatchTagDraft("新标签", 10))
+            val pending = withDataTransferLock {
+                val request = async(start = CoroutineStart.UNDISPATCHED) {
+                    repository.updateTagsForAnimes(works, tags, false, drafts)
+                }
+                works.clear()
+                works.add(other)
+                tags.clear()
+                drafts.clear()
+                request
+            }
+            pending.await()
+            assertEquals(setOf(tag, requireNotNull(dao.getTagByName("新标签")).id), dao.getTagIdsForAnime(first).toSet())
+            assertTrue(dao.getTagIdsForAnime(other).isEmpty())
+        } finally { db.close() }
+    }
+
+    @Test fun largeSelectionRollsBackEarlierChunksWhenLastChunkFails() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), AniMeowDatabase::class.java).allowMainThreadQueries().build()
+        try {
+            val dao = db.libraryDao()
+            val repository = LibraryRepository(db)
+            val ids = (1L..1001L).toSet()
+            dao.insertAnimes(ids.map { AnimeEntity(id = it, title = "合成作品$it") })
+            val tag = dao.insertTag(TagEntity(name = "批次标签"))
+            val sql = db.openHelper.writableDatabase
+            sql.execSQL("CREATE TRIGGER fail_last BEFORE INSERT ON anime_tags WHEN NEW.animeId = 1001 BEGIN SELECT RAISE(ABORT, 'fail'); END")
+            val failure = runCatching { repository.updateTagsForAnimes(ids, setOf(tag), false) }.exceptionOrNull()
+            assertNotNull(failure)
+            assertTrue(dao.getAnimeTags().isEmpty())
+            sql.execSQL("DROP TRIGGER fail_last")
+            repository.updateTagsForAnimes(ids, setOf(tag), false)
+            assertEquals(ids, dao.getAnimeTags().map { it.animeId }.toSet())
+            repository.updateTagsForAnimes(ids, setOf(tag), true)
+            assertTrue(dao.getAnimeTags().isEmpty())
+        } finally { db.close() }
+    }
+
     @Test fun addsAndRemovesSeveralTagsWithoutReplacingOtherLinksOrRecords() = runBlocking {
         val db = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), AniMeowDatabase::class.java).allowMainThreadQueries().build()
         try {

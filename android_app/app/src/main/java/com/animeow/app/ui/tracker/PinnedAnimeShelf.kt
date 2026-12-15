@@ -52,6 +52,8 @@ internal fun PinnedAnimeShelf(animes: List<AnimeEntity>, onOpen: (Long) -> Unit,
             if (showPinBadges) AppIcon(AppIcons.Pin, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
             Text("置顶作品 · ${animes.size}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
         }
+        Text("当前筛选内 · " + animes.map { it.status }.distinct().joinToString("、"),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             items(animes, key = AnimeEntity::id) { anime ->
                 AppSurfaceCard(

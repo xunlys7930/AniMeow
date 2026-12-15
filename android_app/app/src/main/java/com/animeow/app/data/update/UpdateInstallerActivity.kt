@@ -1,6 +1,10 @@
 package com.animeow.app.data.update
 
 import android.os.Bundle
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -39,7 +43,18 @@ class UpdateInstallerActivity : ComponentActivity() {
     }
 
     private fun continueInstallation() {
-        when (val preparation = updateService.prepareInstaller(downloadId)) {
+        Toast.makeText(this, "正在校验安装包版本与签名", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val preparation = withContext(Dispatchers.IO) {
+                runCatching { updateService.prepareInstaller(downloadId) }
+                    .getOrElse { UpdateInstallerPreparation.Unavailable("安装包校验失败，请重新下载") }
+            }
+            if (!isFinishing && !isDestroyed) handlePreparation(preparation)
+        }
+    }
+
+    private fun handlePreparation(preparation: UpdateInstallerPreparation) {
+        when (preparation) {
             is UpdateInstallerPreparation.Ready -> runCatching {
                 installerLauncher.launch(preparation.intent)
             }.onFailure { finishWithMessage(it.message ?: "系统安装器无法打开") }

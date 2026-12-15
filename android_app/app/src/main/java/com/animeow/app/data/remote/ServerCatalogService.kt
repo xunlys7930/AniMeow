@@ -294,34 +294,38 @@ internal class ServerCatalogService(
     }
 
     private fun JSONObject.toRemoteAnime(): RemoteAnime? {
-        val databaseId = optLong("id", -1).takeIf { it > 0 }?.toString() ?: return null
+        val databaseId = optLong("id", -1).takeIf { it > 0 }?.toString()
+        // Live Bangumi search hits may not have a catalog row yet.
+        val sourceId = optLong("api_id", -1).takeIf { it > 0 }?.toString()
+        val resultId = databaseId ?: sourceId?.takeIf {
+            optString("source") == "bangumi" && optString("subject_type") == "live_action"
+        } ?: return null
         val titles = localizedStrings("titles")
         val summaries = localizedStrings("summaries")
         val title = titles[titles.preferredLanguage()] ?: cleanString("name_cn")
             ?: cleanString("name") ?: cleanString("name_original")
             ?: return null
         val originSource = optString("source").takeIf(String::isNotBlank) ?: "server"
-        val originId = opt("api_id")?.toString()?.takeIf(String::isNotBlank) ?: databaseId
+        val originId = cleanString("api_id") ?: resultId
         val totalEpisodes = optInt("total_eps", optInt("eps", 0)).takeIf { it > 0 }
         return RemoteAnime(
-            source = RemoteCatalogSource.SERVER,
-            id = databaseId,
+            source = if (databaseId == null) RemoteCatalogSource.BANGUMI else RemoteCatalogSource.SERVER,
+            id = resultId,
             title = title,
-            originalTitle = optString("name_original").takeIf(String::isNotBlank)?.takeUnless { it == title },
+            originalTitle = cleanString("name_original")?.takeUnless { it == title },
             coverUrl = optJSONObject("cover_urls")?.optString("proxy")?.takeIf { it.isNotBlank() && it != "null" }
-                ?: optString("cover_url").takeIf(String::isNotBlank)?.replace("/api/catalog/proxy/image", "/api/catalog/images")
-                ?: optString("image").takeIf(String::isNotBlank),
+                ?: cleanString("cover_url")?.replace("/api/catalog/proxy/image", "/api/catalog/images")
+                ?: cleanString("image"),
             summary = summaries[summaries.preferredLanguage()] ?: cleanString("summary"),
             score = optDouble("score", 0.0).takeIf { it > 0.0 },
             ratingCount = optInt("rating_count", -1).takeIf { !isNull("rating_count") && it >= 0 },
             sourceRank = optInt("source_rank", 0).takeIf { it > 0 },
             popularity = optInt("source_popularity", -1).takeIf { !isNull("source_popularity") && it >= 0 },
             episodes = totalEpisodes,
-            airDate = optString("air_date").takeIf(String::isNotBlank),
-            studio = optString("studio").takeIf(String::isNotBlank),
-            tags = optString("tags").split(Regex("[,，/、]")).map(String::trim).filter(String::isNotBlank),
-            format = optString("format").takeIf(String::isNotBlank)
-                ?: optString("eps_breakdown").takeIf(String::isNotBlank),
+            airDate = cleanString("air_date"),
+            studio = cleanString("studio"),
+            tags = cleanString("tags").orEmpty().split(Regex("[,，/、]")).map(String::trim).filter(String::isNotBlank),
+            format = cleanString("format") ?: cleanString("eps_breakdown"),
             siteUrl = when (originSource.lowercase(java.util.Locale.ROOT)) {
                 "bangumi" -> "https://bgm.tv/subject/$originId"
                 "anilist" -> "https://anilist.co/anime/$originId"

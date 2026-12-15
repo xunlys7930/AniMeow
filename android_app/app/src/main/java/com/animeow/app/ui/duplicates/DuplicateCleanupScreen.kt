@@ -6,6 +6,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -61,6 +62,8 @@ import coil.compose.AsyncImage
 import com.animeow.app.data.local.AnimeEntity
 import com.animeow.app.data.local.animeRatingSummary
 import com.animeow.app.data.local.allTitles
+import com.animeow.app.data.mergeAnimeMetadata
+import com.animeow.app.ui.screens.subjectTypeLabel
 import com.animeow.app.data.local.normalizeSubjectType
 import com.animeow.app.ui.components.motionAnimateContentSize
 import com.animeow.app.ui.components.motionFadeIn
@@ -75,25 +78,44 @@ fun DuplicateCleanupScreen(
     val groups by viewModel.groups.collectAsStateWithLifecycle()
     val animes by viewModel.animes.collectAsStateWithLifecycle()
     val mergingGroupKey by viewModel.mergingGroupKey.collectAsStateWithLifecycle()
+    val snackbar = remember { SnackbarHostState() }
+    LaunchedEffect(viewModel) {
+        viewModel.messages.collect { message -> snackbar.showSnackbar(message) }
+    }
+    DuplicateCleanupContent(animes, groups, mergingGroupKey, snackbar, onBack, viewModel::merge)
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+internal fun DuplicateCleanupContent(
+    animes: List<AnimeEntity>,
+    groups: List<DuplicateAnimeGroup>,
+    mergingGroupKey: String?,
+    snackbar: SnackbarHostState,
+    onBack: () -> Unit,
+    onMerge: (DuplicateAnimeGroup, Long) -> Unit,
+) {
     val keepSelections = remember { mutableStateMapOf<String, Long>() }
     var pendingMerge by remember { mutableStateOf<DuplicateAnimeGroup?>(null) }
     var manual by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var selectedIds by rememberSaveable { mutableStateOf(emptyList<Long>()) }
     val selectedItems = animes.filter { it.id in selectedIds }
-    val manualGroup = selectedItems.takeIf { it.size >= 2 }?.let {
+    val mixedTypes = selectedItems.map { normalizeSubjectType(it.subjectType) }.distinct().size > 1
+    val manualGroup = selectedItems.takeIf { it.size >= 2 && !mixedTypes }?.let {
         DuplicateAnimeGroup("manual|${it.map(AnimeEntity::id).sorted().joinToString(",")}", "选择要保留的记录", normalizeSubjectType(it.first().subjectType), it)
     }
-    val snackbar = remember { SnackbarHostState() }
     val contentEnter = motionFadeIn(220)
     val contentExit = motionFadeOut(160)
     val busy = mergingGroupKey != null
 
-    LaunchedEffect(viewModel) {
-        viewModel.messages.collect { message -> snackbar.showSnackbar(message) }
-    }
     LaunchedEffect(animes, pendingMerge?.key) {
-        if (pendingMerge?.items?.any { item -> animes.none { it.id == item.id } } == true) pendingMerge = null
+        val pending = pendingMerge ?: return@LaunchedEffect
+        val latest = animes.associateBy { it.id }
+        if (pending.items.any { latest[it.id] != it }) {
+            pendingMerge = null
+            if (!busy) snackbar.showSnackbar("所选记录发生变化，请重新核对合并预览")
+        }
     }
 
     Scaffold(
@@ -115,7 +137,7 @@ fun DuplicateCleanupScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                Text("同一作品的中文、日文或英文条目可以手动合并。请先核对季度和版本，动画与书籍分开处理。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("同一作品的中文、日文或英文条目可以手动合并。请先核对季度和版本，仅可合并相同类型。推荐保留资料更完整、已有评分或进度较高的记录。", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilledTonalButton(onClick = { manual = !manual }, enabled = !busy) {
                         Icon(if (manual) AppIcons.Search else AppIcons.Merge, null)
@@ -128,6 +150,9 @@ fun DuplicateCleanupScreen(
                 item {
                     OutlinedTextField(value = query, onValueChange = { query = it }, label = { Text("搜索标题或原名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Text("已选 ${selectedItems.size} 项 · 至少选择两项", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 8.dp))
+                }
+                if (mixedTypes) item {
+                    Text("所选作品类型已变化，请清空选择后重新选择同类型作品", color = MaterialTheme.colorScheme.error)
                 }
                 manualGroup?.let { group ->
                     item(key = "manual_preview") {
@@ -154,7 +179,7 @@ fun DuplicateCleanupScreen(
                         Column(Modifier.weight(1f)) {
                             Text(anime.title, fontWeight = FontWeight.SemiBold)
                             anime.originalTitle?.takeIf { it.isNotBlank() && it != anime.title }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                            Text("${if (normalizeSubjectType(anime.subjectType) == "book") "书籍" else "动画"} · ${anime.airDate ?: "日期未记录"} · ${anime.totalEpisodes.takeIf { it > 0 } ?: "?"} 集", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("${subjectTypeLabel(anime.subjectType)} · ${anime.airDate ?: "日期未记录"} · ${anime.totalEpisodes.takeIf { it > 0 } ?: "?"} 集", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Checkbox(selected, onCheckedChange = null, enabled = !busy)
                     }
@@ -175,21 +200,24 @@ fun DuplicateCleanupScreen(
     pendingMerge?.let { group ->
         val keepId = keepSelections[group.key] ?: group.recommendedKeepId
         val keep = group.items.first { it.id == keepId }
+        val result = mergeAnimeMetadata(keep, group.items.filter { it.id != keepId }.sortedBy { it.id })
         AlertDialog(
             onDismissRequest = { if (!busy) pendingMerge = null },
             title = { Text("合并这 ${group.items.size} 条记录？") },
             text = {
                 Text(
-                    "将保留《${keep.title}》的名称和已有评分，进度取较大值，补全日期并保留置顶。\n\n" +
+                    "保留 #$keepId · ${result.status} · 进度 ${result.watchedEpisodes}/${result.totalEpisodes.takeIf { it > 0 } ?: "?"} · 评分 ${animeRatingSummary(result).ifBlank { "未评" }} · 系列 ${result.seriesId ?: "无"}\n\n" +
+                        "将保留《${keep.title}》的名称和已有评分，进度取较大值，补全日期并保留置顶。\n\n" +
                         "合并标签、观看记录、角色与角色组关联，不同评价一并保存；其他语言标题和来源关联也会保留。\n\n" +
-                        "其余 ${group.items.size - 1} 项移入回收站，可随时单独恢复。",
+                        (if (keep.subjectType == "book") "阅读位置和书签只在同一文件间合并，开源阅读进度按同一书源链接合并。不同文件或链接的记录保留在原条目中，清空回收站前请先核对。\n\n" else "") +
+                        "其余 ${group.items.size - 1} 项移入回收站，恢复原条目不会撤销保留项的合并结果。",
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                 )
             },
             confirmButton = {
                 FilledTonalButton(
                     onClick = {
-                        viewModel.merge(group, keepId)
+                        onMerge(group, keepId)
                     },
                     enabled = !busy,
                 ) {
@@ -229,7 +257,7 @@ private fun DuplicateGroupCard(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(group.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Text(
-                        "${if (group.subjectType == "book") "书籍" else "动画"} · ${group.items.size} 条记录",
+                        "${subjectTypeLabel(group.subjectType)} · ${group.items.size} 条记录",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -243,6 +271,16 @@ private fun DuplicateGroupCard(
                     }
                 }
             }
+            val keep = group.items.first { it.id == selectedId }
+            val result = remember(group.items, selectedId) {
+                mergeAnimeMetadata(keep, group.items.filter { it.id != selectedId }.sortedBy { it.id })
+            }
+            Text(
+                "将保留《${keep.title}》 #$selectedId · 进度 ${result.watchedEpisodes}/${result.totalEpisodes.takeIf { it > 0 } ?: "?"}" +
+                    " · 评分 ${animeRatingSummary(result).ifBlank { "未评" }} · 系列 ${result.seriesId ?: "无"}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
             group.items.forEach { anime ->
                 DuplicateItemRow(
                     anime = anime,
@@ -273,7 +311,7 @@ private fun DuplicateItemRow(
                 if (selected) MaterialTheme.colorScheme.secondaryContainer
                 else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
             )
-            .clickable(enabled = enabled, role = Role.RadioButton, onClick = onClick)
+            .selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -295,6 +333,12 @@ private fun DuplicateItemRow(
         }
         Column(modifier = Modifier.weight(1f)) {
             Text(anime.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
+            Text(
+                listOfNotNull(subjectTypeLabel(anime.subjectType), anime.airDate?.take(4) ?: "年份未知",
+                    anime.externalId?.let { "${anime.externalSource ?: "来源"} #$it" } ?: "未绑定来源",
+                    anime.seriesId?.let { "系列 #$it" }).joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall,
+            )
             Text(
                 "#${anime.id} · ${anime.status} · ${anime.watchedEpisodes}/${anime.totalEpisodes.takeIf { it > 0 } ?: "?"}" +
                     ratingSummary.takeIf(String::isNotBlank)?.let { " · $it" }.orEmpty(),

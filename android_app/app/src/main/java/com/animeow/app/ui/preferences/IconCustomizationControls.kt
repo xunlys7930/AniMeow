@@ -140,7 +140,7 @@ internal fun IconCustomizationControls(
             Switch(checked = settings.animated, onCheckedChange = null)
         }
         if (settings.animated && (LocalMotionLevel.current != MotionLevel.FULL || !LocalIconSystemAnimationsEnabled.current)) {
-            Text("当前遵循精简动效或系统动画设置，以静态图标显示。",
+            Text("当前遵循弱化动效或系统动画设置，以静态图标显示。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         IconMotionSamples(settings.animated)

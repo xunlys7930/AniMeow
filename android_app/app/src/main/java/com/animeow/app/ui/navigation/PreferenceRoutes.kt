@@ -13,15 +13,33 @@ import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavHostController
 import com.animeow.app.ui.navigation.appComposable as composable
 
-internal fun NavGraphBuilder.preferenceRoutes(navController: NavHostController) {
+internal fun NavGraphBuilder.preferenceRoutes(navController: NavHostController, onVisual: () -> Unit = {}) {
     composable(BANGUMI_IMPORT_ROUTE) {
-        BangumiImportScreen(onBack = navController::navigateUp, onMerge = { navController.navigate(BANGUMI_UPLOAD_ROUTE) })
+        BangumiImportScreen(
+            onBack = navController::navigateUp,
+            onMerge = { navController.navigate(BANGUMI_UPLOAD_ROUTE) },
+            onAddMissing = { navController.navigate(BANGUMI_ADD_ROUTE) },
+        )
+    }
+    composable(
+        "$BANGUMI_ADD_ROUTE?kind={kind}",
+        arguments = listOf(navArgument("kind") { type = NavType.StringType; defaultValue = "" }),
+    ) { entry ->
+        BangumiUploadScreen(
+            onBack = navController::navigateUp,
+            onCloudAccountRequested = { navController.navigate(CLOUD_ACCOUNT_ROUTE) },
+            startWithMissing = true,
+            initialKind = entry.arguments?.getString("kind").orEmpty(),
+        )
     }
     composable(BANGUMI_UPLOAD_ROUTE) {
         BangumiUploadScreen(
             onBack = navController::navigateUp,
             onCloudAccountRequested = { navController.navigate(CLOUD_ACCOUNT_ROUTE) },
         )
+    }
+    composable(FOLLOW_LIST_ROUTE) {
+        com.animeow.app.ui.importer.FollowListScreen(navController::navigateUp, { navController.navigate("anime/$it") })
     }
     composable(SPREADSHEET_TRANSFER_ROUTE) {
         SpreadsheetTransferScreen(onBack = navController::navigateUp)
@@ -34,9 +52,10 @@ internal fun NavGraphBuilder.preferenceRoutes(navController: NavHostController) 
         arguments = listOf(
             navArgument("query") { type = NavType.StringType; defaultValue = "" },
             navArgument("bookId") { type = NavType.LongType; defaultValue = 0L },
+            navArgument("downloads") { type = NavType.BoolType; defaultValue = false },
         ),
-    ) {
-        NoveliaScreen(onBack = navController::navigateUp)
+    ) { entry ->
+        NoveliaScreen(onBack = navController::navigateUp, openDownloads = entry.arguments?.getBoolean("downloads") == true)
     }
     composable(
         route = CUSTOMIZATION_ROUTE_PATTERN,
@@ -52,6 +71,7 @@ internal fun NavGraphBuilder.preferenceRoutes(navController: NavHostController) 
         ),
     ) { entry ->
         CustomizationScreen(
+            onVisual = onVisual,
             onBack = navController::navigateUp,
             onCloudAccountRequested = { navController.navigate(CLOUD_ACCOUNT_ROUTE) },
             onBrandingRequested = { navController.navigate(BRANDING_ROUTE) },

@@ -10,7 +10,7 @@ import { useDraggablePanel, useFloatingLayer } from '../utils/floatingLayer'
 
 const labels: Record<WorkExternalSource, string> = { bangumi: 'Bangumi', vndb: 'VNDB', dlsite: 'DLsite' }
 const sourcesByKind: Record<CuratorItem['kind'], WorkExternalSource[]> = {
-  anime: ['bangumi'], book: ['bangumi'], game: ['bangumi', 'vndb'], audio: ['dlsite', 'bangumi'],
+  anime: ['bangumi'], book: ['bangumi'], live_action: ['bangumi'], game: ['bangumi', 'vndb'], audio: ['dlsite', 'bangumi'],
 }
 const fieldOptions: [ExternalMetadataField, string][] = [
   ['cover_url', '封面'], ['original_title', '原名'], ['release_date', '日期'], ['studio', '制作方'],
@@ -257,7 +257,7 @@ export function WorkExternalBindingModal({ item, initialSource, onClose, onSave 
             <input type="radio" name="binding-mode" checked={mode === value} onChange={() => setMode(value)} /> {label}
           </label>)}
           {mode === 'overwrite_selected' && <div className="external-binding-actions">
-            {fieldOptions.filter(([field]) => field !== 'total_episodes' || item.kind === 'anime' || item.kind === 'book')
+            {fieldOptions.filter(([field]) => field !== 'total_episodes' || item.kind === 'anime' || item.kind === 'book' || item.kind === 'live_action')
               .filter(([field]) => field !== 'synopsis' || item.kind !== 'audio').map(([field, label]) => <label key={field}>
                 <input type="checkbox" checked={fields.includes(field)} onChange={(event) => setFields((current) =>
                   event.target.checked ? [...current, field] : current.filter((entry) => entry !== field))} /> {label}

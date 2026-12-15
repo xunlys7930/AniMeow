@@ -1,3 +1,4 @@
+import { LayoutEditor } from '../layout/LayoutEditor'
 import { MiniPlaybackWindow } from './MiniPlaybackWindow'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
@@ -470,7 +471,7 @@ function StandardPopoutWindowHost({ route }: PopoutWindowHostProps) {
           : '检索与多源入库'
 
   return (
-    <div
+    <div className="studio-popup-root"
       style={{
         width: '100vw',
         height: '100vh',
@@ -550,7 +551,7 @@ function StandardPopoutWindowHost({ route }: PopoutWindowHostProps) {
           )}
           {route.kind === 'command-palette' && (
             <span className="badge badge-accent mono" style={{ flexShrink: 0 }}>
-              Ctrl+K
+              <LayoutEditor page="search" view="results" category="all"/> Ctrl+K
             </span>
           )}
           {route.kind === 'quick-capture' && (
@@ -704,6 +705,7 @@ function StandardPopoutWindowHost({ route }: PopoutWindowHostProps) {
             open
             standalone
             initialTab={activePaletteTab}
+            onCommand={name=>{void studioApi.showMainWindow().then(()=>emitPopoutSync({domain:'popout-params',deskCommand:name})).then(closeSelfWindow).catch(e=>window.alert(String(e)))}}
             items={items}
             onClose={closeSelfWindow}
             onSelectLocalItem={(item) => {
@@ -752,7 +754,7 @@ function StandardPopoutWindowHost({ route }: PopoutWindowHostProps) {
               showToast(`已在主窗口执行：${cmd.label}`)
             }}
             onOpenWork={(kind, id) => {
-              if (kind === 'anime' || kind === 'book' || kind === 'game' || kind === 'audio') {
+              if (kind === 'anime' || kind === 'book' || kind === 'live_action' || kind === 'game' || kind === 'audio') {
                 void studioApi
                   .showMainWindow()
                   .then(() => emitPopoutSync({ domain: 'items', selectWork: { kind, id } }))

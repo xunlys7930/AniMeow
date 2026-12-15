@@ -9,6 +9,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GlobalSearchTest {
+    @Test fun filmScopeRequestsOnlyFilmsAndAllStillIncludesBooksAndAnimation() {
+        val scope = GlobalSearchScope.fromStorage("live_action")
+        assertTrue(shouldSearchOnline(scope, "小森林"))
+        assertEquals(setOf("live_action"), scope.onlineTypes)
+        assertEquals(setOf("anime", "book", "live_action"), GlobalSearchScope.ALL.onlineTypes)
+        assertTrue(GlobalSearchScope.LOCAL.onlineTypes.isEmpty())
+    }
+
     @Test
     fun relatedWorksDoNotRepeatVisibleResultsOrOtherSeriesSuggestions() {
         val first = AnimeEntity(id = 1, title = "旅人 第一季", seriesId = 9)

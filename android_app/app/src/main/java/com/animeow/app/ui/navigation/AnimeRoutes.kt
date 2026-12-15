@@ -4,8 +4,6 @@ import androidx.navigation.NavType
 import androidx.navigation.navArgument
 import com.animeow.app.ui.anime.AnimeDetailScreen
 import com.animeow.app.ui.anime.AnimeEditorScreen
-import com.animeow.app.ui.legacy.LegacyAnimeDetailScreen
-import com.animeow.app.ui.legacy.LegacyAnimeEditorScreen
 import com.animeow.app.ui.theme.AppearanceSettings
 import com.animeow.app.ui.theme.DetailCardStyle
 import com.animeow.app.ui.theme.DetailModule
@@ -18,13 +16,24 @@ import com.animeow.app.ui.navigation.appComposable as composable
 internal fun NavGraphBuilder.animeRoutes(
     navController: NavHostController,
     settings: AppearanceSettings,
-    legacyMode: Boolean,
     returnToPlaybackHistory: Boolean,
     onDetailModuleOrderChanged: (List<DetailModule>) -> Unit,
     onHiddenDetailModulesChanged: (Set<DetailModule>) -> Unit,
     onDetailCardStyleSelected: (DetailCardStyle) -> Unit,
     onCollectionReset: () -> Unit,
 ) {
+    composable(
+        route = WORK_RECORDS_PATTERN,
+        arguments = workRecordsArguments,
+    ) { entry ->
+        com.animeow.app.ui.anime.WorkRecordsScreen(
+            entry.arguments?.getLong("work") ?: 0L, entry.arguments?.getInt("episode") ?: 0, settings,
+            onBack = navController::navigateUp,
+            onWork = { navController.navigate(workRecordsRoute(it)) },
+            onDate = { date, event -> navController.navigate(calendarWatchDateRoute(date, event)) },
+            initialEventId = entry.arguments?.getString(WATCH_EVENT_ARG),
+        )
+    }
     composable(
         route = DETAIL_ROUTE,
         arguments = listOf(
@@ -42,51 +51,32 @@ internal fun NavGraphBuilder.animeRoutes(
         }
         val leaveDetail: () -> Unit = { finishOrNavigateUp() }
         androidx.activity.compose.BackHandler(enabled = returnToPlaybackHistory) { finishOrNavigateUp() }
-        if (legacyMode) {
-            LegacyAnimeDetailScreen(
-                onBack = leaveDetail,
-                onEdit = { animeId -> navController.navigate("anime/edit?animeId=$animeId") },
-                onEditEpisodes = { animeId -> navController.navigate("anime/$animeId/episodes") },
-                settings = settings,
-                onDetailModuleOrderChanged = onDetailModuleOrderChanged,
-                onHiddenDetailModulesChanged = onHiddenDetailModulesChanged,
-                onDetailCardStyleSelected = onDetailCardStyleSelected,
-                onManageCharacters = { navController.navigate(CHARACTERS_ROUTE) },
-                onAnimeOpen = {
-                    sharedTransitionState?.clearOrigin(it)
-                    navController.navigate("anime/$it")
-                },
-                onSeriesOpen = { navController.navigate("series/$it") },
-                onTagOpen = { navController.navigate("tags/$it") },
-                onCharacterOpen = { characterId -> navController.navigate("$CHARACTERS_ROUTE?characterId=$characterId") },
-                onOpenLegadoSync = { navController.navigate(LEGADO_SYNC_ROUTE) },
-                onOpenNovelia = { title -> navController.navigate(noveliaRoute(title, detailId)) },
-                onOpenWatchDate = { date -> navController.navigate(calendarWatchDateRoute(date)) },
-                onAskAgent = { kind, animeId -> navController.navigate(agentChatRoute(kind, animeId)) },
-            )
-        } else {
-            AnimeDetailScreen(
-                onBack = leaveDetail,
-                onEdit = { animeId -> navController.navigate("anime/edit?animeId=$animeId") },
-                onEditEpisodes = { animeId -> navController.navigate("anime/$animeId/episodes") },
-                settings = settings,
-                onDetailModuleOrderChanged = onDetailModuleOrderChanged,
-                onHiddenDetailModulesChanged = onHiddenDetailModulesChanged,
-                onDetailCardStyleSelected = onDetailCardStyleSelected,
-                onManageCharacters = { navController.navigate(CHARACTERS_ROUTE) },
-                onAnimeOpen = {
-                    sharedTransitionState?.clearOrigin(it)
-                    navController.navigate("anime/$it")
-                },
-                onSeriesOpen = { navController.navigate("series/$it") },
-                onTagOpen = { navController.navigate("tags/$it") },
-                  onCharacterOpen = { characterId -> navController.navigate("$CHARACTERS_ROUTE?characterId=$characterId") },
-                onOpenLegadoSync = { navController.navigate(LEGADO_SYNC_ROUTE) },
-                onOpenNovelia = { title -> navController.navigate(noveliaRoute(title, detailId)) },
-                onOpenWatchDate = { date -> navController.navigate(calendarWatchDateRoute(date)) },
-                onAskAgent = { kind, animeId -> navController.navigate(agentChatRoute(kind, animeId)) },
-            )
-        }
+        AnimeDetailScreen(
+            onBack = leaveDetail,
+            onEdit = { animeId -> navController.navigate("anime/edit?animeId=$animeId") },
+            onEditEpisodes = { animeId -> navController.navigate("anime/$animeId/episodes") },
+            settings = settings,
+            onDetailModuleOrderChanged = onDetailModuleOrderChanged,
+            onHiddenDetailModulesChanged = onHiddenDetailModulesChanged,
+            onDetailCardStyleSelected = onDetailCardStyleSelected,
+            onManageCharacters = { navController.navigate(CHARACTERS_ROUTE) },
+            onManageStatuses = { navController.navigate(LIBRARY_MANAGEMENT_ROUTE) },
+            onRecords = { navController.navigate(workRecordsRoute(detailId)) },
+            onAnimeOpen = {
+                sharedTransitionState?.clearOrigin(it)
+                navController.navigate("anime/$it")
+            },
+            onSeriesOpen = {
+                sharedTransitionState?.clearSeriesOrigin(it)
+                navController.navigate("series/$it")
+            },
+            onTagOpen = { navController.navigate("tags/$it") },
+              onCharacterOpen = { characterId -> navController.navigate("$CHARACTERS_ROUTE?characterId=$characterId") },
+            onOpenLegadoSync = { navController.navigate(LEGADO_SYNC_ROUTE) },
+            onOpenNovelia = { title -> navController.navigate(noveliaRoute(title, detailId)) },
+            onOpenWatchDate = { date -> navController.navigate(calendarWatchDateRoute(date)) },
+            onAskAgent = { kind, animeId -> navController.navigate(agentChatRoute(kind, animeId)) },
+        )
     }
     composable(
         route = EPISODES_ROUTE_PATTERN,
@@ -99,6 +89,7 @@ internal fun NavGraphBuilder.animeRoutes(
             onBack = navController::navigateUp,
             settings = settings,
             onOpenWatchDate = { date -> navController.navigate(calendarWatchDateRoute(date)) },
+            onRecords = { id, episode -> navController.navigate(workRecordsRoute(id, episode)) },
             initialEpisode = entry.arguments?.getInt("episode")?.takeIf { it > 0 },
         )
     }
@@ -128,18 +119,10 @@ internal fun NavGraphBuilder.animeRoutes(
                 launchSingleTop = true
             }
         }
-        if (legacyMode) {
-            LegacyAnimeEditorScreen(
-                onBack = navController::navigateUp,
-                onSaved = onSaved,
-                onBatchSaved = onBatchSaved,
-            )
-        } else {
-            AnimeEditorScreen(
-                onBack = navController::navigateUp,
-                onSaved = onSaved,
-                onBatchSaved = onBatchSaved,
-            )
-        }
+        AnimeEditorScreen(
+            onBack = navController::navigateUp,
+            onSaved = onSaved,
+            onBatchSaved = onBatchSaved,
+        )
     }
 }

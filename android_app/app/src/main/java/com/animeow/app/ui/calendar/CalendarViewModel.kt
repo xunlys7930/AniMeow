@@ -9,6 +9,8 @@ import com.animeow.app.data.hasActiveBroadcast
 import com.animeow.app.data.matchBroadcastAnime
 import com.animeow.app.data.local.AnimeEntity
 import com.animeow.app.data.local.WatchRecordEntity
+import com.animeow.app.data.local.RewatchEvent
+import com.animeow.app.data.local.watchRounds
 import com.animeow.app.data.local.isBookSubjectType
 import com.animeow.app.data.local.normalizeSubjectType
 import com.animeow.app.data.preferences.CalendarContentDensity
@@ -26,12 +28,16 @@ import com.animeow.app.util.userSafeErrorMessage
 import java.time.LocalDate
 import java.time.MonthDay
 import java.time.YearMonth
+import java.time.ZoneId
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.Dispatchers
@@ -79,6 +85,7 @@ data class CalendarEvent(
     val coverUrl: String? = null,
     val watchRecordId: Long? = null,
     val editableRecord: WatchRecordEntity? = null,
+    val watchEpisode: Int? = null,
 )
 
 data class CalendarRepairState(
@@ -87,29 +94,46 @@ data class CalendarRepairState(
     val isError: Boolean = false,
 )
 
-data class CalendarUiState(
-    val mode: CalendarMode = CalendarMode.MONTH,
-    val visibleMonth: YearMonth = YearMonth.now(),
-    val selectedDate: LocalDate = LocalDate.now(),
-    val events: List<CalendarEvent> = emptyList(),
-    val missingDateItems: List<MissingDateItem> = emptyList(),
-    val displaySettings: CalendarDisplaySettings = CalendarDisplaySettings(),
-    val repairState: CalendarRepairState = CalendarRepairState(),
+// This snapshot is shared when only the selected day, view mode or repair progress changes.
+class CalendarEventIndex(
+    events: List<CalendarEvent>,
     val libraryAnimes: List<AnimeEntity> = emptyList(),
 ) {
     val followingAnimes: List<AnimeEntity> = libraryAnimes.filter {
         it.broadcastDay in 1..7 && normalizeSubjectType(it.subjectType) == "anime"
     }.sortedWith(compareBy<AnimeEntity> { it.broadcastDay }.thenBy { it.title })
     val hasReminders: Boolean = libraryAnimes.any { it.reminderDay in 1..7 && !it.reminderTime.isNullOrBlank() }
-    val selectedEvents: List<CalendarEvent> = events.filter { it.date == selectedDate }
-    val eventsByDate: Map<LocalDate, List<CalendarEvent>> = events.groupBy(CalendarEvent::date)
-    val monthEvents: List<CalendarEvent> = events.filter { YearMonth.from(it.date) == visibleMonth }
-    val historyEvents: List<CalendarEvent> = events.filter { event ->
-        event.type != CalendarEventType.REMINDER &&
-            event.type != CalendarEventType.BROADCAST &&
-            event.date.year != selectedDate.year &&
-            MonthDay.from(event.date) == MonthDay.from(selectedDate)
-    }.sortedByDescending(CalendarEvent::date)
+    val eventsByDate = events.groupBy(CalendarEvent::date)
+    val history = events.asSequence()
+        .filterNot { it.type == CalendarEventType.REMINDER || it.type == CalendarEventType.BROADCAST }
+        .groupBy { MonthDay.from(it.date) }
+        .mapValues { (_, rows) -> rows.sortedByDescending(CalendarEvent::date) }
+
+    fun agenda(month: YearMonth) = (1..month.lengthOfMonth()).mapNotNull { day ->
+        val date = month.atDay(day)
+        eventsByDate[date]?.let { date to it }
+    }.toMap()
+}
+
+data class CalendarUiState(
+    val mode: CalendarMode = CalendarMode.MONTH,
+    val visibleMonth: YearMonth = YearMonth.now(),
+    val selectedDate: LocalDate = LocalDate.now(),
+    val index: CalendarEventIndex = CalendarEventIndex(emptyList()),
+    val missingDateItems: List<MissingDateItem> = emptyList(),
+    val displaySettings: CalendarDisplaySettings = CalendarDisplaySettings(),
+    val repairState: CalendarRepairState = CalendarRepairState(),
+    val focusRequested: Boolean = false,
+    val focusedRecord: CalendarEvent? = null,
+    val today: LocalDate = LocalDate.now(),
+) {
+    val libraryAnimes get() = index.libraryAnimes
+    val followingAnimes get() = index.followingAnimes
+    val hasReminders get() = index.hasReminders
+    val eventsByDate get() = index.eventsByDate
+    val selectedEvents: List<CalendarEvent> = eventsByDate[selectedDate].orEmpty()
+    val historyEvents = index.history[MonthDay.from(selectedDate)].orEmpty()
+        .filterNot { it.date.year == selectedDate.year }
     val hiddenEventTypeCount: Int = CalendarEventType.entries.count {
         it.storageKey !in displaySettings.enabledEventTypes
     }
@@ -127,9 +151,25 @@ data class BroadcastImportState(
 
 private data class CalendarSourceSnapshot(
     val animes: List<AnimeEntity>,
-    val records: List<WatchRecordEntity>,
-    val settings: CalendarDisplaySettings,
+    val month: YearMonth,
+    val zone: ZoneId,
+    val events: List<CalendarEvent>,
+    val missing: List<MissingDateItem>,
 )
+
+internal data class CalendarSelection(
+    val clock: LocalCalendarDay = LocalCalendarDay(),
+    val day: LocalDate = clock.today,
+    val eventId: String? = null,
+    val followsToday: Boolean = true,
+) {
+    fun withClock(value: LocalCalendarDay) = copy(clock = value, day = if (followsToday) value.today else day)
+    fun select(date: LocalDate, id: String? = null) = copy(day = date, eventId = id, followsToday = false)
+}
+
+internal fun List<CalendarEvent>.watchTarget(id: String?, date: LocalDate): CalendarEvent? =
+    if (id == null) null else firstOrNull { it.id == id && it.date == date && it.watchEpisode != null }
+
 
 class CalendarViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as AniMeowApplication
@@ -138,8 +178,8 @@ class CalendarViewModel(application: Application) : AndroidViewModel(application
     private val preferences = CalendarPreferences(application)
     private val settingsMutex = Mutex()
     private val mode = MutableStateFlow(CalendarMode.MONTH)
-    private val visibleMonth = MutableStateFlow(YearMonth.now())
-    private val selectedDate = MutableStateFlow(LocalDate.now())
+    private val selection = MutableStateFlow(CalendarSelection())
+    private var initialDateApplied = false
     private val repairState = MutableStateFlow(CalendarRepairState())
     private val _broadcastState = MutableStateFlow(BroadcastImportState())
     val broadcastState = _broadcastState.asStateFlow()
@@ -147,31 +187,35 @@ class CalendarViewModel(application: Application) : AndroidViewModel(application
     private val source = combine(
         repository.observeAnimes(),
         repository.observeWatchRecords(),
-        preferences.settings,
-    ) { animes, records, settings ->
-        CalendarSourceSnapshot(animes, records, settings)
+        app.database.libraryDao().observeAllRewatch(),
+        selection.map { YearMonth.from(it.day) to it.clock.zone }.distinctUntilChanged(),
+    ) { animes, records, rewatch, (month, zone) ->
+        // Build the full history only on a data or month change, not on every selected day.
+        CalendarSourceSnapshot(animes, month, zone, buildCalendarEvents(animes, records, month, rewatch, zone), buildMissingDateItems(animes))
+    }
+
+    private val indexed = combine(source, preferences.settings) { snapshot, settings ->
+        val visible = snapshot.events.filter { it.type.storageKey in settings.enabledEventTypes }
+        Triple(snapshot, settings, CalendarEventIndex(visible, snapshot.animes))
     }
 
     val state: StateFlow<CalendarUiState> = combine(
-        source,
-        mode,
-        visibleMonth,
-        selectedDate,
-        repairState,
-    ) { source, currentMode, month, selected, currentRepairState ->
-        val events = buildCalendarEvents(source.animes, source.records, month)
-            .filter { it.type.storageKey in source.settings.enabledEventTypes }
+        indexed, mode, selection, repairState,
+    ) { (source, settings, index), currentMode, selected, currentRepairState ->
+        if (source.month != YearMonth.from(selected.day) || source.zone != selected.clock.zone) return@combine null
         CalendarUiState(
             mode = currentMode,
-            visibleMonth = month,
-            selectedDate = selected,
-            events = events,
-            missingDateItems = buildMissingDateItems(source.animes),
-            displaySettings = source.settings,
+            visibleMonth = source.month,
+            selectedDate = selected.day,
+            today = selected.clock.today,
+            index = index,
+            missingDateItems = source.missing,
+            displaySettings = settings,
             repairState = currentRepairState,
-            libraryAnimes = source.animes,
+            focusRequested = selected.eventId != null,
+            focusedRecord = source.events.watchTarget(selected.eventId, selected.day),
         )
-    }.flowOn(Dispatchers.Default).stateIn(
+    }.filterNotNull().flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = CalendarUiState(),
@@ -260,39 +304,43 @@ class CalendarViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    internal fun openWatchDate(date: LocalDate, eventId: String?) {
+        if (initialDateApplied) return
+        initialDateApplied = true
+        selection.update { it.select(date, eventId) }
+    }
+
+    internal fun dismissWatchTarget() {
+        selection.update { it.copy(eventId = null) }
+    }
+
     fun selectDate(value: LocalDate) {
-        selectedDate.value = value
-        visibleMonth.value = YearMonth.from(value)
+        selection.update { it.select(value) }
     }
 
-    fun previousPeriod() {
-        when (mode.value) {
-            CalendarMode.MONTH, CalendarMode.AGENDA -> {
-                visibleMonth.value = visibleMonth.value.minusMonths(1)
-                selectedDate.value = visibleMonth.value.atDay(1)
-            }
-            CalendarMode.WEEK -> selectDate(selectedDate.value.minusWeeks(1))
-        }
+    fun previousPeriod() = movePeriod(-1)
+    fun nextPeriod() = movePeriod(1)
+
+    private fun movePeriod(step: Long) {
+        val day = selection.value.day
+        selectDate(when (mode.value) {
+            CalendarMode.MONTH, CalendarMode.AGENDA -> YearMonth.from(day).plusMonths(step).atDay(1)
+            CalendarMode.WEEK -> day.plusWeeks(step)
+        })
     }
 
-    fun nextPeriod() {
-        when (mode.value) {
-            CalendarMode.MONTH, CalendarMode.AGENDA -> {
-                visibleMonth.value = visibleMonth.value.plusMonths(1)
-                selectedDate.value = visibleMonth.value.atDay(1)
-            }
-            CalendarMode.WEEK -> selectDate(selectedDate.value.plusWeeks(1))
-        }
+    internal fun syncClock(value: LocalCalendarDay) {
+        selection.update { it.withClock(value) }
     }
 
     fun jumpToday() {
-        selectDate(LocalDate.now())
+        selection.value = CalendarSelection()
     }
 
     fun applyPreset(preset: CalendarPagePreset) {
         if (preset == CalendarPagePreset.CUSTOM) return
         mutateDisplaySettings { current ->
-            calendarPresetSettings(preset, current.enabledEventTypes)
+            calendarPresetSettings(preset, current)
         }
     }
 
@@ -304,7 +352,11 @@ class CalendarViewModel(application: Application) : AndroidViewModel(application
         it.copy(density = value)
     }
 
-    fun setShowCovers(value: Boolean) = mutateCustomSettings {
+    fun setShowDateCovers(value: Boolean) = mutateDisplaySettings {
+        it.copy(showDateCovers = value)
+    }
+
+    fun setShowCovers(value: Boolean) = mutateDisplaySettings {
         it.copy(showCovers = value)
     }
 
@@ -355,8 +407,9 @@ class CalendarViewModel(application: Application) : AndroidViewModel(application
             repairState.value = CalendarRepairState(isRunning = true)
             runCatchingCancellable {
                 val animes = repository.getActiveAnimesSnapshot()
+                val zone = selection.value.clock.zone
                 val recordsByAnime = repository.getWatchRecordsSnapshot()
-                    .mapNotNull { record -> record.recordDate.toLocalDateOrNull()?.let { record.animeId to it } }
+                    .mapNotNull { record -> com.animeow.app.data.local.watchRecordDate(record.recordDate, zone)?.let { record.animeId to it } }
                     .groupBy({ it.first }, { it.second })
                 val candidates = buildMissingDateItems(animes).filter {
                     animeIds.isEmpty() || it.anime.id in animeIds
@@ -467,10 +520,21 @@ class CalendarViewModel(application: Application) : AndroidViewModel(application
     }
 }
 
+private val recordClock = java.time.format.DateTimeFormatter.ofPattern("HH:mm")
+
+private fun checkInTime(value: String?, zone: ZoneId): String? {
+    if (value == null || value.length <= 10) return null
+    return runCatching {
+        "打卡于 " + java.time.OffsetDateTime.parse(value).atZoneSameInstant(zone).format(recordClock)
+    }.getOrNull()
+}
+
 internal fun buildCalendarEvents(
     animes: List<AnimeEntity>,
     records: List<WatchRecordEntity>,
     visibleMonth: YearMonth,
+    rewatch: List<RewatchEvent> = emptyList(),
+    zone: ZoneId = ZoneId.systemDefault(),
 ): List<CalendarEvent> {
     val activeById = animes.filter { it.deletedAt == null }.associateBy(AnimeEntity::id)
     val completionNumbers = records.asSequence()
@@ -488,8 +552,10 @@ internal fun buildCalendarEvents(
     val recordedCompletionDates = records.filter { it.id in completionNumbers }
         .flatMap { record ->
             // A corrected completion record also replaces the day it originally represented.
-            listOfNotNull(record.recordDate.toLocalDateOrNull(), record.originalRecordDate.toLocalDateOrNull())
-                .map { record.animeId to it }
+            // A date-only completion can retain the day at the original offset after travel.
+            listOfNotNull(record.recordDate, record.originalRecordDate).flatMap { stamp ->
+                listOfNotNull(com.animeow.app.data.local.watchRecordDate(stamp, zone), stamp.toLocalDateOrNull())
+            }.map { record.animeId to it }
         }
         .toSet()
     val rangeStart = visibleMonth.minusMonths(1).atDay(1)
@@ -545,7 +611,7 @@ internal fun buildCalendarEvents(
         }
         records.forEach { record ->
             val anime = activeById[record.animeId] ?: return@forEach
-            val date = record.recordDate.toLocalDateOrNull() ?: return@forEach
+            val date = com.animeow.app.data.local.watchRecordDate(record.recordDate, zone) ?: return@forEach
             val completionNumber = completionNumbers[record.id]
             add(
                 CalendarEvent(
@@ -566,9 +632,22 @@ internal fun buildCalendarEvents(
                     type = if (completionNumber != null) CalendarEventType.WATCH_FINISH else CalendarEventType.WATCH_RECORD,
                     coverUrl = anime.coverUrl,
                     watchRecordId = record.id,
+                    time = checkInTime(record.recordDate, zone),
+                    watchEpisode = record.episode.takeUnless { anime.subjectType.isBookSubjectType() },
                     editableRecord = record.takeUnless { anime.subjectType.isBookSubjectType() },
                 ),
             )
+        }
+        rewatch.groupBy { it.animeId }.forEach { (id, events) ->
+            val anime = activeById[id] ?: return@forEach
+            for (round in watchRounds(events).filterNot { it.state == com.animeow.app.data.local.RoundState.CANCELLED }) for (event in round.episodes) {
+                val date = com.animeow.app.data.local.watchRecordDate(event.recordedAt, zone) ?: continue
+                val finished = event.episode == event.total
+                add(CalendarEvent("rewatch-${event.id}", id, date, anime.title,
+                    "${round.label} · 第 ${event.episode} 集" + if (finished) " · 完成" else "",
+                    if (finished) CalendarEventType.WATCH_FINISH else CalendarEventType.WATCH_RECORD,
+                    coverUrl = anime.coverUrl, time = checkInTime(event.recordedAt, zone), watchEpisode = event.episode))
+            }
         }
     }.distinctBy(CalendarEvent::id)
         .sortedWith(compareBy(CalendarEvent::date, CalendarEvent::time, CalendarEvent::type))

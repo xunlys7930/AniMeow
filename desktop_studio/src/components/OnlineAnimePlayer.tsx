@@ -1,3 +1,4 @@
+import { useRoundPlayback } from './Rewatch'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { capturePlaybackFrame, formatPlaybackTime } from '../utils/playbackControls'
 import Hls from 'hls.js'
@@ -214,7 +215,7 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
     setSourcesError(null)
     try {
       const list = await studioApi.playbackSources()
-      setSources(list)
+      setSources([...list].sort((a,b)=>Number(/量子|liangzi/i.test(a.name))-Number(/量子|liangzi/i.test(b.name))))
       if (list.length === 0) {
         setSourcesError('播放源列表为空，请稍后重试')
       }
@@ -309,11 +310,13 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
             )
             // 首个返回有效匹配的来源自动展开其线路和集数
             if (!autoPicked && hits.length > 0) {
-              autoPicked = true
               const exact = hits.find(
                 (w) => w.title.trim().toLowerCase() === clean.toLowerCase()
               )
-              void loadEpisodesForWork(src.id, exact ?? hits[0])
+              if(exact||targetAnime?.kind!=='live_action'){
+                autoPicked=true
+                void loadEpisodesForWork(src.id,exact??hits[0])
+              }
             }
           } catch (err) {
             if (serial !== searchSerialRef.current) return
@@ -334,7 +337,7 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
         })
       )
     },
-    [sources, loadEpisodesForWork]
+    [sources, loadEpisodesForWork,targetAnime?.kind]
   )
 
   // 从画册/检视器/新番放送点击「看番/试看」进入时自动全源并发检索
@@ -701,10 +704,11 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
 
   const playingCheckpoint = activePlaybackRef.current?.checkpoint
   const playingEpisode = playingCheckpoint?.episode
+  const round = useRoundPlayback(targetAnime,onSyncAnimeEpisodeWithUndo)
   const observeEpisode = useAutoMarkEpisode({
     mediaKey: streamTicket?.token,
-    target: activePlaybackRef.current?.key === 'anime:' + targetAnime?.id ? targetAnime : null,
-    episode: playingEpisode?.number, enabled: autoMark, record: onSyncAnimeEpisodeWithUndo
+    target: activePlaybackRef.current?.key === 'anime:' + targetAnime?.id ? round.target : null,
+    episode: playingEpisode?.number, enabled: autoMark, record: round.record
   })
   const activeEpIndex = currentLine && playingCheckpoint?.lineId === currentLine.id &&
     playingCheckpoint.sourceId === selectedSourceId && playingCheckpoint.work.id === selectedWork?.id
@@ -719,13 +723,14 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
   const getTime = () => videoRef.current?.currentTime ?? 0
 
   const handleSyncWatched = async () => {
-    if (!targetAnime) return
+    if (!targetAnime || !round.target) return
+    if (activePlaybackRef.current && activePlaybackRef.current.key!=='anime:'+targetAnime.id){setErrorMsg('播放内容和当前关联已变化，请重新选择剧集');return}
     const episodeNumber = activePlaybackRef.current?.checkpoint.episode.number
     const nextEp =
       episodeNumber != null && episodeNumber > 0
         ? episodeNumber
-        : targetAnime.progressPrimary + 1
-    await onSyncAnimeEpisodeWithUndo(targetAnime.id, nextEp)
+        : round.target.progressPrimary + 1
+    try {await round.record(targetAnime.id, nextEp)} catch(e) {setErrorMsg(String(e));return}
     setStatusMsg(`已同步《${targetAnime.title}》进度至第 ${nextEp} 集`)
   }
 
@@ -743,7 +748,7 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
       const dataUrl = capturePlaybackFrame(video, upscaleCanvasRef.current)
       const stamp = formatPlaybackTime(video.currentTime)
       await studioApi.saveCapture({
-        workKind: 'anime',
+        workKind: targetAnime.kind,
         workId: targetAnime.id,
         workTitle: targetAnime.title,
         note: `${playingCheckpoint?.work.title ?? targetAnime.title} ${playingEpisode?.label ?? ''} (${stamp})`.trim(),
@@ -833,7 +838,8 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
             />
 
             {targetAnime && (
-              <button className="btn btn-primary" onClick={handleSyncWatched}>
+              <button className="btn btn-primary" disabled={!round.target} onClick={handleSyncWatched}>
+                {round.active && (round.active.state === "PAUSED" ? "重看暂停 · " : "第 "+round.active.number+" 遍 · ")}
                 {activeEpisode?.number
                   ? `标记看到第 ${activeEpisode.number} 集`
                   : `看完本集 · 进度 +1`}
@@ -886,7 +892,7 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
                     (nextEpisode.number != null && episodeInfo.episodes?.get(nextEpisode.number)?.name) || nextEpisode.label
                   ) : undefined}
                   onNext={nextEpisode ? () => handlePlayEpisode(nextEpisode) : undefined}
-                  onCheckIn={targetAnime && playingEpisode?.number != null && playingEpisode.number > targetAnime.progressPrimary
+                  onCheckIn={targetAnime && playingEpisode?.number != null && round.target && playingEpisode.number > round.target.progressPrimary
                     ? handleSyncWatched : undefined} onUpdateCell={onUpdateCell} />
               )}
               onCapture={() => void handleCaptureFrame()}
@@ -1150,7 +1156,7 @@ export const OnlineAnimePlayer: React.FC<OnlineAnimePlayerProps> = ({
                     activeEpisode?.id === ep.id &&
                     selectedLineId === (currentLine?.id ?? '')
                   const info = ep.number != null ? episodeInfo.episodes?.get(ep.number) : undefined
-                  const isWatched = targetAnime && ep.number != null && ep.number <= targetAnime.progressPrimary
+                  const isWatched = targetAnime && ep.number != null && ep.number <= (round.target?.progressPrimary ?? 0)
                   const checkpoint = resumeKey ? resumeMap[resumeKey] : undefined
                   const hasResume = checkpoint && checkpoint.sourceId === selectedSourceId && checkpoint.lineId === currentLine?.id &&
                     checkpoint.episode.id === ep.id && checkpoint.currentTime > 0

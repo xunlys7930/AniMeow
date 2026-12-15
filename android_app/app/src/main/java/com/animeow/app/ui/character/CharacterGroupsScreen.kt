@@ -26,6 +26,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.Checkbox
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -55,6 +63,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
@@ -100,16 +111,19 @@ fun CharacterGroupsScreen(
     viewModel: CharacterManagementViewModel = viewModel(),
 ) {
     val groups by viewModel.groups.collectAsStateWithLifecycle()
-    val characters by viewModel.allCharacterItems.collectAsStateWithLifecycle()
-    val animes by viewModel.allAnimes.collectAsStateWithLifecycle()
-    val selectedGroup by viewModel.selectedGroup.collectAsStateWithLifecycle()
-    val members by viewModel.selectedGroupMembers.collectAsStateWithLifecycle()
-    val works by viewModel.selectedGroupWorks.collectAsStateWithLifecycle()
+    val snapshot by viewModel.selectedGroupDetails.collectAsStateWithLifecycle()
+    var requestedGroupId by rememberSaveable(initialGroupId) { mutableStateOf(initialGroupId) }
+    val showDetail = requestedGroupId != null
+    val details = snapshot?.takeIf { it.groupId == requestedGroupId }
+    val selectedGroup = details?.group
+    val members = details?.members.orEmpty()
+    val works = details?.works.orEmpty()
+    val groupListState = rememberLazyListState()
     val publishing by viewModel.groupPublishing.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
-    var showDetail by rememberSaveable { mutableStateOf(false) }
+    var exportingGroupId by rememberSaveable { mutableStateOf<Long?>(null) }
     var showEditor by rememberSaveable { mutableStateOf(false) }
     var editingExisting by rememberSaveable { mutableStateOf(false) }
     var showDelete by rememberSaveable { mutableStateOf(false) }
@@ -121,7 +135,8 @@ fun CharacterGroupsScreen(
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
-        val groupId = selectedGroup?.id
+        val groupId = exportingGroupId
+        exportingGroupId = null
         if (uri != null && groupId != null) viewModel.exportGroup(uri, groupId)
     }
 
@@ -129,16 +144,14 @@ fun CharacterGroupsScreen(
         viewModel.refreshCloudSession()
         viewModel.events.collect { snackbar.showSnackbar(it) }
     }
-    LaunchedEffect(initialGroupId) {
-        initialGroupId?.let { groupId ->
-            viewModel.selectGroup(groupId)
-            showDetail = true
-        }
+    LaunchedEffect(requestedGroupId) { viewModel.selectGroup(requestedGroupId) }
+    fun leaveGroup() {
+        requestedGroupId = null
+        showDelete = false
+        showPublish = false
+        showEditor = false
     }
-    BackHandler(showDetail) {
-        showDetail = false
-        viewModel.selectGroup(null)
-    }
+    BackHandler(showDetail) { leaveGroup() }
 
     Scaffold(
         modifier = modifier,
@@ -153,30 +166,26 @@ fun CharacterGroupsScreen(
                     )
                 },
                 navigationIcon = {
-                    IconButton(onClick = if (showDetail) {
-                        {
-                            showDetail = false
-                            viewModel.selectGroup(null)
-                        }
-                    } else onBack) {
+                    IconButton(onClick = if (showDetail) ::leaveGroup else onBack) {
                         Icon(AppIcons.Back, contentDescription = "返回")
                     }
                 },
                 actions = {
                     if (showDetail && selectedGroup != null) {
                         IconButton(onClick = {
-                            publishPublic = selectedGroup!!.communityId.isNullOrBlank() || selectedGroup!!.isPublic
+                            publishPublic = selectedGroup.communityId.isNullOrBlank() || selectedGroup.isPublic
                             showPublish = true
                             viewModel.refreshCloudSession()
                         }) {
                             Icon(
-                                if (selectedGroup!!.communityId.isNullOrBlank()) AppIcons.CloudUpload else AppIcons.CloudDone,
+                                if (selectedGroup.communityId.isNullOrBlank()) AppIcons.CloudUpload else AppIcons.CloudDone,
                                 contentDescription = "发布与分享角色组",
                             )
                         }
                         IconButton(onClick = {
+                            exportingGroupId = selectedGroup.id
                             exportLauncher.launch(
-                                "${selectedGroup!!.name.replace(Regex("[\\\\/:*?\"<>|]"), "_")}.animeow-group.json",
+                                "${selectedGroup.name.replace(Regex("[\\\\/:*?\"<>|]"), "_")}.animeow-group.json",
                             )
                         }) { Icon(AppIcons.Download, contentDescription = "导出角色组") }
                         IconButton(onClick = {
@@ -215,7 +224,11 @@ fun CharacterGroupsScreen(
             label = "character_group_detail",
         ) { detail ->
             if (detail) {
-                CharacterGroupDetail(
+                if (details != null && selectedGroup == null) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("角色组已删除或不存在")
+                    }
+                } else CharacterGroupDetail(
                     group = selectedGroup,
                     members = members,
                     works = works,
@@ -224,16 +237,16 @@ fun CharacterGroupsScreen(
             } else {
                 CharacterGroupList(
                     groups = groups,
-                    onOpen = { groupId ->
-                        viewModel.selectGroup(groupId)
-                        showDetail = true
-                    },
+                    state = groupListState,
+                    onOpen = { groupId -> requestedGroupId = groupId },
                 )
             }
         }
     }
 
-    if (showEditor) {
+    if (showEditor && (!editingExisting || selectedGroup != null)) {
+        val characters by viewModel.allCharacterItems.collectAsStateWithLifecycle()
+        val animes by viewModel.allAnimes.collectAsStateWithLifecycle()
         CharacterGroupEditorDialog(
             existing = selectedGroup.takeIf { editingExisting },
             allCharacters = characters,
@@ -253,16 +266,14 @@ fun CharacterGroupsScreen(
             title = { Text("删除角色组？") },
             text = {
                 Text(
-                    "只会删除「${selectedGroup!!.name}」的本机分组，不会删除角色或作品资料。" +
-                        if (selectedGroup!!.communityId.isNullOrBlank()) "" else " 云端版本会继续保留，可先在发布管理中删除。",
+                    "只会删除「${selectedGroup.name}」的本机分组，不会删除角色或作品资料。" +
+                        if (selectedGroup.communityId.isNullOrBlank()) "" else " 云端版本会继续保留，可先在发布管理中删除。",
                 )
             },
             confirmButton = {
                 Button(onClick = {
-                    viewModel.deleteGroup(selectedGroup!!.id)
-                    showDelete = false
-                    showDetail = false
-                    viewModel.selectGroup(null)
+                    viewModel.deleteGroup(selectedGroup.id)
+                    leaveGroup()
                 }) { Text("删除") }
             },
             dismissButton = { TextButton(onClick = { showDelete = false }) { Text("取消") } },
@@ -270,17 +281,17 @@ fun CharacterGroupsScreen(
     }
     if (showPublish && selectedGroup != null) {
         CharacterGroupPublishDialog(
-            group = selectedGroup!!,
+            group = selectedGroup,
             characterCount = members.size,
             workCount = works.size,
             loggedIn = publishing.session != null,
-            busy = publishing.busyGroupId == selectedGroup!!.id,
-            ownsRemote = selectedGroup!!.communityId?.let(publishing.ownedCommunityIds::contains) == true,
+            busy = publishing.busyGroupId == selectedGroup.id,
+            ownsRemote = selectedGroup.communityId?.let(publishing.ownedCommunityIds::contains) == true,
             ownershipLoading = publishing.ownershipLoading,
             isPublic = publishPublic,
             onPublicChange = { publishPublic = it },
             onCopyShareCode = {
-                selectedGroup!!.shareCode?.let { shareCode ->
+                selectedGroup.shareCode?.let { shareCode ->
                     scope.launch {
                         clipboard.setClipEntry(
                             ClipEntry(ClipData.newPlainText("角色组分享码", shareCode)),
@@ -289,11 +300,11 @@ fun CharacterGroupsScreen(
                 }
             },
             onPublish = {
-                viewModel.publishGroup(selectedGroup!!.id, publishPublic)
+                viewModel.publishGroup(selectedGroup.id, publishPublic)
                 showPublish = false
             },
             onDeleteRemote = {
-                viewModel.deletePublishedGroup(selectedGroup!!.id)
+                viewModel.deletePublishedGroup(selectedGroup.id)
                 showPublish = false
             },
             onDismiss = { showPublish = false },
@@ -304,6 +315,7 @@ fun CharacterGroupsScreen(
 @Composable
 private fun CharacterGroupList(
     groups: List<CharacterGroupSummary>,
+    state: LazyListState,
     onOpen: (Long) -> Unit,
 ) {
     if (groups.isEmpty()) {
@@ -317,6 +329,7 @@ private fun CharacterGroupList(
         return
     }
     LazyColumn(
+        state = state,
         contentPadding = PaddingValues(16.dp, 10.dp, 16.dp, 96.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -354,6 +367,7 @@ private fun CharacterGroupList(
                             Text(
                                 summary.group.name,
                                 modifier = Modifier.weight(1f),
+                                maxLines = 2, overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -420,7 +434,7 @@ private fun CharacterGroupDetail(
         if (members.isEmpty()) item { Text("还没有角色成员", color = MaterialTheme.colorScheme.onSurfaceVariant) }
         else item {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(members, key = { it.character.id }) { member -> GroupCharacterCard(member.character, imageAlignment = imageAlignment) }
+                items(members, key = { it.character.id }) { member -> GroupCharacterCard(member.character, member.roleName, imageAlignment = imageAlignment) }
             }
         }
         item { SectionTitle(AppIcons.Tracker, "关联作品") }
@@ -438,25 +452,32 @@ private fun SectionTitle(icon: com.animeow.app.ui.icons.IconGlyph, title: String
 }
 
 @Composable
-private fun GroupCharacterCard(character: CharacterEntity, imageAlignment: CharacterImageAlignment = CharacterImageAlignment.TOP) {
+private fun GroupCharacterCard(character: CharacterEntity, roleName: String?, imageAlignment: CharacterImageAlignment = CharacterImageAlignment.TOP) {
     ElevatedCard(Modifier.width(130.dp), shape = MaterialTheme.shapes.large) {
         Column {
             Box(Modifier.fillMaxWidth()
                 .then(if (character.imageDisplayMode == "fit") Modifier.aspectRatio(1f) else Modifier.height(150.dp))
                 .background(if (character.imageDisplayMode == "fit") Color.Transparent else MaterialTheme.colorScheme.secondaryContainer)) {
-                character.imageUrl?.let {
-                    AsyncImage(it, character.name, Modifier.fillMaxSize(), contentScale = if (character.imageDisplayMode == "fit") ContentScale.Fit else ContentScale.Crop,
+                if (character.imageUrl.isNullOrBlank()) {
+                    Icon(AppIcons.Group, null, Modifier.align(Alignment.Center).size(36.dp),
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer)
+                } else {
+                    AsyncImage(character.imageUrl, null, Modifier.fillMaxSize(), contentScale = if (character.imageDisplayMode == "fit") ContentScale.Fit else ContentScale.Crop,
                         alignment = if (character.imageDisplayMode == "fit") Alignment.BottomCenter
                         else if (character.imageDisplayMode == "crop") Alignment.Center else imageAlignment.toAlignment())
                 }
             }
             Text(
-                character.nameCn?.takeIf(String::isNotBlank) ?: character.name,
+                character.displayName,
                 Modifier.padding(10.dp),
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 fontWeight = FontWeight.SemiBold,
             )
+            roleName?.takeIf { it.isNotBlank() }?.let {
+                Text(it, Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
+                    maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+            }
         }
     }
 }
@@ -515,6 +536,7 @@ private fun CharacterGroupPublishDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text("${group.name} · $characterCount 个角色 · $workCount 部作品")
+                Text("发布组名、简介、角色资料与称谓、作品标题、简介和来源。图片仅附网络链接，不上传本机图片文件。分享码可被转发。", style = MaterialTheme.typography.bodySmall)
                 if (!loggedIn) {
                     Text("请先在“云账号与设备备份”中登录，登录后即可发布、更新或删除自己的角色组。", color = MaterialTheme.colorScheme.error)
                 } else if (published && ownershipLoading) {
@@ -576,8 +598,41 @@ private fun CharacterGroupPublishDialog(
     )
 }
 
+private val groupIdsSaver = Saver<Set<Long>, LongArray>(
+    save = { it.toLongArray() },
+    restore = { it.toSet() },
+)
+
 @Composable
-private fun CharacterGroupEditorDialog(
+private fun GroupChoiceRow(
+    title: String,
+    detail: String,
+    checked: Boolean,
+    character: Boolean,
+    toggle: (Boolean) -> Unit,
+) {
+    val action = if (character) {
+        if (checked) "已在组内，可移出本组" else "未加入，可加入本组"
+    } else if (checked) "已关联，可解除关联" else "未关联，可关联本组"
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(MaterialTheme.shapes.medium)
+            .background(if (checked) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow)
+            .toggleable(checked, role = Role.Checkbox, onValueChange = toggle)
+            .semantics { stateDescription = action }
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Checkbox(checked = checked, onCheckedChange = null)
+        Column(Modifier.weight(1f)) {
+            Text(title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(detail, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun CharacterGroupEditorDialog(
     existing: CharacterGroupEntity?,
     allCharacters: List<CharacterListItem>,
     allAnimes: List<AnimeEntity>,
@@ -586,41 +641,66 @@ private fun CharacterGroupEditorDialog(
     onSave: (CharacterGroupEntity?, String, String?, List<Long>, List<Long>) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var name by remember(existing?.id) { mutableStateOf(existing?.name.orEmpty()) }
-    var description by remember(existing?.id) { mutableStateOf(existing?.description.orEmpty()) }
-    var characterIds by remember(selectedCharacterIds) { mutableStateOf(selectedCharacterIds) }
-    var animeIds by remember(selectedAnimeIds) { mutableStateOf(selectedAnimeIds) }
-    var panel by rememberSaveable { mutableStateOf("characters") }
-    var query by rememberSaveable { mutableStateOf("") }
+    var name by rememberSaveable(existing?.id) { mutableStateOf(existing?.name.orEmpty()) }
+    var description by rememberSaveable(existing?.id) { mutableStateOf(existing?.description.orEmpty()) }
+    var characterIds by rememberSaveable(existing?.id, stateSaver = groupIdsSaver) { mutableStateOf(selectedCharacterIds) }
+    var animeIds by rememberSaveable(existing?.id, stateSaver = groupIdsSaver) { mutableStateOf(selectedAnimeIds) }
+    var panel by rememberSaveable(existing?.id) { mutableStateOf("characters") }
+    val characterPanel = panel == "characters"
+    val characterQuery = rememberSaveable(existing?.id) { mutableStateOf("") }
+    val workQuery = rememberSaveable(existing?.id) { mutableStateOf("") }
+    var query by if (characterPanel) characterQuery else workQuery
+    var onlySelected by rememberSaveable(existing?.id) { mutableStateOf(false) }
+    val search = query.trim()
+    val selectedCharacters = characterIds.takeIf { onlySelected }
+    val selectedWorks = animeIds.takeIf { onlySelected }
+    val characters = remember(allCharacters, search, characterPanel, selectedCharacters) {
+        when {
+            !characterPanel -> emptyList()
+            search.isEmpty() && selectedCharacters == null -> allCharacters
+            else -> allCharacters.filter { item ->
+                (selectedCharacters == null || item.character.id in selectedCharacters) &&
+                    (item.character.displayName.contains(search, true) || item.character.name.contains(search, true))
+            }
+        }
+    }
+    val works = remember(allAnimes, search, characterPanel, selectedWorks) {
+        when {
+            characterPanel -> emptyList()
+            search.isEmpty() && selectedWorks == null -> allAnimes
+            else -> allAnimes.filter {
+                (selectedWorks == null || it.id in selectedWorks) &&
+                    (it.title.contains(search, true) || it.originalTitle?.contains(search, true) == true)
+            }
+        }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (existing == null) "新建角色组" else "编辑角色组") },
         text = {
             LazyColumn(
-                modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp).testTag("group-editor-fields"),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 item {
-                    OutlinedTextField(name, { name = it }, label = { Text("名称 *") }, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(name, { name = it }, label = { Text("名称 *") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 }
                 item {
-                    OutlinedTextField(description, { description = it }, label = { Text("说明") }, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(description, { description = it }, label = { Text("说明") }, maxLines = 4, modifier = Modifier.fillMaxWidth())
                 }
                 item {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        item {
-                            FilterChip(panel == "characters", { panel = "characters" }, label = { Text("角色 ${characterIds.size}") })
-                        }
-                        item {
-                            FilterChip(panel == "works", { panel = "works" }, label = { Text("作品 ${animeIds.size}") })
-                        }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(characterPanel, { panel = "characters" }, label = { Text("角色 ${characterIds.size}") })
+                        FilterChip(!characterPanel, { panel = "works" }, label = { Text("作品 ${animeIds.size}") })
+                        FilterChip(onlySelected, { onlySelected = !onlySelected }, label = { Text("仅已选") })
                     }
                 }
                 item {
                     OutlinedTextField(
                         query,
                         { query = it },
-                        label = { Text(if (panel == "characters") "搜索角色" else "搜索作品") },
+                        label = { Text(if (characterPanel) "搜索角色" else "搜索作品") },
+                        singleLine = true,
                         leadingIcon = { Icon(AppIcons.Search, contentDescription = null) },
                         trailingIcon = {
                             if (query.isNotEmpty()) IconButton(onClick = { query = "" }) {
@@ -630,37 +710,31 @@ private fun CharacterGroupEditorDialog(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                if (panel == "characters") {
-                    items(
-                        allCharacters.filter {
-                            query.isBlank() || (it.character.nameCn ?: it.character.name).contains(query, true)
-                        },
-                        key = { "character_${it.character.id}" },
-                    ) { item ->
-                        FilterChip(
-                            selected = item.character.id in characterIds,
-                            onClick = {
-                                characterIds = if (item.character.id in characterIds) {
-                                    characterIds - item.character.id
-                                } else characterIds + item.character.id
-                            },
-                            label = { Text(item.character.nameCn?.takeIf(String::isNotBlank) ?: item.character.name) },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                item {
+                    Text(if (characterPanel) "取消勾选只会移出本组，角色及其关系仍保留。" else "取消勾选只会解除本组关联，作品仍保留。",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (characters.isEmpty() && works.isEmpty()) {
+                    item { Text(if (search.isNotEmpty()) "没有匹配的结果" else if (onlySelected) "当前没有已选项" else "暂无可选内容") }
+                } else if (characterPanel) {
+                    items(characters, key = { "character_${it.character.id}" }) { item ->
+                        val character = item.character
+                        val detail = listOfNotNull(
+                            character.name.takeIf { it.isNotBlank() && it != character.displayName },
+                            "${item.workCount} 部作品",
+                            "${item.relationCount} 段关系",
+                        ).joinToString(" · ")
+                        GroupChoiceRow(character.displayName, detail, character.id in characterIds, true) { included ->
+                            characterIds = if (included) characterIds + character.id else characterIds - character.id
+                        }
                     }
                 } else {
-                    items(
-                        allAnimes.filter { query.isBlank() || it.title.contains(query, true) },
-                        key = { "anime_${it.id}" },
-                    ) { anime ->
-                        FilterChip(
-                            selected = anime.id in animeIds,
-                            onClick = {
-                                animeIds = if (anime.id in animeIds) animeIds - anime.id else animeIds + anime.id
-                            },
-                            label = { Text(anime.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                    items(works, key = { "anime_${it.id}" }) { anime ->
+                        val detail = listOfNotNull(subjectTypeDisplayName(anime.subjectType),
+                            anime.originalTitle?.takeIf { it.isNotBlank() && it != anime.title }).joinToString(" · ")
+                        GroupChoiceRow(anime.title, detail, anime.id in animeIds, false) { included ->
+                            animeIds = if (included) animeIds + anime.id else animeIds - anime.id
+                        }
                     }
                 }
             }

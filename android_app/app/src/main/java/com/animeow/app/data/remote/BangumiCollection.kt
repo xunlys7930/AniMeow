@@ -16,6 +16,9 @@ data class BangumiCollectionItem(
     val updatedAt: String? = null,
     val summary: String? = null,
     val format: String? = null,
+    val subjectRatingCount: Int? = null,
+    val subjectRank: Int? = null,
+    val subjectType: String = "anime",
 ) {
     val status: String
         get() = when (collectionType) {
@@ -39,12 +42,6 @@ data class BangumiCollectionItem(
             watchedEpisodes > 0 -> "已看 ${watchedEpisodes.coerceAtLeast(0)} 集"
             else -> "集数未知"
         }
-
-    val importedReview: String?
-        get() = buildList {
-            comment?.trim()?.takeIf(String::isNotEmpty)?.let(::add)
-            userRate?.takeIf { it > 0 }?.let { add("Bangumi 个人评分：$it") }
-        }.joinToString("\n").takeIf(String::isNotBlank)
 }
 
 data class BangumiCollectionFetchResult(
@@ -57,6 +54,9 @@ internal data class BangumiCollectionPage(
     val items: List<BangumiCollectionItem>,
     val total: Int,
     val limit: Int,
+    val rawCount: Int,
+    val offset: Int?,
+    val totalKnown: Boolean,
 )
 
 internal fun normalizeBangumiImageUrl(value: String?): String? {

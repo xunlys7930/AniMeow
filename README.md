@@ -1,130 +1,130 @@
-# AniMeow（追番喵）
+<p align="center">
+  <a href="https://www.xunlys.top/"><img src="desktop_studio/src-tauri/icons/icon.png" width="136" height="136" alt="追番喵官网"></a>
+</p>
 
-<div align="center">
+<h1 align="center">追番喵 AniMeow</h1>
 
-离线优先、跨端互通的个人动画、书籍、游戏与音声记录与策展工具。
+<p align="center">
+  <strong>追到第几集，读到哪一章？</strong><br>
+  在手机和电脑上管理动画、真人影视、书籍、游戏与音声，离线也能记录进度。
+</p>
 
-![Android](https://img.shields.io/badge/Android-v2.3.3-3DDC84?style=flat-square&logo=android&logoColor=white)
-![Windows Studio](https://img.shields.io/badge/Windows_Studio-v2.3.24-0078D4?style=flat-square&logo=windows&logoColor=white)
-![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
-![Platform](https://img.shields.io/badge/Platform-Android_8.0%2B_%7C_Windows_10%2B-lightgrey?style=flat-square)
+<p align="center">
+  <a href="https://github.com/xunlys7930/AniMeow/releases/tag/android-v2.4.0"><img src="https://img.shields.io/badge/Android-2.4.0-11755F?style=flat&amp;labelColor=24384E" alt="Android 2.4.0"></a>
+  <a href="https://github.com/xunlys7930/AniMeow/releases/tag/desktop-v2.4.0"><img src="https://img.shields.io/badge/Windows-2.4.0-23669F?style=flat&amp;labelColor=24384E" alt="Windows 2.4.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-B6434C?style=flat&amp;labelColor=24384E" alt="MIT 许可证"></a>
+</p>
 
-[官网下载](https://www.xunlys.top) · [GitHub Releases](https://github.com/xunlys7930/AniMeow/releases) · [核心特性](#核心特性) · [跨端数据互通](#跨端数据互通) · [从源码构建](#从源码构建) · [开源许可与致谢](#开源许可与致谢)
+<p align="center">
+  <a href="https://www.xunlys.top/">官网</a> ·
+  <a href="#下载安装">下载</a> ·
+  <a href="#跨端备份">跨端备份</a> ·
+  <a href="#从源码构建">构建</a> ·
+  <a href="https://github.com/xunlys7930/AniMeow/issues">反馈</a>
+</p>
 
-</div>
+## 下载安装
 
----
+| 2.4.0 安装包 | 系统要求 |
+| --- | --- |
+| [**Android&nbsp;APK**](https://github.com/xunlys7930/AniMeow/releases/download/android-v2.4.0/AniMeow2.4.0.apk) | Android 8.0 及以上 |
+| [**Windows&nbsp;EXE**](https://github.com/xunlys7930/AniMeow/releases/download/desktop-v2.4.0/AniMeow-Studio-Setup-2.4.0-x64.exe) | Windows 10/11 x64，需 WebView2 |
 
-## 双端版本与下载速览
+[查看更新日志与其他附件](https://github.com/xunlys7930/AniMeow/releases) · [官网备用下载](https://www.xunlys.top/#download)
 
-| 平台 | 目录 | 当前开源版本 | 技术栈 | 系统要求 | 发行版 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Android 手机端** | `android_app/` | `v2.3.3` | Kotlin / Jetpack Compose / Material 3 / Room / DataStore / Media3 / WorkManager | Android 8.0 (API 26)+ | [android-v2.3.3](https://github.com/xunlys7930/AniMeow/releases/tag/android-v2.3.3) |
-| **Windows 桌面工坊** | `desktop_studio/` | `v2.3.24` | Rust / Tauri 2 / React 19 / TypeScript / SQLite | Windows 10/11 x64 (WebView2) | [desktop-v2.3.24](https://github.com/xunlys7930/AniMeow/releases/tag/desktop-v2.3.24) |
+## 从第一集到第二遍
 
----
+**刚开始追一部番**，可以搜索作品加入收藏，也可以从 Bangumi 导入已有记录。看完点一下「+1 集」，点错了可以撤销。忘了打卡，就在日历里选中那一天补记。
 
-## 核心特性
+**想重看一遍**，新建重看轮次就能从第一集重新开始。每轮按集记录，第一次看完的日期和进度依然保留。
 
-### Android 手机端（`android_app/`）
+**本机和 Bangumi 都改过收藏**，可以按字段双向合并动画的状态、集数、评分、标签和短评。比如在手机上写了短评，又在 Bangumi 标记了新一集，可以保留手机上的文字，只同步最新进度。
 
-- **多媒介收藏与精细记录**：支持动画、轻小说/漫画、游戏、音声四类记录；支持系列归组与长按拖动归组、标签配色与联合筛选、自定义状态、追番日历与按日期补录、提醒通知、统计仪表盘与个人神作榜。
-- **资料检索与发现**：接入 Bangumi、AniList、VNDB、DLsite、trace.moe 公开接口；提供新番季度总览、今日放送，以及 Bangumi 收藏双向对比合并工作台。
-- **阅读与观看体验**：内置本地 TXT / EPUB 小说阅读器（支持独立字体、插图总览、Novelia 下载管理与《开源阅读》书架同步）；支持应用内动画观看、离线缓存与可选 Lanczos / Anime4K CNN 画质增强着色器。
-- **AI 伴看助手与角色陪伴**：支持接入 OpenAI 兼容、DeepSeek、Gemini 等自定义模型与多模型管理；区分「助手模式」与「角色聊天」双模式、括号旁白双色显示、分批整理提案与一键撤销；API Key 通过 Android Keystore 加密保存。
-- **高度自定义外观**：提供现代与经典双前端风格、多套同源主题与渐变/流动强调色、3 款内置 OFL 开源字体、3 套原创矢量图标、自定义导航与预测性返回。
+### 在手机上随手记录
 
-### Windows 桌面工坊（`desktop_studio/`）
+- **收藏与日历**　用系列和标签整理作品，在日历中查看放送、提醒和自己的观看足迹。
+- **实景编辑**　直接在页面上移动、缩放组件。网格、列表和紧凑视图可以各自保存卡片样式。
+- **阅读**　打开本地 TXT 或 EPUB，调整字体、查看插图，也可以同步《开源阅读》的书架。
 
-- **五套结构级排版主题**：内置「文库活版」「作画律表」「银盐暗房」「秋叶原磁带机」「桧木书斋」五套主题，搭配无边框自绘顶栏与可拖拽悬浮属性检视器。
-- **宽屏策展工作台**：提供律表（万行虚拟滚动）、状态看板与书脊画册三视图、全局快捷命令（`Ctrl+K`）、自定义状态与标签配色、多独立系统窗口编辑、Bangumi 标题对齐向导、数据透视年鉴与神作榜。
-- **本机媒体与伴侣能力**：支持本机视频与 `RJ` 音声库索引、回环流媒体播放与 ASS/SRT 字幕、已绑定游戏退驻托盘静默计时、白名单本地播放器进度感知、`Alt+Space` 灵感速记与跨媒体角色关系画布。
-- **桌面端 AI 智能体工作台**：支持 OpenAI 兼容、Gemini、Ollama 与 MCP 扩展；支持多自定义人设、防剧透绑定、多格式文件导入整理、确认卡片与一键撤销、桌面外独立悬浮球；云端会话与 API Key 经 Windows DPAPI 加密保护。
+[查看手机界面](https://www.xunlys.top/#real-screens) · [浏览 Android 源码](android_app/)
 
----
+### 在电脑上整理收藏
 
-## 跨端数据互通
+- **个人工作台**　用智能收藏夹聚合常看的作品，在画册、看板和列表间切换，按分类保存布局。
+- **本机媒体库**　索引视频和音声，加载字幕，记录游戏时长。阅读器支持本地 TXT、EPUB 和离线续读。
+- **快捷操作**　按 <kbd>Ctrl</kbd> + <kbd>K</kbd> 搜索命令，按 <kbd>Alt</kbd> + <kbd>Space</kbd> 记下刚想到的感想。
 
-- **双库物理隔离**：`animeow.db`（22 张跨端核心表）负责动画/书籍/游戏/音声收藏、进度、系列、标签、角色与关系等通用数据；桌面端的 `desktop_local.db` 独立存放本机媒体库、游戏计时、速记与 AI 会话轨迹，互不污染。
-- **离线备份与云端合并**：双端共用 `.animeow.zip` 原生备份格式，支持离线导入导出与按范围恢复；云端备份冲突支持按作品逐项选择保留或合并。
-- **完全离线可用**：所有本地记录、导入导出、离线阅读与本地媒体播放均不依赖云端服务即可独立使用。
+[查看桌面工坊](https://www.xunlys.top/#desktop-studio) · [浏览 Windows 源码](desktop_studio/)
 
----
+## 跨端备份
 
-## 仓库目录结构
+1. 在原设备导出 `.animeow.zip` 备份，把文件复制到新设备。
+2. 在新设备导入，先查看差异，再选择要恢复的内容。使用云端备份时也可以逐项处理冲突。
+3. 核对收藏、进度、重看记录和标签。确认无误前，建议保留原设备上的数据和备份文件。
 
-```text
-AniMeow/
-├── android_app/                Android 原生客户端（Kotlin + Jetpack Compose）
-│   ├── app/src/main/           业务源码、Compose 界面与资源
-│   ├── app/src/test/           JVM 单元测试
-│   ├── app/src/androidTest/    Android 仪器化测试
-│   └── test-fixtures/          合成数据库结构测试夹具
-├── desktop_studio/             Windows 桌面工坊（Rust + Tauri 2 + React 19）
-│   ├── crates/animeow-core/    纯 Rust 核心引擎、AI 智能体与单元测试
-│   ├── src-tauri/              Tauri 2 宿主进程、托盘守护与 NSIS 打包配置
-│   └── src/                    React 19 + TypeScript 前端工作台
-├── LICENSE                     MIT 开源协议
-└── README.md                   项目说明
-```
-
----
+> **电子书原文件和本地媒体请单独备份。** 手机上的在线小说分卷阅读位置、电脑上的本机媒体库、游戏计时和 AI 会话也不随跨端备份迁移。
 
 ## 从源码构建
 
-### Android（`android_app/`）
+本仓库包含两个客户端的 2.4.0 源码、测试和构建资源。请从 `oss-release` 分支克隆。发行页自动生成的 **Source code** 压缩包对应打标签时的提交，可能早于这次源码更新。
 
-环境要求：**Android SDK（`compileSdk 36`）** 与 **JDK 17+**（可使用 Android Studio 自带 JBR）。
+```powershell
+git clone --single-branch --branch oss-release https://github.com/xunlys7930/AniMeow.git
+cd AniMeow
+```
+
+请保留两个工程的相对位置。桌面端编译时会读取 Android 工程里的[特摄条目清单](android_app/app/src/main/res/raw/tokusatsu_bangumi_ids.txt)。
+
+<details>
+<summary><strong>Android 手机端</strong></summary>
+
+客户端使用 Kotlin、Jetpack Compose、Material 3、Room 和 Media3。准备 JDK 17 或更高版本和 Android SDK Platform 36。用 `ANDROID_HOME` 或 `android_app/local.properties` 中的 `sdk.dir` 指定 SDK 目录。
 
 ```powershell
 cd android_app
-.\gradlew.bat :app:testDebugUnitTest --console=plain
+.\gradlew.bat :app:testDebugUnitTest :app:lintDebug --console=plain
 .\gradlew.bat :app:assembleRelease --console=plain
+cd ..
 ```
 
-正式版签名需使用仓库外的私钥 keystore。
+Release 构建默认未签名。自行分发时需使用自己的签名密钥。不同签名的 APK 无法直接覆盖官方安装包。
 
-#### 可选云端配置（Android）
+</details>
 
-本地资料库与离线功能不依赖云端服务。如需连接自建或官方云端接口，可通过 Gradle 属性、环境变量或未提交的 `android_app/local.properties` 提供：
+<details>
+<summary><strong>Windows 桌面工坊</strong></summary>
 
-```properties
-CLOUD_API_BASE=https://your-server.example
-API_TOKEN=replace-with-a-restricted-read-token
-```
-
-公网地址要求使用 HTTPS（仅本地回环与私有局域网允许 HTTP 调试）。请勿将特权凭据写入公开仓库或发行 APK；`BuildConfig` 字段可被反编译读取。
-
-### Windows 桌面工坊（`desktop_studio/`）
-
-环境要求：**Node.js 20+**、**Rust（stable，MSVC 工具链）** 与 **Windows WebView2 运行时**。
+桌面工坊使用 Rust、Tauri 2、React 19、TypeScript 和 SQLite。准备 Node.js 20 或更高版本、Rust stable（MSVC 工具链）、Visual Studio C++ 生成工具、Windows SDK 和 WebView2。在仓库根目录执行以下命令。
 
 ```powershell
-cd desktop_studio
-npm ci
-
-# 运行 Rust 核心引擎测试
-cargo test -p animeow-core
-
-# 前端类型检查、单测与构建
-npm run typecheck
-npm run test
-npm run build
-
-# 构建内嵌前端资源的独立可执行程序（不要直接运行裸 cargo build --release）
-npm run build:exe
-
-# 构建 Windows x64 NSIS 安装包
-npm run build:nsis
+npm --prefix desktop_studio ci
+npm --prefix desktop_studio run typecheck
+npm --prefix desktop_studio run test
+cargo test --manifest-path desktop_studio/Cargo.toml -p animeow-core
+cargo check --manifest-path desktop_studio/src-tauri/Cargo.toml
+npm --prefix desktop_studio run build:exe
 ```
 
----
+独立程序位于 `desktop_studio/target/release/animeow-studio.exe`。如需用 `npm --prefix desktop_studio run build:nsis` 制作支持自动更新的安装包，请先配置自己的更新签名及分发地址。
 
-## 开源许可与致谢
+</details>
 
-- 本仓库采用 [MIT License](LICENSE) 开源。
-- 后端服务与其他内部维护脚本暂不包含在本仓库中；客户端本地记录、导入导出与离线功能均可独立使用。
-- 第三方开源组件与字体声明：
-  - 画质增强着色器改编自 [Anime4K](https://github.com/bloc97/Anime4K)（MIT License，Copyright 2019–2021 bloc97），各 `.glsl` 文件内均保留完整授权声明。
-  - Android 内置子集字体基于 Noto Sans SC、Noto Serif SC 与 LXGW WenKai Lite，均遵循 SIL Open Font License 1.1，授权全文见 `android_app/app/src/main/assets/font-licenses/`。
-  - 感谢 Jetpack Compose、AndroidX Media3、Room、Tauri 2、React、hls.js、jassub 等开源项目。
+<details>
+<summary><strong>可选服务与密钥配置</strong></summary>
+
+- 记录收藏、管理进度和使用本地备份都可以离线完成。云端同步、在线检索等功能需要相应服务。
+- Android 的 `CLOUD_API_BASE` 和 `API_TOKEN` 默认留空。可通过 Gradle 属性、环境变量或本机的 `android_app/local.properties` 配置。公网地址需使用 HTTPS。
+- 如需使用 AI 助手，可自行配置模型。Android 使用 Android Keystore，Windows 使用 DPAPI 保护本机保存的密钥。
+- 编入客户端的配置可以被提取。请勿在客户端中存放管理员密钥，也不要提交本机配置、账号令牌或签名私钥。
+
+</details>
+
+## 反馈与许可
+
+遇到问题时，请在 [Issues](https://github.com/xunlys7930/AniMeow/issues) 附上平台、系统版本、应用版本和复现步骤。提交前请遮住截图里的账号、私人收藏和访问令牌。
+
+客户端源码采用 [MIT 许可证](LICENSE)。本仓库不包含服务端、用户数据、签名私钥、设计原稿或实际播放来源配置。播放相关测试使用合成数据。
+
+- 画质增强着色器改编自 [Anime4K](https://github.com/bloc97/Anime4K)（MIT，Copyright 2019–2021 bloc97），授权声明保留在各 `.glsl` 文件中。
+- Android 内置 Noto Sans SC、Noto Serif SC 和 LXGW WenKai Lite 子集字体，遵循 SIL Open Font License 1.1。详见[字体授权与来源](android_app/app/src/main/assets/font-licenses/)。
+- 感谢 Jetpack Compose、AndroidX Media3、Room、Tauri、React、hls.js、jassub 等开源项目。

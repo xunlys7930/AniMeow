@@ -1,10 +1,12 @@
 package com.animeow.app.data
 
 import com.animeow.app.data.local.allTitles
-import com.animeow.app.data.local.sourceReferences
 import com.animeow.app.data.local.matchesExternalReference
 import androidx.room.withTransaction
 import com.animeow.app.data.local.AnimeEntity
+import com.animeow.app.data.local.rewatch
+import com.animeow.app.data.local.RoundAction
+import com.animeow.app.data.widget.widgetToken
 import com.animeow.app.data.local.AnimeTagEntity
 import com.animeow.app.data.local.AniMeowDatabase
 import com.animeow.app.data.local.SeriesEntity
@@ -45,6 +47,8 @@ data class ProgressChange(
     val previousFinishDate: String? = null,
     val currentFinishDate: String? = null,
     val watchRecordId: Long? = null,
+    val rewatchEventId: String? = null,
+    val appliedAt: Long? = null,
     val previousStartDate: String? = null,
     val currentStartDate: String? = null,
     val previousStatusChangedAt: Long? = null,
@@ -121,16 +125,20 @@ class LibraryRepository(
     private val merging = LibraryMergeOperations(database, operationLog)
     private val publicCovers = PublicCoverSync(database.libraryDao(), operationLog)
 
+    internal suspend fun getBatchMetadataSnapshot(ids: List<Long>): Map<Long, AnimeEntity> =
+        metadata.snapshot(ids)
+
     suspend fun applyRemoteMetadata(
         animeId: Long,
         remote: RemoteAnime,
         fields: RemoteMetadataFields,
         overwriteExisting: Boolean,
         preservePersonalProgress: Boolean = false,
-    ): Boolean = metadata.applyRemoteMetadata(animeId, remote, fields, overwriteExisting, preservePersonalProgress)
+        expected: AnimeEntity? = null,
+    ): Boolean = metadata.applyRemoteMetadata(animeId, remote, fields, overwriteExisting, preservePersonalProgress, expected)
 
-    suspend fun mergeAnimes(targetId: Long, sourceIds: Set<Long>): AnimeMergeResult? =
-        merging.mergeAnimes(targetId, sourceIds)
+    suspend fun mergeAnimes(targetId: Long, sourceIds: Set<Long>, expected: List<AnimeEntity>? = null): AnimeMergeResult? =
+        merging.mergeAnimes(targetId, sourceIds, expected)
 
     suspend fun syncCoverUrlToServer(title: String, coverUrl: String): Boolean =
         publicCovers.syncCoverUrlToServer(title, coverUrl)
@@ -203,10 +211,12 @@ class LibraryRepository(
 
     internal suspend fun updatePublicRating(animeId: Long, remote: RemoteAnime) = database.withTransaction {
         val current = dao.getAnime(animeId)?.takeIf { it.deletedAt == null } ?: return@withTransaction
-        val matches = (current.externalSource == remote.importSource && current.externalId == remote.importId) ||
-            current.sourceReferences().any { it.source == remote.importSource && it.externalId == remote.importId }
-        if (matches) remote.sourceRatingSnapshot()?.let { dao.updateAnime(current.copy(sourceRatingJson = it)) }
+        if (current.matchesExternalReference(remote.importSource, remote.importId)) {
+            remote.sourceRatingSnapshot()?.let { dao.updateAnime(current.copy(sourceRatingJson = it)) }
+        }
     }
+
+    internal suspend fun getWidgetAnimes(): List<AnimeEntity> = dao.getWidgetAnimes()
 
     suspend fun getActiveAnimesSnapshot(): List<AnimeEntity> = dao.getActiveAnimes()
 
@@ -470,9 +480,12 @@ class LibraryRepository(
         return restored
     }
 
-    suspend fun permanentlyDeleteAnime(animeId: Long): AnimeEntity? {
+    suspend fun permanentlyDeleteAnime(animeId: Long, expected: AnimeEntity? = null): AnimeEntity? {
         val deleted = database.withTransaction {
             val current = dao.getAnime(animeId) ?: return@withTransaction null
+            require(current.deletedAt != null && (expected == null || current == expected)) {
+                "作品已恢复或内容已变化，请重新核对回收站"
+            }
             dao.clearAnimeTagsForAnime(animeId)
             dao.clearWatchRecordsForAnime(animeId)
             dao.clearEpisodeDetailsForAnime(animeId)
@@ -489,11 +502,13 @@ class LibraryRepository(
         return deleted
     }
 
-    suspend fun emptyTrash(): Set<Long> {
+    suspend fun emptyTrash(expected: List<AnimeEntity>? = null): Set<Long> {
         val deletedIds = database.withTransaction {
-            val ids = dao.getAllAnimesIncludingDeleted()
-                .filter { it.deletedAt != null }
-                .mapTo(linkedSetOf(), AnimeEntity::id)
+            val current = dao.getAllAnimesIncludingDeleted().filter { it.deletedAt != null }
+            require(expected == null || current.toSet() == expected.toSet()) {
+                "回收站内容已变化，本次未清理，请重新确认"
+            }
+            val ids = current.mapTo(linkedSetOf(), AnimeEntity::id)
             if (ids.isEmpty()) return@withTransaction emptySet()
             dao.clearAnimeTagsForTrash()
             dao.clearWatchRecordsForTrash()
@@ -530,12 +545,17 @@ class LibraryRepository(
         return ids.size
     }
 
-    suspend fun swapSynopsisAndReviewBatchForAll(): Int {
-        val ids = dao.getAllAnimesIncludingDeleted().filter { it.deletedAt == null }.map { it.id }
-        if (ids.isEmpty()) return 0
-        database.withTransaction { dao.swapSynopsisAndReviewBatch(ids) }
-        operationLog?.record("全部互换简介与评价", "资料库", mapOf("count" to ids.size))
-        return ids.size
+    suspend fun previewSynopsisSwap(): List<AnimeEntity> = dao.getActiveAnimes()
+        .filter { it.synopsis.orEmpty() != it.review.orEmpty() }.sortedBy { it.id }
+
+    suspend fun swapSynopsisAndReviewBatchForAll(expected: List<AnimeEntity>): Int {
+        if (expected.isEmpty()) return 0
+        database.withTransaction {
+            require(previewSynopsisSwap() == expected) { "资料库已变化，请重新预览" }
+            expected.map { it.id }.chunked(500).forEach { dao.swapSynopsisAndReviewBatch(it) }
+        }
+        operationLog?.record("全部互换简介与评价", "资料库", mapOf("count" to expected.size))
+        return expected.size
     }
 
     suspend fun updateTagsForAnimes(
@@ -543,34 +563,44 @@ class LibraryRepository(
         tagIds: Set<Long>,
         remove: Boolean,
         newTags: List<BatchTagDraft> = emptyList(),
-    ) = withDataTransferLock {
-        require(animeIds.isNotEmpty()) { "请先选择至少一部作品" }
-        require(tagIds.isNotEmpty() || newTags.isNotEmpty()) { "请至少选择一个标签" }
-        require(!remove || newTags.isEmpty()) { "移除标签时不能新建标签" }
-        database.withTransaction {
-            val animes = dao.getAnimes(animeIds.toList())
-            require(animes.size == animeIds.size && animes.none { it.deletedAt != null }) {
-                "所选作品已变化，请重新选择"
+    ) {
+        // Freeze the selection before waiting for an import/restore to release the lock.
+        val works = animeIds.toList()
+        val requested = tagIds.toSet()
+        val drafts = newTags.toList()
+        require(works.isNotEmpty()) { "请先选择至少一部作品" }
+        require(requested.isNotEmpty() || drafts.isNotEmpty()) { "请至少选择一个标签" }
+        require(!remove || drafts.isEmpty()) { "移除标签时不能新建标签" }
+        withDataTransferLock {
+            database.withTransaction {
+                val chunks = works.chunked(500)
+                for (ids in chunks) {
+                    val animes = dao.getAnimes(ids)
+                    require(animes.size == ids.size && animes.none { it.deletedAt != null }) {
+                        "所选作品已变化，请重新选择"
+                    }
+                }
+                val currentTags = dao.getAllTags().associateBy(TagEntity::id)
+                require(requested.all { currentTags[it]?.blocked == false }) {
+                    "所选标签已删除或屏蔽，请重新选择"
+                }
+                val resolved = requested.toMutableSet()
+                drafts.forEach { draft ->
+                    resolved += saveTag(TagEntity(name = draft.name, color = draft.color))
+                }
+                for (ids in chunks) {
+                    for (tagId in resolved) {
+                        if (remove) dao.removeTagFromAnimes(ids, tagId)
+                        else dao.insertAnimeTags(ids.map { AnimeTagEntity(it, tagId) })
+                    }
+                }
             }
-            val currentTags = dao.getAllTags().associateBy(TagEntity::id)
-            require(tagIds.all { currentTags[it]?.blocked == false }) {
-                "所选标签已删除或屏蔽，请重新选择"
-            }
-            val resolved = tagIds.toMutableSet()
-            newTags.forEach { draft ->
-                resolved += saveTag(TagEntity(name = draft.name, color = draft.color))
-            }
-            if (remove) {
-                resolved.forEach { dao.removeTagFromAnimes(animeIds.toList(), it) }
-            } else {
-                dao.insertAnimeTags(animeIds.flatMap { animeId -> resolved.map { AnimeTagEntity(animeId, it) } })
-            }
+            operationLog?.record(
+                if (remove) "批量移除标签" else "批量添加标签",
+                "资料库",
+                mapOf("works" to works.size, "tags" to requested.size, "newTags" to drafts.size),
+            )
         }
-        operationLog?.record(
-            if (remove) "批量移除标签" else "批量添加标签",
-            "资料库",
-            mapOf("works" to animeIds.size, "tags" to tagIds.size, "newTags" to newTags.size),
-        )
     }
 
     suspend fun importBatchItem(remote: RemoteAnime, seriesName: String?, initialStatus: String? = null): Pair<Long, Boolean> =
@@ -1021,11 +1051,13 @@ class LibraryRepository(
         autoCompleteStatus: Boolean = false,
         completionStatus: String = "看完",
         expectedProgress: Int? = null,
+        expectedWidgetToken: String? = null,
     ): ProgressChange? {
         var pendingBangumiSync = false
         val change = operationLog.trackResult("观看进度", "增加观看进度", "保存记录", { if (it == null) "无变更" else "已保存" }) {
             database.withTransaction {
                 val anime = dao.getAnime(animeId) ?: return@withTransaction null
+                if (expectedWidgetToken != null && anime.widgetToken() != expectedWidgetToken) return@withTransaction null
                 if (anime.deletedAt != null || (expectedProgress != null && anime.watchedEpisodes != expectedProgress)) return@withTransaction null
                 if (anime.totalEpisodes > 0 && anime.watchedEpisodes >= anime.totalEpisodes) {
                     return@withTransaction null
@@ -1053,6 +1085,7 @@ class LibraryRepository(
                     previousFinishDate = anime.watchFinishDate,
                     currentFinishDate = updated.watchFinishDate,
                     watchRecordId = watchRecordId,
+                    appliedAt = updated.updatedAt,
                     previousStartDate = anime.watchStartDate,
                     currentStartDate = updated.watchStartDate,
                     previousStatusChangedAt = anime.statusChangedAt,
@@ -1131,19 +1164,28 @@ class LibraryRepository(
     }
 
     suspend fun restoreProgress(change: ProgressChange, syncBangumi: Boolean = false): Boolean {
+        change.rewatchEventId?.let { event ->
+            return database.rewatch(change.animeId, event, RoundAction.UNDO) != null
+        }
         var pendingBangumiSync = false
         val restored = operationLog.trackResult("观看进度", "撤销观看进度", "保存记录", { if (it) "已撤销" else "记录已变化" }) {
             database.withTransaction {
                 val anime = dao.getAnime(change.animeId) ?: return@withTransaction false
-                if (anime.watchedEpisodes != change.current || anime.status != change.currentStatus ||
-                    anime.statusChangedAt != change.currentStatusChangedAt) return@withTransaction false
+                if (anime.deletedAt != null || anime.watchedEpisodes != change.current || anime.status != change.currentStatus ||
+                    anime.statusChangedAt != change.currentStatusChangedAt || anime.watchFinishDate != change.currentFinishDate ||
+                    anime.watchStartDate != change.currentStartDate || (change.appliedAt != null && anime.updatedAt != change.appliedAt)
+                ) return@withTransaction false
+                if (change.watchRecordId != null && !dao.canUndoWatchRecord(change.watchRecordId, anime.id, change.current)) {
+                    return@withTransaction false
+                }
                 dao.updateAnime(
                     anime.copy(
                         watchedEpisodes = change.previous,
                         status = change.previousStatus ?: anime.status,
                         statusChangedAt = change.previousStatusChangedAt,
                         watchFinishDate = change.previousFinishDate,
-                        watchStartDate = if (anime.watchStartDate == change.currentStartDate) change.previousStartDate else anime.watchStartDate,
+                        watchStartDate = change.previousStartDate,
+                        updatedAt = System.currentTimeMillis(),
                     ),
                 )
                 change.watchRecordId?.let { dao.deleteWatchRecord(it) }
@@ -1287,6 +1329,7 @@ class LibraryRepository(
     private suspend fun enqueueBangumiEpisodes(anime: AnimeEntity, add: Set<Int>, remove: Set<Int>): Boolean {
         val sync = bangumiSync ?: return false
         val subjectId = bangumiSubjectIdOf(anime) ?: return false
+        if (normalizeSubjectType(anime.subjectType) != "anime") return false
         return sync.enqueueEpisodes(anime.id, subjectId, add, remove)
     }
 

@@ -6,11 +6,15 @@ private val privateAddress = Regex("""(?i)\b(?:[a-z][a-z0-9+.-]*://|www\.)[^\s"'
 private val authorization = Regex("""(?im)\b(?:proxy-)?authorization(?:["'])?\s*[:=]\s*[^\r\n]+""")
 private val cookie = Regex("""(?im)\b(?:set[-_])?cookie(?:["'])?\s*[:=]\s*[^\r\n]+""")
 private val bearer = Regex("""(?i)\bbearer\s+[a-z0-9._~+/=-]+""")
+private val personalField = Regex("""(?im)((?:user[-_]?(?:name|id)|account|email|phone|memo|notes?|review|comment|账号|帐号|邮箱|手机号|备注|评价|私人笔记|用户名|用户编号)["']?\s*[:：=]\s*)[^\r\n]*""")
+private val emailAddress = Regex("""(?i)(?<![a-z0-9_.+-])[a-z0-9_.+-]+@[a-z0-9_.-]+\.[a-z]{2,}""")
 private val secret = Regex(
-    """(?i)((?:password|passwd|(?:access[-_]?|refresh[-_]?)?token|api[-_]?key|client[-_]?secret|secret)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}&]+)""",
+    """(?i)((?:password|passwd|(?:access[-_]?|refresh[-_]?)?token|api[-_]?key|client[-_]?secret|secret|密码|令牌|密钥)["']?[ \t]*[:：=][ \t]*)[^\r\n]*""",
 )
 
 internal fun sanitizeDiagnosticText(value: String, maxLength: Int): String = value
+    .replace(personalField, "$1<个人信息已隐藏>")
+    .replace(emailAddress, "<邮箱已隐藏>")
     .replace(privateAddress, "<地址已隐藏>")
     .replace(authorization, "<授权信息已隐藏>")
     .replace(cookie, "<会话信息已隐藏>")

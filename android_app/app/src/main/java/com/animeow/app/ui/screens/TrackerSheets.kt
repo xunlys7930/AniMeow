@@ -23,6 +23,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import com.animeow.app.ui.visual.Part
+import com.animeow.app.ui.visual.fieldStyle
+import com.animeow.app.ui.visual.visual
 import androidx.compose.ui.text.input.ImeAction
 import android.view.SoundEffectConstants
 
@@ -147,6 +152,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.animeow.app.data.local.AnimeEntity
+import com.animeow.app.data.local.episodeUnitLabel
+import com.animeow.app.data.local.isBookSubjectType
 import com.animeow.app.data.local.TagEntity
 import com.animeow.app.data.local.formatAnimeRating
 import com.animeow.app.data.local.normalizeAnimeRatingGrade
@@ -326,6 +333,7 @@ internal fun SortSheet(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun BatchStatusSheet(
+    labels: Map<String, String> = emptyMap(),
     options: List<String>,
     onSelected: (String) -> Unit,
     onDismissRequest: () -> Unit,
@@ -347,7 +355,7 @@ internal fun BatchStatusSheet(
             if (options.isEmpty()) item { Text("所有状态菜单均已隐藏，可在状态管理中恢复，或进入作品编辑页修改。", Modifier.padding(20.dp)) }
             items(options, key = { it }) { status ->
                 ListItem(
-                    headlineContent = { Text(status) },
+                    headlineContent = { Text(labels[status] ?: status) },
                     modifier = Modifier.clickable { onSelected(status) },
                 )
             }
@@ -372,6 +380,7 @@ internal fun AdvancedFilterSheet(
     ascending: Boolean,
     onSortSelected: (LibrarySort) -> Unit,
     onToggleDirection: () -> Unit,
+    onVisualRequested: () -> Unit = {},
     onDisplayRequested: () -> Unit,
     onManageRequested: () -> Unit,
     onGlobalSearchRequested: () -> Unit,
@@ -426,6 +435,7 @@ internal fun AdvancedFilterSheet(
             }
             item(span = { GridItemSpan(maxLineSpan) }) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = onVisualRequested) { Text("实景编辑") }
                     TextButton(onClick = onDisplayRequested) { Text("显示设置") }
                     TextButton(onClick = onManageRequested) { Text("管理收藏") }
                     TextButton(onClick = onGlobalSearchRequested) { Text("全局搜索") }
@@ -514,8 +524,8 @@ internal fun AdvancedFilterSheet(
     }
 }
 
-internal fun advancedFilterCount(filters: AdvancedLibraryFilters): Int =
-    (if (filters.subjectType != "all") 1 else 0) +
+internal fun advancedFilterCount(filters: AdvancedLibraryFilters, collectionType: String? = null): Int =
+    (if (filters.subjectType != "all" && filters.subjectType != collectionType) 1 else 0) +
         filters.tagIds.size +
         (if (filters.years.isNotEmpty()) 1 else 0)
 
@@ -523,11 +533,13 @@ internal val SUBJECT_TYPES = listOf(
     "all" to "全部",
     "anime" to "动画",
     "book" to "书籍",
+    "live_action" to "真人影视",
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun HomeCustomizationSheet(
+    onVisual: () -> Unit,
     settings: AppearanceSettings,
     trackerSettings: TrackerSettings,
     onApplyPosterPreset: (CollectionPosterPreset) -> Unit,
@@ -536,7 +548,6 @@ internal fun HomeCustomizationSheet(
     onLayoutSelected: (HomeLayout) -> Unit,
     onDetailLayoutSelected: (DetailLayout) -> Unit,
     onDensitySelected: (ContentDensity) -> Unit,
-    onMotionSelected: (MotionLevel) -> Unit,
     onFontScaleChanged: (Float) -> Unit,
     onCornerScaleChanged: (Float) -> Unit,
     onGridColumnsChanged: (Int) -> Unit,
@@ -564,6 +575,7 @@ internal fun HomeCustomizationSheet(
     onStatusBadgeBackgroundChanged: (StatusBadgeBackground) -> Unit,
     onStatusBadgeColorChanged: (Long) -> Unit,
     onShowCoverRatingChanged: (Boolean) -> Unit,
+    onShowBangumiCardRatingChanged: (Boolean) -> Unit,
     onShowCoverProgressChanged: (Boolean) -> Unit,
     onShowCoverSubjectTypeChanged: (Boolean) -> Unit,
     onShowCoverSeriesCountChanged: (Boolean) -> Unit,
@@ -629,6 +641,7 @@ internal fun HomeCustomizationSheet(
                         )
                     }
                 }
+                Button(onClick = onVisual, modifier = Modifier.fillMaxWidth()) { Text("实景编辑 · 直接点选收藏卡片") }
                 TextButton(onClick = { posterPreset = null; onRestoreEntry(entryAppearance, entryTracker) }) { Text("恢复打开前的设置") }
             }
             item {
@@ -644,7 +657,7 @@ internal fun HomeCustomizationSheet(
                         val packageName = LocalContext.current.packageName
                         val sample = AnimeEntity(title = "山间来信", status = "在看", rating = 88,
                             coverUrl = "android.resource://$packageName/drawable/preview_cover",
-                            watchedEpisodes = 3, totalEpisodes = 12, broadcastDay = 4)
+                            watchedEpisodes = 3, totalEpisodes = 12, broadcastDay = 4).withCardRatingPreview()
                         Text(if (preset == CollectionPosterPreset.CLASSIC) "标题和进度叠放在封面底部，评分显示在角落。应用后切换到海报墙。"
                             else "标题显示在封面上，进度与更新日期显示在下方。应用后切换到海报墙。")
                         Box(Modifier.padding(vertical = 8.dp).width(132.dp)) {
@@ -782,6 +795,7 @@ internal fun HomeCustomizationSheet(
             item { ToggleSetting("显示作品标题", settings.showTitle, onShowTitleChanged) }
             item { ToggleSetting("显示观看状态", settings.showStatus, onShowStatusChanged) }
             item { ToggleSetting("显示评分", settings.showRating, onShowRatingChanged) }
+            item { CardRatingSourceSetting(trackerSettings.showBangumiCardRating, onShowBangumiCardRatingChanged) }
             item { ToggleSetting("显示观看进度", settings.showProgress, onShowProgressChanged) }
             if (!simple) item {
                 Row(
@@ -803,7 +817,7 @@ internal fun HomeCustomizationSheet(
             if (!simple) {
             item { SettingLabel("海报封面信息") }
             item { ToggleSetting("封面显示状态", trackerSettings.showCoverStatus, onShowCoverStatusChanged) }
-            item { StatusBadgeControls(trackerSettings, onStatusBadgeBackgroundChanged, onStatusBadgeColorChanged) }
+            item { StatusBadgeControls(trackerSettings, onStatusBadgeBackgroundChanged, onStatusBadgeColorChanged, filled = settings.statusChipFilled) }
             item { ToggleSetting("封面显示评分", trackerSettings.showCoverRating, onShowCoverRatingChanged) }
             item { ToggleSetting("封面显示进度", trackerSettings.showCoverProgress, onShowCoverProgressChanged) }
             item {
@@ -1069,18 +1083,6 @@ internal fun HomeCustomizationSheet(
                     }
                 }
             }
-            item {
-                SettingLabel("动画强度")
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(MotionLevel.entries) { level ->
-                        FilterChip(
-                            selected = settings.motionLevel == level,
-                            onClick = { onMotionSelected(level) },
-                            label = { Text(level.displayName) },
-                        )
-                    }
-                }
-            }
             }
             item {
                 SettingLabel("字体缩放 · ${(settings.fontScale * 100).toInt()}%")
@@ -1167,20 +1169,50 @@ internal fun ToggleSetting(
     }
 }
 
-internal fun progressLabel(anime: AnimeEntity): String =
-    if (anime.totalEpisodes > 0) {
-        "已看 ${anime.watchedEpisodes} / ${anime.totalEpisodes} 集"
-    } else {
-        "已看 ${anime.watchedEpisodes} 集"
-    }
+internal fun progressLabel(anime: AnimeEntity): String {
+    val verb = if (anime.subjectType.isBookSubjectType()) "已读" else "已看"
+    val total = if (anime.totalEpisodes > 0) " / ${anime.totalEpisodes}" else ""
+    return "$verb ${anime.watchedEpisodes}$total ${episodeUnitLabel(anime.subjectType)}"
+}
 
 @Composable
-internal fun SeriesQuickEditButton(item: LibraryDisplayItem.SeriesItem, modifier: Modifier = Modifier) {
+internal fun SeriesQuickEditButton(
+    item: LibraryDisplayItem.SeriesItem,
+    modifier: Modifier = Modifier,
+    trackerSettings: TrackerSettings = TrackerSettings(),
+) {
     val action = LocalSeriesQuickEdit.current ?: return
-    IconButton(onClick = { action(item) }, modifier = modifier.size(48.dp)) {
-        Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f)) {
-            Icon(AppIcons.Edit, contentDescription = "快速编辑系列「${item.title}」中的作品",
-                modifier = Modifier.padding(7.dp).size(18.dp), tint = MaterialTheme.colorScheme.primary)
+    val style = fieldStyle(Part.SERIES_EDIT_BUTTON)
+    val visualSize = trackerSettings.seriesQuickEditSizeDp.coerceIn(18, 38).dp
+    val touchSize = maxOf(visualSize, 32.dp)
+    val iconSize = (trackerSettings.seriesQuickEditSizeDp * 0.54f).dp.coerceIn(10.dp, 22.dp)
+    val fillColor = style?.fill?.takeIf { it >= 0L }?.let(::Color)
+        ?: MaterialTheme.colorScheme.surface.copy(alpha = trackerSettings.seriesQuickEditOpacity.coerceIn(0.2f, 1.0f))
+    val inkColor = style?.ink?.takeIf { it >= 0L }?.let(::Color) ?: MaterialTheme.colorScheme.primary
+    Box(
+        modifier = modifier
+            .visual(Part.SERIES_EDIT_BUTTON, badge = true)
+            .size(touchSize)
+            .semantics {
+                role = androidx.compose.ui.semantics.Role.Button
+                contentDescription = "快速编辑系列「${item.title}」中的作品"
+            }
+            .clickable(onClick = { action(item) }),
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = fillColor,
+            modifier = Modifier.size(visualSize),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    AppIcons.Edit,
+                    contentDescription = null,
+                    modifier = Modifier.size(iconSize),
+                    tint = inkColor,
+                )
+            }
         }
     }
 }

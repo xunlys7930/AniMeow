@@ -23,10 +23,36 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+/** Per-gesture sampling. Small pointer jitter reuses the last sync frame. */
+internal class DragPreviewSamples {
+    private var lastSuccess: Long? = null
+    private var misses = 0
+    val exhausted get() = misses >= 2
+
+    fun needsFrame(targetMs: Long): Boolean =
+        !exhausted && (lastSuccess?.let { kotlin.math.abs(targetMs - it) >= 1000L } ?: true)
+
+    fun record(targetMs: Long, success: Boolean) {
+        if (success) {
+            lastSuccess = targetMs
+            misses = 0
+        } else {
+            misses++
+        }
+    }
+}
+
+private const val FRAME_BYTES = 12L * 1024 * 1024
+private const val DRAG_BYTES = 2 * FRAME_BYTES
+
 /** Uses playback demuxers for HLS as well as MP4, without seeking the visible player. */
 internal class PlaybackPreview(private val context: Context, private val session: PlaybackSession) : AutoCloseable {
     private var extractor: FrameExtractor? = null
     private val bytes = AtomicLong()
+    private val dragBytes = AtomicLong()
+
+    fun startDrag() { dragBytes.set(0) }
+    val budgetExhausted get() = dragBytes.get() >= DRAG_BYTES
     @Volatile private var started = 0L
 
     suspend fun frame(target: Long): Bitmap? = withContext(Dispatchers.Main.immediate) {
@@ -42,9 +68,15 @@ internal class PlaybackPreview(private val context: Context, private val session
                     val upstream = factory.createDataSource()
                     object : DataSource by upstream {
                         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-                            if (bytes.get() >= 12L * 1024 * 1024 || SystemClock.elapsedRealtime() - started > 8000)
+                            val remaining = minOf(FRAME_BYTES - bytes.get(), DRAG_BYTES - dragBytes.get())
+                            if (remaining <= 0 || SystemClock.elapsedRealtime() - started > 8000)
                                 throw IOException("Preview read budget exhausted")
-                            return upstream.read(buffer, offset, length).also { if (it > 0) bytes.addAndGet(it.toLong()) }
+                            return upstream.read(buffer, offset, minOf(length, remaining.toInt())).also {
+                                if (it > 0) {
+                                    bytes.addAndGet(it.toLong())
+                                    dragBytes.addAndGet(it.toLong())
+                                }
+                            }
                         }
                     }
                 }

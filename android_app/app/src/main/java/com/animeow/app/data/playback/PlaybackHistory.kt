@@ -1,5 +1,9 @@
 package com.animeow.app.data.playback
 
+import com.animeow.app.data.local.supportsPlayback
+import com.animeow.app.data.local.RoundState
+import com.animeow.app.data.local.WatchRound
+
 import android.content.Context
 import androidx.core.content.edit
 import org.json.JSONArray
@@ -24,23 +28,72 @@ internal fun playbackHistoryKey(anime: AnimeEntity): String = java.security.Mess
     .joinToString("") { "%02x".format(it) }
 
 data class PlaybackCheckpoint(val source: String, val workId: String, val episodeId: String,
-    val positionMs: Long = 0, val durationMs: Long = 0, val ranges: List<LongRange> = emptyList(), val handled: Boolean = false)
+    val positionMs: Long = 0, val durationMs: Long = 0, val ranges: List<LongRange> = emptyList(), val handled: Boolean = false,
+    val repeatAnchor: String? = null, val repeatRanges: List<LongRange> = emptyList())
+
+internal fun PlaybackCheckpoint.recordRepeatInterval(
+    round: WatchRound, episode: Int?, start: Long, end: Long,
+): PlaybackCheckpoint {
+    if (round.state != RoundState.ACTIVE || episode != round.episodes.size + 1 || start < 0 || end <= start) return this
+    val previous = if (repeatAnchor == round.progressAnchor) repeatRanges else emptyList()
+    val merged = mergePlaybackRanges(previous, start, end)
+    return if (merged === repeatRanges) this else copy(repeatAnchor = round.progressAnchor, repeatRanges = merged)
+}
+
+internal fun PlaybackCheckpoint.repeatComplete(round: WatchRound, episode: Int?, duration: Long): Boolean =
+    round.state == RoundState.ACTIVE && episode == round.episodes.size + 1 &&
+        repeatAnchor == round.progressAnchor && playbackComplete(repeatRanges, duration)
 
 /** Coverage counts played intervals, so seeking over an episode cannot mark it watched. */
 internal fun mergePlaybackRanges(ranges: List<LongRange>, start: Long, end: Long): List<LongRange> {
     if (start < 0 || end <= start) return ranges
-    val sorted = (ranges + listOf(start..end)).sortedBy { it.first }
-    val result = mutableListOf<LongRange>()
-    for (range in sorted) {
-        val previous = result.lastOrNull()
-        if (previous != null && range.first <= previous.last) result[result.lastIndex] = previous.first..maxOf(previous.last, range.last)
-        else result += range
+    val tail = ranges.lastOrNull()
+    // Samples normally extend the last interval. Avoid sorting and copying a second list
+    // on each player tick, including when replaying a portion already covered.
+    if (tail == null) return listOf(start..end)
+    if (start >= tail.first && start <= tail.last) {
+        if (end <= tail.last) return ranges
+        return ranges.toMutableList().apply { this[lastIndex] = tail.first..end }
     }
-    // shortcut: retain at most 256 disjoint intervals; excessive seeking undercounts rather than falsely completing.
-    return result.take(256)
+    if (start > tail.last) return if (ranges.size < 256) ranges + listOf(start..end) else ranges
+    return normalizedCoverage(ranges + listOf(start..end))
 }
-internal fun playbackComplete(ranges: List<LongRange>, durationMs: Long): Boolean =
-    durationMs >= 30_000 && ranges.sumOf { (it.last - it.first).coerceAtLeast(0) } >= durationMs * 9 / 10
+
+private fun normalizedCoverage(ranges: List<LongRange>): List<LongRange> {
+    val result = mutableListOf<LongRange>()
+    for (range in ranges.sortedBy { it.first }) {
+        if (range.first < 0 || range.last <= range.first) continue
+        val previous = result.lastOrNull()
+        if (previous != null && range.first <= previous.last) {
+            result[result.lastIndex] = previous.first..maxOf(previous.last, range.last)
+        } else if (result.size < 256) result += range
+    }
+    return result
+}
+
+internal fun playbackComplete(ranges: List<LongRange>, durationMs: Long): Boolean {
+    if (durationMs < 30_000) return false
+    val threshold = durationMs - durationMs / 10
+    var covered = 0L
+    var last = -1L
+    for (range in ranges) {
+        if (range.first < 0 || range.last <= range.first) continue
+        if (range.first < last) return playbackComplete(normalizedCoverage(ranges), durationMs)
+        last = range.last
+        if (range.first < durationMs) covered += minOf(range.last, durationMs) - range.first
+        if (covered >= threshold) return true
+    }
+    return false
+}
+
+private fun JSONArray.playedIntervals(): List<LongRange> = normalizedCoverage(
+    (0 until minOf(length(), 256)).mapNotNull { i ->
+        val row = optJSONArray(i) ?: return@mapNotNull null
+        val start = row.optLong(0, -1)
+        val end = row.optLong(1, -1)
+        if (start >= 0 && end > start) start..end else null
+    },
+)
 
 class PlaybackHistory(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("playback_history_v1", Context.MODE_PRIVATE)
@@ -69,15 +122,18 @@ class PlaybackHistory(context: Context) {
         index.edit { remove(key); putBoolean("removed:$key", true) }
     }
     fun read(workKey: String): PlaybackCheckpoint? = decode(workKey)
-    fun readEpisode(workKey: String, source: String, workId: String, episodeId: String): PlaybackCheckpoint? = decode("$workKey:$source:$workId:$episodeId")
+    fun readEpisode(workKey: String, source: String, workId: String, episodeId: String): PlaybackCheckpoint? =
+        decode("$workKey:$source:$workId:$episodeId")?.takeIf {
+            it.source == source && it.workId == workId && it.episodeId == episodeId
+        }
     private fun decode(key: String): PlaybackCheckpoint? = runCatching {
         val root = JSONObject(prefs.getString(key, null) ?: return null)
         val rows = root.optJSONArray("ranges") ?: JSONArray()
         PlaybackCheckpoint(root.getString("source"), root.getString("workId"), root.getString("episodeId"),
             root.optLong("position").coerceAtLeast(0), root.optLong("duration").coerceAtLeast(0),
-            (0 until rows.length()).mapNotNull { i -> val row = rows.optJSONArray(i) ?: return@mapNotNull null
-                val start = row.optLong(0, -1); val end = row.optLong(1, -1)
-                if (start >= 0 && end > start) start..end else null }.take(256), root.optBoolean("handled"))
+            rows.playedIntervals(), root.optBoolean("handled"),
+            (root.opt("repeatAnchor") as? String)?.takeIf { it.isNotBlank() && it.length <= 128 },
+            root.optJSONArray("repeatRanges")?.playedIntervals().orEmpty())
     }.getOrNull()
     fun save(workKey: String, checkpoint: PlaybackCheckpoint) = synchronized(lock) {
         if (index.getBoolean("removed:$workKey", false)) return@synchronized
@@ -85,13 +141,28 @@ class PlaybackHistory(context: Context) {
         val value = JSONObject().put("source", checkpoint.source).put("workId", checkpoint.workId).put("episodeId", checkpoint.episodeId)
             .put("position", checkpoint.positionMs.coerceAtLeast(0)).put("duration", checkpoint.durationMs.coerceAtLeast(0))
             .put("ranges", ranges).put("handled", checkpoint.handled)
-            .put("savedAt", System.currentTimeMillis())
-        val expired = if (prefs.all.size >= 500) prefs.all.entries.sortedBy { runCatching { JSONObject(it.value.toString()).optLong("savedAt") }.getOrDefault(0) }
-            .take(50).map { it.key } else emptyList()
+            .apply {
+                // Device-only evidence. validatedCheckpoint deliberately leaves it out of portable backups.
+                if (checkpoint.repeatAnchor != null && checkpoint.repeatRanges.isNotEmpty()) {
+                    put("repeatAnchor", checkpoint.repeatAnchor)
+                    val played = JSONArray()
+                    checkpoint.repeatRanges.forEach { played.put(JSONArray().put(it.first).put(it.last)) }
+                    put("repeatRanges", played)
+                }
+            }
+            .put("savedAt", System.currentTimeMillis()).toString()
+        val episodeKey = "$workKey:${checkpoint.source}:${checkpoint.workId}:${checkpoint.episodeId}"
+        // Only insertion can exceed the cap. The common resume update needs no full preferences scan.
+        val expired = if (prefs.contains(workKey) && prefs.contains(episodeKey)) emptyList() else {
+            val stored = prefs.all
+            if (stored.size < 500) emptyList() else stored.entries.map { (key, raw) ->
+                key to (parseObject(raw.toString())?.optLong("savedAt") ?: 0L)
+            }.sortedBy { it.second }.take(50).map { it.first }
+        }
         prefs.edit {
             expired.forEach { remove(it) }
-            putString(workKey, value.toString())
-            putString("$workKey:${checkpoint.source}:${checkpoint.workId}:${checkpoint.episodeId}", value.toString())
+            putString(workKey, value)
+            putString(episodeKey, value)
         }
     }
     internal fun backupRows(animes: Sequence<AnimeEntity>): JSONArray = synchronized(lock) {
@@ -125,7 +196,7 @@ class PlaybackHistory(context: Context) {
         for (i in 0 until minOf(rows.length(), 500)) {
             val row = rows.optJSONObject(i) ?: continue
             val anime = targets[row.optLong("animeId")] ?: continue
-            if (anime.deletedAt != null || anime.subjectType != "anime") continue
+            if (anime.deletedAt != null || !anime.subjectType.supportsPlayback()) continue
             val checkpoint = row.optJSONObject("checkpoint")?.validatedCheckpoint()
             if (row.has("checkpoint") && checkpoint == null) continue
             val updatedAt = row.optLong("updatedAt", -1)
@@ -181,12 +252,7 @@ private fun JSONObject.validatedCheckpoint(): JSONObject? {
     for (field in listOf("position", "duration", "savedAt")) result.put(field, optLong(field).coerceAtLeast(0))
     val ranges = optJSONArray("ranges") ?: JSONArray()
     val safeRanges = JSONArray()
-    for (i in 0 until minOf(ranges.length(), 256)) {
-        val range = ranges.optJSONArray(i) ?: continue
-        val start = range.optLong(0, -1)
-        val end = range.optLong(1, -1)
-        if (start >= 0 && end > start) safeRanges.put(JSONArray(listOf(start, end)))
-    }
+    for (interval in ranges.playedIntervals()) safeRanges.put(JSONArray(listOf(interval.first, interval.last)))
     return result.put("ranges", safeRanges).put("handled", optBoolean("handled"))
 }
 

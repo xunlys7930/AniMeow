@@ -64,7 +64,9 @@ internal class PlaybackDownloads private constructor(private val context: Contex
             .setUpstreamDataSourceFactory(spaceCheckedHttp(headers))
         val delegate = DefaultDownloaderFactory(factory, executor).createDownloader(request)
         if (request.mimeType in listOf("application/x-mpegURL", "application/vnd.apple.mpegurl"))
-            VerifiedHlsDownloader(delegate, http(headers), request.uri) else delegate
+            VerifiedHlsDownloader(delegate, http(headers), request.uri, playbackFactory(emptyMap(), true, request.id)) { uri, offset, length ->
+                coversSegment(request.id, uri, offset, length)
+            } else delegate
     }).apply {
         maxParallelDownloads = 2
         requirements = Requirements(Requirements.NETWORK or if (wifiOnly) Requirements.NETWORK_UNMETERED else 0)
@@ -72,6 +74,7 @@ internal class PlaybackDownloads private constructor(private val context: Contex
             override fun onDownloadChanged(downloadManager: DownloadManager, download: Download, finalException: Exception?) {
                 if (finalException != null) prefs.edit { putString("error:${download.request.id}",
                     when {
+                        generateSequence<Throwable>(finalException) { it.cause }.any { it.message?.contains("ANIMEOW_INCOMPLETE") == true } -> "本地索引或视频分段不完整，请重新解析并重试"
                         generateSequence<Throwable>(finalException) { it.cause }.any { it.message?.contains("ANIMEOW_SPACE") == true } -> "空间不足，请释放空间后重试"
                         generateSequence<Throwable>(finalException) { it.cause }.any { it.message?.contains("ANIMEOW_HLS") == true } -> "此来源为直播、加密或不支持的播放列表，暂不支持离线缓存"
                         else -> "下载失败，可重新解析后重试"
@@ -106,6 +109,12 @@ internal class PlaybackDownloads private constructor(private val context: Contex
             }
         }
     }
+    internal fun coversSegment(id: String, uri: Uri, offset: Long, length: Long): Boolean {
+        val key = "$id:$uri"
+        val size = if (length >= 0L) length else
+            ContentMetadata.getContentLength(cache.getContentMetadata(key)) - offset
+        return offset >= 0 && size > 0 && size <= Long.MAX_VALUE - offset && cache.isCached(key, offset, size)
+    }
     fun playbackFactory(headers: Map<String, String>, offline: Boolean, downloadId: String? = null): DataSource.Factory {
         val streaming = CacheDataSource.Factory().setCache(buffer).setUpstreamDataSourceFactory(http(headers))
         return CacheDataSource.Factory().setCache(cache).setCacheWriteDataSinkFactory(null)
@@ -116,14 +125,16 @@ internal class PlaybackDownloads private constructor(private val context: Contex
         manager.downloadIndex.getDownloads().use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.download) } }
     }
     suspend fun find(id: String): Download? = withContext(Dispatchers.IO) { manager.downloadIndex.getDownload(id) }
-    suspend fun enqueue(info: PlaybackDownloadInfo, stream: PlaybackStream) {
+    suspend fun enqueue(info: PlaybackDownloadInfo, stream: PlaybackStream, repairId: String? = null) {
         check(stream.mimeType in listOf("video/mp4", "application/x-mpegURL", "application/vnd.apple.mpegurl")) { "此视频格式暂不支持缓存" }
         check(availableBytes >= 100L * 1024 * 1024) { "可用空间不足 100 MB，请释放空间后再缓存" }
         val id = playbackDownloadId(info.workKey, info.source, info.work.id, info.episode.id)
         val old = find(id)
-        if (old?.state == Download.STATE_COMPLETED) return
+        if (repairId != null) {
+            check(id == repairId && old?.state == Download.STATE_COMPLETED) { "任务已变化，请刷新" }
+        } else if (old?.state == Download.STATE_COMPLETED) return
         // Expiring URLs can identify different bytes. Remove an old failed request before replacing its URL.
-        if (old != null && old.request.uri.toString() != stream.url) {
+        if (old != null && (repairId != null || old.request.uri.toString() != stream.url)) {
             remove(id)
             var remaining = 100
             while (find(id) != null && remaining-- > 0) delay(50)

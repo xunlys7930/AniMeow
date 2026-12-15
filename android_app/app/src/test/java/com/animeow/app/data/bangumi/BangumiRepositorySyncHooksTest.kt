@@ -41,6 +41,30 @@ class BangumiRepositorySyncHooksTest {
     }
 
     @Test
+    fun rebindDoesNotCarryOverOldEpisodesOrClearNewQueue() = runBlocking {
+        enableToggles()
+        val id = linkedAnime(watched = 2, total = 12, status = "在看")
+        val dao = database.libraryDao()
+        repository.incrementProgress(id)
+        val old = dao.getBangumiPendingSyncs().single()
+        val rebound = dao.getAnime(id)!!.copy(externalId = (old.subjectId + 1).toString())
+        dao.updateAnime(rebound)
+        assertTrue(!old.matchesBinding(rebound))
+        repository.incrementProgress(id)
+        val next = dao.getBangumiPendingSyncs().single()
+        assertTrue(next.matchesBinding(rebound))
+        assertEquals(setOf(4), BangumiEpisodeDelta.decode(next.payloadJson).add)
+        dao.deleteBangumiPendingSyncIfPayload(id, old.kind, next.payloadJson, old.subjectId, next.createdAt)
+        assertEquals(next, dao.getBangumiPendingSyncs().single())
+        dao.clearBangumiPendingSync()
+        val live = rebound.copy(subjectType = "live_action")
+        dao.updateAnime(live)
+        assertTrue(!next.matchesBinding(live))
+        repository.incrementProgress(id)
+        assertTrue(dao.getBangumiPendingSyncs().isEmpty())
+    }
+
+    @Test
     fun incrementProgressQueuesEpisodeAndAutoCompletionStatus() = runBlocking {
         enableToggles()
         val id = linkedAnime(watched = 11, total = 12, status = "在看")

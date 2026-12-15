@@ -1,5 +1,6 @@
 package com.animeow.app.ui.navigation
 
+import com.animeow.app.ui.search.ToolNames
 import android.net.Uri
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -30,6 +31,7 @@ import com.animeow.app.ui.icons.IconGlyph
 import com.animeow.app.ui.playback.PlaybackActivity
 import com.animeow.app.ui.preferences.customizationSection
 import com.animeow.app.ui.preferences.customizationSections
+import com.animeow.app.ui.reader.RecentBookReadingSheet
 import com.animeow.app.ui.screens.DiscoveryDisplaySheet
 import com.animeow.app.ui.tracker.rememberEbookImport
 import androidx.navigation.NavType
@@ -40,6 +42,7 @@ import com.animeow.app.ui.search.GlobalSearchAction
 import com.animeow.app.ui.search.GlobalSearchScreen
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavHostController
+import com.animeow.app.ui.components.LocalAnimeSharedTransitionState
 import com.animeow.app.ui.navigation.appComposable as composable
 import com.animeow.app.util.runCatchingCancellable
 import kotlinx.coroutines.launch
@@ -51,7 +54,9 @@ internal fun NavGraphBuilder.searchRoutes(navController: NavHostController, sett
         arguments = listOf(navArgument("scope") { type = NavType.StringType; defaultValue = "all" }),
     ) {
         val context = LocalContext.current
+        val sharedTransitionState = LocalAnimeSharedTransitionState.current
         val importEbook = rememberEbookImport { navController.navigate(it) }
+        var showRecentBooks by rememberSaveable { mutableStateOf(false) }
         var showBangumiSync by rememberSaveable { mutableStateOf(false) }
         fun page(title: String, subtitle: String, keywords: String, icon: IconGlyph, route: String) =
             GlobalSearchAction(title, subtitle, keywords, icon) { navController.navigate(route) }
@@ -62,7 +67,10 @@ internal fun NavGraphBuilder.searchRoutes(navController: NavHostController, sett
         GlobalSearchScreen(
             onBack = navController::navigateUp,
             onAnimeClick = { navController.navigate("anime/$it") },
-            onSeriesClick = { navController.navigate("series/$it") },
+            onSeriesClick = {
+                sharedTransitionState?.clearSeriesOrigin(it)
+                navController.navigate("series/$it")
+            },
             onTagClick = { navController.navigate("tags/$it") },
             onCharacterClick = { navController.navigate("$CHARACTERS_ROUTE?characterId=$it") },
             onGroupClick = { navController.navigate("$CHARACTER_GROUPS_ROUTE?groupId=$it") },
@@ -144,17 +152,17 @@ internal fun NavGraphBuilder.searchRoutes(navController: NavHostController, sett
                     AppIcons.CloudDone,
                 ) { _ -> navController.navigate(CLOUD_ACCOUNT_ROUTE) },
                 GlobalSearchAction(
-                    "导入原版与完整备份",
-                    "兼容原版 ZIP / SQLite，并支持原生完整备份",
-                    "原版 旧版 数据库 sqlite zip 迁移 导出完整备份 恢复原生备份",
-                    AppIcons.Storage,
-                ) { _ -> navController.navigate("$PROFILE_TOOLS_ROUTE?section=data") },
-                GlobalSearchAction(
                     "Excel / CSV 搬家",
                     "自定义列映射、预检、批量导入与导出",
                     "excel csv xlsx 表格 导入 导出",
                     AppIcons.Table,
                 ) { _ -> navController.navigate(SPREADSHEET_TRANSFER_ROUTE) },
+                GlobalSearchAction(
+                    "补齐本机缺少的收藏",
+                    "从仅 Bangumi 列表批量添加到本机，不上传",
+                    "bangumi bgm 快速同步 补齐 批量添加 特摄同步 真人影视 仅远端",
+                    AppIcons.CloudDownload,
+                ) { _ -> navController.navigate(BANGUMI_ADD_ROUTE) },
                 GlobalSearchAction(
                     "同步本机收藏到 Bangumi",
                     "对比本机与 Bangumi 收藏差异，批量上传进度、状态与评分",
@@ -246,12 +254,6 @@ internal fun NavGraphBuilder.searchRoutes(navController: NavHostController, sett
                     AppIcons.Tune,
                 ) { _ -> navController.navigate(customizationRoute(section = "nav")) },
                 GlobalSearchAction(
-                    "经典模式",
-                    "切换经典或现代界面，保留资料和账号",
-                    "经典 原版 旧版 现代 模式 界面 切换",
-                    AppIcons.SwapVertical,
-                ) { _ -> navController.navigate("$SETTINGS_ROUTE?section=help") },
-                GlobalSearchAction(
                     "社区样式",
                     "在信息流与图片瀑布流之间切换社区浏览方式",
                     "社区 样式 浏览 信息流 瀑布流 切换 帖子 列表",
@@ -292,6 +294,9 @@ internal fun NavGraphBuilder.searchRoutes(navController: NavHostController, sett
                 page("音声收藏", "查看与管理收听记录", "音声库 ASMR 广播剧 DLsite RJ 在听", AppIcons.Book, AUDIO_COLLECTION_ROUTE),
                 page("在线游戏", "搜索公共游戏资料", "游戏发现 游戏热榜 Galgame VNDB", AppIcons.Discover, GAME_DISCOVERY_ROUTE),
                 page("手动创建动画", "填写作品资料和观看进度", "手动添加 新建 动画 番剧", AppIcons.Add, EDITOR_ROUTE),
+                page("用自定义状态标记二刷", "仅作分类，不改变进度或记录", "二刷 二周目 重新看 重温 重看 再看一遍", AppIcons.Settings, LIBRARY_MANAGEMENT_ROUTE),
+                page("B 站追番清单", "从本机文件预览动画，暂不支持 UID 在线读取", "B站 哔哩哔哩 bilibili UID 我有B站UID 搬家 导入追番 旧追番清单", AppIcons.Table, FOLLOW_LIST_ROUTE),
+                page("小说下载", "查看、续读或移除已下载的小说", "下载的小说在哪 续读 找回下载的小说 离线阅读", AppIcons.Book, NOVELIA_DOWNLOADS_ROUTE),
                 page("创建书籍", "手动添加小说、轻小说或漫画", "新建 手动添加 书籍 小说 阅读", AppIcons.Book, BOOK_EDITOR_ROUTE),
                 page("缓存管理", "查看存储占用与清理缓存", "清理 空间 电子书插图 图片 缓冲", AppIcons.Storage, CACHE_ROUTE),
                 page("更新日志", "查看版本改动", "版本 新功能 更新记录 changelog", AppIcons.History, CHANGELOG_ROUTE),
@@ -303,19 +308,74 @@ internal fun NavGraphBuilder.searchRoutes(navController: NavHostController, sett
                 page("Bangumi 同步设置", "连接账号、选择自动同步和访问方式", "bgm 绑定 授权 收藏 双向合并 直连 中继", AppIcons.Sync, CLOUD_ACCOUNT_ROUTE),
                 page("桌面图标与启动封面", "选择桌面图标和启动画面", "启动图标 启动画面 品牌 app icon", AppIcons.Palette, BRANDING_ROUTE),
                 GlobalSearchAction("导入本地电子书", "从手机选择 TXT 或 EPUB", "本地小说 轻小说 电子书 TXT EPUB 阅读", AppIcons.FileOpen) { importEbook() },
-                GlobalSearchAction("播放历史", "查看最近观看、继续播放或重播", "观看记录 断点 续播 历史记录", AppIcons.History) { context.startActivity(PlaybackActivity.history(context)) },
-                GlobalSearchAction("动画离线缓存", "查看下载任务与已缓存集数", "离线 下载 缓存集数 视频下载", AppIcons.Download) { context.startActivity(PlaybackActivity.downloads(context)) },
                 GlobalSearchAction("Bangumi 同步状态", "查看同步队列和失败原因，或立即重试", "bgm 自动同步 进度 评分 队列 在首页显示同步状态 显示Bangumi同步状态", AppIcons.Sync) { showBangumiSync = true },
                 GlobalSearchAction("自定义发现页", "设置列表、网格与结果密度", "紧凑信息列表 紧凑封面网格 发现显示 搜索结果 预设", AppIcons.Tune) { openPageAction(PageAction.CUSTOMIZE_DISCOVERY) },
                 GlobalSearchAction("定制追番日历页", "设置日历视图与显示样式", "日历设置 周视图 月视图 议程 封面", AppIcons.Tune) { openPageAction(PageAction.CUSTOMIZE_CALENDAR) },
+            ) + toolSearchActions(
+                navigate = { navController.navigate(it) },
+                openHistory = { context.startActivity(PlaybackActivity.history(context)) },
+                openDownloads = { context.startActivity(PlaybackActivity.downloads(context)) },
+            ) + readingSearchActions(
+                navigate = { navController.navigate(it) },
+                openRecent = { showRecentBooks = true },
             ),
             indexedActions = customizationSearchActions { navController.navigate(it) },
         )
+        if (showRecentBooks) {
+            RecentBookReadingSheet(
+                onDismiss = { showRecentBooks = false },
+                onOpenAnimeDetail = { id ->
+                    sharedTransitionState?.clearOrigin(id)
+                    navController.navigate("anime/$id")
+                },
+            )
+        }
         if (showBangumiSync) BangumiSyncStatusDialog(onDismiss = { showBangumiSync = false })
     }
 }
 
-private fun customizationSearchActions(navigate: (String) -> Unit): List<GlobalSearchAction> {
+internal fun toolSearchActions(
+    navigate: (String) -> Unit,
+    openHistory: () -> Unit,
+    openDownloads: () -> Unit,
+) = listOf(
+    GlobalSearchAction(ToolNames.ALL, "我的 → 全部工具", ToolNames.ALL_ALIASES, AppIcons.Grid) {
+        navigate(PROFILE_TOOLS_ROUTE)
+    },
+    GlobalSearchAction(ToolNames.CATEGORIES, "选择收藏与发现中可见的分类", ToolNames.CATEGORY_ALIASES, AppIcons.Tune) {
+        navigate("$PROFILE_TOOLS_ROUTE?section=categories")
+    },
+    GlobalSearchAction(
+        "导入原版与完整备份", "全部工具 → 数据与迁移 → 导入旧版数据、从备份恢复或导出完整备份",
+        "原版 旧版 数据库 sqlite zip 迁移 导入原版数据 恢复原生备份 本地备份", AppIcons.Storage,
+    ) { navigate("$PROFILE_TOOLS_ROUTE?section=data") },
+    GlobalSearchAction(ToolNames.LIVE, "搜索真人剧集、电影和特摄", ToolNames.LIVE_ALIASES, AppIcons.Search) {
+        navigate(LIVE_SEARCH_ROUTE)
+    },
+    GlobalSearchAction(
+        "观看记录", "按集号或日期查打卡明细，也可选作品开始二刷",
+        "哪天看的 第几集 每集时间 打卡明细 观看记录 二刷 二周目 重新看 重温 重看 再看一遍", AppIcons.History,
+    ) { navigate(WORK_RECORDS_ROUTE) },
+    GlobalSearchAction(ToolNames.HISTORY, "查看本机播放位置，续播或重播", ToolNames.HISTORY_ALIASES, AppIcons.History) {
+        openHistory()
+    },
+    GlobalSearchAction(ToolNames.DOWNLOADS, "查看视频下载任务和已缓存集数", ToolNames.DOWNLOAD_ALIASES, AppIcons.Download) {
+        openDownloads()
+    },
+)
+
+internal fun readingSearchActions(navigate: (String) -> Unit, openRecent: () -> Unit) = listOf(
+    GlobalSearchAction(
+        "获取小说", "在 Novelia 或 Mojimoon 搜索书名，选择要读的卷和版本",
+        "找小说 搜小说 在线搜书 轻小说 文库 下载小说 EPUB", AppIcons.Book,
+    ) { navigate(NOVELIA_ROUTE) },
+    GlobalSearchAction(
+        "最近阅读", "续读本地电子书和已下载的小说，查看同步的阅读记录",
+        "继续阅读 续读 阅读历史 上次读到哪 最近读过的书 开源阅读", AppIcons.History,
+    ) { openRecent() },
+)
+
+internal fun customizationSearchActions(navigate: (String) -> Unit): List<GlobalSearchAction> {
     val sections = customizationSections.map { section ->
         GlobalSearchAction(section.title, section.summary, section.keywords.joinToString(" "), AppIcons.Settings) {
             navigate(customizationRoute(section = section.key))
@@ -335,13 +395,22 @@ private fun customizationSearchActions(navigate: (String) -> Unit): List<GlobalS
 
 private fun NavGraphBuilder.searchMediaRoutes(navController: NavHostController, settings: AppearanceSettings) {
     val mediaId = navArgument("id") { type = NavType.LongType; defaultValue = 0L }
-    val openSeries: (Long) -> Unit = { navController.navigate("series/$it") }
     composable("$GAME_COLLECTION_ROUTE?id={id}", arguments = listOf(mediaId)) { entry ->
+        val sharedTransitionState = LocalAnimeSharedTransitionState.current
+        val openSeries: (Long) -> Unit = {
+            sharedTransitionState?.clearSeriesOrigin(it)
+            navController.navigate("series/$it")
+        }
         SearchMediaPage("游戏收藏", navController::navigateUp) { modifier ->
             GameScreen(settings, modifier, onSeriesOpen = openSeries, initialGameId = entry.arguments?.getLong("id") ?: 0L)
         }
     }
     composable("$AUDIO_COLLECTION_ROUTE?id={id}", arguments = listOf(mediaId)) { entry ->
+        val sharedTransitionState = LocalAnimeSharedTransitionState.current
+        val openSeries: (Long) -> Unit = {
+            sharedTransitionState?.clearSeriesOrigin(it)
+            navController.navigate("series/$it")
+        }
         SearchMediaPage("音声收藏", navController::navigateUp) { modifier ->
             AudioWorkScreen(modifier, onSeriesOpen = openSeries, initialWorkId = entry.arguments?.getLong("id") ?: 0L)
         }

@@ -91,10 +91,26 @@ FunctionEnd
   ${AndIf} $OptAutostartChecked = ${BST_CHECKED}
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}" '"$INSTDIR\${MAINBINARYNAME}.exe"'
   ${EndIf}
+
+  ; 通知 Windows Shell 刷新图标缓存，避免覆盖升级更换图标后任务栏与桌面仍显示旧图标
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x0000, p 0, p 0)'
+  ${If} ${RunningX64}
+    ${If} ${FileExists} "$WINDIR\Sysnative\ie4uinit.exe"
+      ExecWait '"$WINDIR\Sysnative\ie4uinit.exe" -show'
+    ${EndIf}
+  ${Else}
+    ${If} ${FileExists} "$SYSDIR\ie4uinit.exe"
+      ExecWait '"$SYSDIR\ie4uinit.exe" -show'
+    ${EndIf}
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
+    ReadRegStr $0 HKCU "Software\Classes\animeow\shell\open\command" ""
+    ${If} $0 == '"$INSTDIR\${MAINBINARYNAME}.exe" "%1"'
+      DeleteRegKey HKCU "Software\Classes\animeow"
+    ${EndIf}
     !insertmacro AniMeowFindLegacyStudio
     ${If} $R6 != ""
     ${AndIf} $R6 != $INSTDIR

@@ -1,7 +1,8 @@
+import { PanelGrip } from './PanelGrip'
 import React, { memo, useEffect, useMemo, useRef, useState } from 'react'
 import appIconUrl from '../assets/app-icon.png'
 import { useSlidingIndicator } from '../hooks/useSlidingIndicator'
-import type { DesktopSettings } from '../types'
+import type { DesktopSettings, WatchStatusItem } from '../types'
 import {
   selectSidebarSeries,
   type CarrierFilter,
@@ -9,12 +10,17 @@ import {
   type SmartFilter
 } from '../utils/curatorFilters'
 import type { MaintenanceSection } from './LibraryMaintenanceModal'
+import { SidebarCategories, useCategoryNavigation } from './SidebarCategories'
+import { SidebarStatusFilter } from './SidebarStatusFilter'
 
 interface StudioSidebarProps {
+  personal?: React.ReactNode
   showSidebar: boolean
   hasBootstrapped: boolean
   activeTab: string
   carrierFilter: CarrierFilter
+  statusFilter: string
+  watchStatuses: WatchStatusItem[]
   smartFilter: SmartFilter
   seriesFilter: string | null
   counts: LibraryCountsSummary
@@ -24,6 +30,7 @@ interface StudioSidebarProps {
   onDragMouseDown: (e: React.MouseEvent<HTMLElement>) => void
   onCollapseSidebar: () => void
   onSelectCarrier: (carrier: CarrierFilter) => void
+  onSelectStatus: (status: string) => void
   onToggleSmartFilter: (filter: Exclude<SmartFilter, 'none'>) => void
   onResetSmartFilter: () => void
   onToggleSeriesFilter: (seriesName: string) => void
@@ -37,10 +44,13 @@ interface StudioSidebarProps {
 
 /** 左侧藏品筛选侧栏：承载载体分类树、快捷筛选、系列列表及底部固定管理与工具入口。 */
 export const StudioSidebar: React.FC<StudioSidebarProps> = memo(function StudioSidebar({
+  personal,
   showSidebar,
   hasBootstrapped,
   activeTab,
   carrierFilter,
+  statusFilter,
+  watchStatuses,
   smartFilter,
   seriesFilter,
   counts,
@@ -50,6 +60,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = memo(function StudioS
   onDragMouseDown,
   onCollapseSidebar,
   onSelectCarrier,
+  onSelectStatus,
   onToggleSmartFilter,
   onResetSmartFilter,
   onToggleSeriesFilter,
@@ -65,17 +76,10 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = memo(function StudioS
   const [smartSectionOpen, setSmartSectionOpen] = useState<boolean>(false)
   const smartSectionUserToggledRef = useRef<boolean>(false)
   const hasAutoExpandedSidebarRef = useRef<boolean>(false)
-  const [bookSubmenuOpen, setBookSubmenuOpen] = useState<boolean>(false)
   const [seriesSidebarLimit, setSeriesSidebarLimit] = useState<number>(8)
-  const carrierGroupRef = useRef<HTMLDivElement | null>(null)
+  const { scrollRef, navigation } = useCategoryNavigation(carrierFilter, activeTab === 'curator' && !seriesFilter, onSelectCarrier)
   const smartGroupRef = useRef<HTMLDivElement | null>(null)
 
-  const carrierIndicator = useSlidingIndicator(
-    carrierGroupRef,
-    '.tree-item.active',
-    [activeTab, carrierFilter, seriesFilter, bookSubmenuOpen, counts.total],
-    { axis: 'y', stretchOnMove: true }
-  )
   const smartIndicator = useSlidingIndicator(
     smartGroupRef,
     '.tree-item.active',
@@ -106,8 +110,9 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = memo(function StudioS
     <aside
       className={`studio-sidebar ${showSidebar ? 'is-open' : 'is-collapsed'}`}
       aria-hidden={!showSidebar}
+      inert={!showSidebar}
     >
-      <div className="studio-sidebar-inner">
+      {showSidebar&&<PanelGrip/>}<div className="studio-sidebar-inner">
         <div
           className="sidebar-masthead"
           onMouseDown={onDragMouseDown}
@@ -129,82 +134,20 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = memo(function StudioS
           </button>
         </div>
 
-        <div className="sidebar-scroll">
-          <div>
-            <div className="tree-group-title">
-              <span>藏品分类</span>
-            </div>
-            <div
-              ref={carrierGroupRef}
-              className={`tree-pill-group ${carrierIndicator.box ? 'has-sliding-pill' : ''}`}
-            >
-              {carrierIndicator.box && (
-                <span
-                  ref={carrierIndicator.indicatorRef}
-                  className="sliding-pill tree-sliding-pill"
-                  aria-hidden="true"
-                  style={{
-                    width: carrierIndicator.box.width,
-                    height: carrierIndicator.box.height,
-                    transform: `translate3d(${carrierIndicator.box.left}px, ${carrierIndicator.box.top}px, 0)`
-                  }}
-                />
-              )}
-              {(
-                [
-                  ['all', '全部藏品', counts.total, false],
-                  ['anime', '动画番剧', counts.anime, false],
-                  ['book', '轻小说与漫画', counts.book, false],
-                  ['book:novel', '小说 / 轻小说', counts.bookNovel, true],
-                  ['book:manga', '漫画', counts.bookManga, true],
-                  ['book:other', '其他', counts.bookOther, true],
-                  ['game', 'Galgame 与游戏', counts.game, false],
-                  ['audio', '音声与 ASMR', counts.audio, false]
-                ] as const
-              )
-                .filter(([, , , indented]) => !indented || bookSubmenuOpen || carrierFilter.startsWith('book:'))
-                .map(([key, label, cnt, indented]) => (
-                  <button
-                    key={key}
-                    className={`tree-item ${activeTab === 'curator' && carrierFilter === key && !seriesFilter ? 'active' : ''}`}
-                    style={
-                      indented
-                        ? { paddingLeft: 24, fontSize: '0.9231rem', opacity: 0.92 }
-                        : undefined
-                    }
-                    onClick={() => onSelectCarrier(key)}
-                  >
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                      {key === 'book' && (
-                        <span
-                          className="tree-sub-toggle"
-                          role="button"
-                          tabIndex={0}
-                          title={bookSubmenuOpen || carrierFilter.startsWith('book:') ? '收起书籍细分' : '展开小说 / 漫画细分'}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            setBookSubmenuOpen((v) => !v)
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault()
-                              e.stopPropagation()
-                              setBookSubmenuOpen((v) => !v)
-                            }
-                          }}
-                        >
-                          {bookSubmenuOpen || carrierFilter.startsWith('book:') ? '▾' : '▸'}
-                        </span>
-                      )}
-                      <span>{indented ? `└ ${label}` : label}</span>
-                    </span>
-                    <span className="tree-count">{cnt}</span>
-                  </button>
-                ))}
-            </div>
+        <div className="sidebar-scroll" ref={scrollRef}>
+          {personal}
+          <SidebarCategories {...navigation} counts={counts} />
+
+          <div data-flip-key="statuses">
+            <SidebarStatusFilter
+              value={statusFilter}
+              availableStatuses={counts.availableStatuses}
+              watchStatuses={watchStatuses}
+              onSelect={onSelectStatus}
+            />
           </div>
 
-          <div>
+          <div data-flip-key="smart">
             <div className="tree-group-title">
               <span
                 style={{ cursor: 'pointer', userSelect: 'none' }}
@@ -264,7 +207,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = memo(function StudioS
           </div>
 
           {(counts.allSeries.length > 0 || counts.total > 0) && (
-            <div>
+            <div data-flip-key="series">
               <div className="tree-group-title">
                 <span
                   style={{ cursor: 'pointer', userSelect: 'none' }}

@@ -16,6 +16,9 @@ pub mod schema;
 pub mod studio_features;
 pub mod taxonomy;
 pub mod title_align;
+pub mod collection_batch;
+pub mod reader;
+pub mod rewatch;
 pub mod watch_records;
 mod trash;
 

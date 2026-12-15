@@ -90,7 +90,7 @@ internal fun PlaybackWorkHeader(
                 Text(state.anime?.title ?: session?.work?.title ?: state.work?.title.orEmpty(),
                     Modifier.weight(1f), maxLines = if (LocalDensity.current.fontScale >= 1.35f) 2 else 1,
                     overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                Text("已看 $watched" + (total?.let { " / $it" } ?: " 集"), softWrap = false,
+                Text(state.repeatProgress ?: ("已看 $watched" + (total?.let { " / $it" } ?: " 集")), softWrap = false,
                     color = tokens.colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = PlaybackTabularNumbers))
             }
         }
@@ -108,7 +108,12 @@ internal fun PlaybackWorkHeader(
                 SuggestionChip(cacheEpisode, { Text("缓存本集", maxLines = 1) }, icon = { AppIcon(AppIcons.Download, null, Modifier.size(16.dp)) },
                     enabled = !state.downloadBusy, shape = tokens.capsule, modifier = Modifier.heightIn(min = 48.dp))
             }
-            PlaybackStatusBadge(if (state.settings.autoMarkProgress) "自动记集已开启" else "自动记集已关闭")
+            PlaybackStatusBadge(when {
+                state.repeatPaused -> "重看已暂停，不自动记集"
+                !state.settings.autoMarkProgress -> "自动记集已关闭"
+                state.repeatProgress != null -> "自动记录本轮进度"
+                else -> "自动记集已开启"
+            })
         }
         if (state.undo == null) state.notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
     }
@@ -302,10 +307,6 @@ internal fun PlaybackCover(url: String?, source: String? = null, modifier: Modif
                 // Source images, like source videos, are read directly without account credentials.
                 diskCacheKey("playback-cover:$url")
                 addHeader("User-Agent", "Mozilla/5.0 (compatible; AniMeow/2.2.0)")
-                when (source) {
-                    "giri" -> addHeader("Referer", "https://ani.girigirilove.com/")
-                    "seven" -> addHeader("Referer", "https://www.7sefun.top/")
-                }
             }
         }.build()
     }
@@ -821,7 +822,7 @@ internal fun PlaybackSettingsContent(settings: PlaybackSettings, update: (Playba
         }
         Text("切换布局保留当前播放", style = MaterialTheme.typography.bodySmall)
         HorizontalDivider()
-        Text("画质增强／超分", style = MaterialTheme.typography.titleMedium)
+        Text("画质增强／超分 · 已选${settings.upscale.title}", style = MaterialTheme.typography.titleMedium)
         Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             PlaybackUpscale.entries.forEach { mode ->
                 PlaybackOptionRow(mode.title, mode.description, settings.upscale == mode) { update(settings.copy(upscale = mode)) }

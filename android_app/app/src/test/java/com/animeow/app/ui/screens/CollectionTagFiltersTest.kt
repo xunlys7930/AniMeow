@@ -1,11 +1,19 @@
 package com.animeow.app.ui.screens
 
+import com.animeow.app.ui.tracker.AdvancedLibraryFilters
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CollectionTagFiltersTest {
+    @Test fun fixedCollectionDoesNotCountAsAnExtraFilter() {
+        val live = AdvancedLibraryFilters(subjectType = "live_action")
+        assertEquals(0, advancedFilterCount(live, "live_action"))
+        assertEquals(1, advancedFilterCount(live, "all"))
+        assertEquals(2, advancedFilterCount(live.copy(tagIds = setOf(1L), years = setOf("2026")), "live_action"))
+    }
+
     @Test fun categorizesDatesAndLanguagesByName() {
         val examples = mapOf(
             "2024" to CollectionTagKind.DATE,

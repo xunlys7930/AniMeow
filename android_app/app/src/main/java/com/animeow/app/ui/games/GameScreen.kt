@@ -1,5 +1,6 @@
 package com.animeow.app.ui.games
 
+import com.animeow.app.ui.theme.LocalContentDensity
 import com.animeow.app.ui.navigation.PageAction
 import com.animeow.app.ui.navigation.PageActionRequests
 import com.animeow.app.ui.navigation.HandlePageAction
@@ -21,6 +22,19 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.animeow.app.data.preferences.CardStyles
+import com.animeow.app.data.preferences.TrackerPreferences
+import com.animeow.app.data.preferences.TrackerSettings
+import com.animeow.app.ui.visual.LocalCardSubject
+import com.animeow.app.ui.visual.LocalFieldStyles
+import com.animeow.app.ui.visual.LocalPositions
+import com.animeow.app.ui.visual.LocalVisual
+import com.animeow.app.ui.visual.Part
+import com.animeow.app.ui.visual.Positions
+import com.animeow.app.ui.visual.VisualScroll
+import com.animeow.app.ui.visual.visual
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
@@ -60,6 +74,15 @@ import com.animeow.app.ui.icons.AppIcon as Icon
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun GameScreen(settings: AppearanceSettings, modifier: Modifier = Modifier, pageActions: PageActionRequests? = null, onSelectionModeChanged: (Boolean) -> Unit = {}, onSeriesOpen: (Long) -> Unit = {}, viewModel: GameViewModel = viewModel(), initialGameId: Long = 0L) {
+    val visual = LocalVisual.current
+    val spacingScale = LocalContentDensity.current.scale
+    val effectiveSettings = visual?.draft?.appearance ?: settings
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val trackerPrefs = remember(context) { TrackerPreferences(context) }
+    val savedTracker by trackerPrefs.settings.collectAsStateWithLifecycle(initialValue = TrackerSettings())
+    val activeTracker = visual?.draft?.tracker ?: savedTracker
+    val gamePositions = remember(activeTracker.visualOffsets) { Positions("game", activeTracker.visualOffsets) }
+    val gameStyles = remember(activeTracker.visualStyles) { CardStyles.decode(activeTracker.visualStyles) }
     val games by viewModel.games.collectAsStateWithLifecycle()
     var pendingGameId by rememberSaveable(initialGameId) { mutableLongStateOf(initialGameId) }
     LaunchedEffect(games, pendingGameId) {
@@ -107,9 +130,9 @@ fun GameScreen(settings: AppearanceSettings, modifier: Modifier = Modifier, page
     HandlePageAction(pageActions, PageAction.ADD_GAME, !busy) { viewModel.open(GameEntity()) }
     LaunchedEffect(message) { message?.let { snackbar.showSnackbar(it); viewModel.message.value = null } }
     BackHandler(searching && selected == null) { searching = false; query = ""; viewModel.clearSearch() }
-    val shown = remember(games, status, query, tagFilter, settings.gameLayout) {
+    val shown = remember(games, status, query, tagFilter, effectiveSettings.gameLayout) {
         games.filter { (status == "全部" || it.status == status) && (tagFilter == null || tagFilter in gameTagNames(it.tags)) && listOf(it.title, it.originalTitle, it.tags).any { value -> value.contains(query, true) } }
-            .let { list -> if (settings.gameLayout == GameLayout.RECORD) list.sortedBy { it.status != "在玩" } else list }
+            .let { list -> if (effectiveSettings.gameLayout == GameLayout.RECORD) list.sortedBy { it.status != "在玩" } else list }
     }
     val gameHeader: @Composable () -> Unit = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
@@ -138,20 +161,27 @@ fun GameScreen(settings: AppearanceSettings, modifier: Modifier = Modifier, page
             ) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
-            if (!searching && settings.gameLayout == GameLayout.RECORD && games.isNotEmpty() && games.none { it.status == "在玩" }) {
+            if (!searching && effectiveSettings.gameLayout == GameLayout.RECORD && games.isNotEmpty() && games.none { it.status == "在玩" }) {
                 Text("还没有在玩的游戏，打开记录可改为“在玩”。", Modifier.padding(vertical = 4.dp), style = MaterialTheme.typography.bodySmall)
             }
             if (pendingCount > 0 && !searching) {
-                Text("$pendingCount 项收藏变更待上报，可在筛选与显示中同步重试", Modifier.padding(vertical = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(onClick = viewModel::showPending, enabled = !busy) {
+                    Text("查看 $pendingCount 项待上报的游戏收藏变更")
+                }
             }
         }
     }
     val gameDisplayMode = when {
         searching -> "search"
         shown.isEmpty() -> "empty"
-        settings.gameLayout == GameLayout.GRID -> "grid"
+        effectiveSettings.gameLayout == GameLayout.GRID -> "grid"
         else -> "list"
     }
+    CompositionLocalProvider(
+        LocalPositions provides gamePositions,
+        LocalFieldStyles provides gameStyles,
+        LocalCardSubject provides "game",
+    ) {
     Column(modifier.fillMaxSize()) {
     Box(Modifier.weight(1f)) {
         val motionLevel = LocalMotionLevel.current
@@ -198,9 +228,11 @@ fun GameScreen(settings: AppearanceSettings, modifier: Modifier = Modifier, page
         }
         "grid" -> {
             BoxWithConstraints(Modifier.fillMaxSize()) {
-                val columns = effectiveGameColumns(settings.gameGridColumns, maxWidth.value - 32f, LocalDensity.current.fontScale)
-                LazyVerticalGrid(columns = GridCells.Fixed(columns), contentPadding = PaddingValues(12.dp, 8.dp, 12.dp, bottomPadding),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
+                val columns = effectiveGameColumns(effectiveSettings.gameGridColumns, maxWidth.value - 32f, LocalDensity.current.fontScale)
+                val gridState = rememberLazyGridState()
+                VisualScroll(gridState)
+                LazyVerticalGrid(state = gridState, columns = GridCells.Fixed(columns), contentPadding = PaddingValues(12.dp * spacingScale, 8.dp * spacingScale, 12.dp * spacingScale, bottomPadding),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp * spacingScale), verticalArrangement = Arrangement.spacedBy(10.dp * spacingScale), modifier = Modifier.fillMaxSize()) {
                     item(key = "game-header", span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) { gameHeader() }
                     items(shown, key = { it.id }, contentType = { "game-grid" }) { game ->
                         val isSelected = game.id in selection
@@ -211,25 +243,30 @@ fun GameScreen(settings: AppearanceSettings, modifier: Modifier = Modifier, page
                         )
                         val platformSummary = buildList {
                             add(game.selectedPlatform.ifBlank { gamePlatforms(game.platforms).ifBlank { "平台待补充" } })
-                            if (game.vndbId != null && game.catalogSource.isNotBlank()) add(game.catalogSource)
+                            if (game.catalogSource.isNotBlank()) add(game.catalogSource)
                         }.joinToString(" · ")
-                        Card(modifier = motionAnimateItem().clip(RoundedCornerShape(16.dp)).animatedPressClick(onClick = { open(game) }, onLongClick = { select(game) }, onLongClickLabel = "选择游戏")
+                        val cardShape = RoundedCornerShape(activeTracker.coverCornerDp.coerceAtLeast(8f).dp)
+                        Card(modifier = motionAnimateItem().visual(Part.CARD).clip(cardShape).animatedPressClick(onClick = { open(game) }, onLongClick = { select(game) }, onLongClickLabel = "选择游戏")
                             .semantics { this.selected = isSelected },
-                            shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = cardColor)) {
-                            Box { GameCover(game, Modifier.fillMaxWidth().aspectRatio(0.72f)); Surface(Modifier.align(Alignment.TopStart).padding(6.dp), color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(6.dp)) { Text(game.status, Modifier.padding(horizontal = 6.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall) } }
+                            shape = cardShape, colors = CardDefaults.cardColors(containerColor = cardColor)) {
+                            Box { GameCover(game, Modifier.fillMaxWidth().aspectRatio(0.72f).visual(Part.COVER)); Surface(Modifier.align(Alignment.TopStart).padding(6.dp).visual(Part.STATUS, badge = true), color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(6.dp)) { Text(game.status, Modifier.padding(horizontal = 6.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall) } }
                             Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text((if (isSelected) "已选 · " else "") + game.title, minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall.copy(lineHeight = 16.sp))
-                                Text(platformSummary, minLines = 1, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text(gamePlayTime(game.playMinutes), minLines = 1, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                Text((if (isSelected) "已选 · " else "") + game.title, modifier = Modifier.visual(Part.TITLE), minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall.copy(lineHeight = 16.sp))
+                                Text(platformSummary, modifier = Modifier.visual(Part.META), minLines = 1, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(gamePlayTime(game.playMinutes), modifier = Modifier.visual(Part.PROGRESS), minLines = 1, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                             }
                         }
                     }
                 }
             }
         }
-        else -> LazyColumn(contentPadding = PaddingValues(12.dp, 8.dp, 12.dp, bottomPadding), verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
-            item(key = "game-header") { gameHeader() }
-            items(shown, key = { it.id }, contentType = { "game-list" }) { game -> GameRow(game, settings.gameLayout == GameLayout.LIST, { open(game) }, if (selectionMode) null else ({ record = game }), { select(game) }, game.id in selection, modifier = motionAnimateItem()) }
+        else -> {
+            val listState = rememberLazyListState()
+            VisualScroll(listState)
+            LazyColumn(state = listState, contentPadding = PaddingValues(12.dp * spacingScale, 8.dp * spacingScale, 12.dp * spacingScale, bottomPadding), verticalArrangement = Arrangement.spacedBy(8.dp * spacingScale), modifier = Modifier.fillMaxSize()) {
+                item(key = "game-header") { gameHeader() }
+                items(shown, key = { it.id }, contentType = { "game-list" }) { game -> GameRow(game, effectiveSettings.gameLayout == GameLayout.LIST, { open(game) }, if (selectionMode) null else ({ record = game }), { select(game) }, game.id in selection, modifier = motionAnimateItem()) }
+            }
         }
         }
         }
@@ -257,6 +294,7 @@ fun GameScreen(settings: AppearanceSettings, modifier: Modifier = Modifier, page
                 }
             }
         }
+    }
     }
     if (batchTags) GameTagPicker(allTags, busy = busy, batch = true,
         onSave = { tags, remove -> viewModel.updateTags(selection, tags, remove) { batchTags = false; finishSelection() } },
@@ -286,7 +324,8 @@ fun GameScreen(settings: AppearanceSettings, modifier: Modifier = Modifier, page
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 (listOf("全部") + gameStatuses).forEach { value -> FilterChip(status == value, { status = value }, label = { Text(value) }) }
             }
-            Text("标签", style = MaterialTheme.typography.titleMedium)
+            Text("游戏标签", style = MaterialTheme.typography.titleMedium)
+            Text("仅筛选游戏，不会修改作品库的全局标签。", style = MaterialTheme.typography.bodySmall)
             if (allTags.isNotEmpty()) {
                 OutlinedTextField(tagQuery, { tagQuery = it }, Modifier.fillMaxWidth(),
                     placeholder = { Text("搜索标签") }, singleLine = true)
@@ -321,6 +360,14 @@ fun GameScreen(settings: AppearanceSettings, modifier: Modifier = Modifier, page
                         leadingContent = { Icon(AppIcons.Tune, null) },
                         modifier = Modifier.clickable { controls = false; appearance = true },
                     )
+                    if (visual != null) {
+                        ListItem(
+                            headlineContent = { Text("实景编辑") },
+                            supportingContent = { Text("直接点选并调整游戏卡片、宽高与排版") },
+                            leadingContent = { Icon(AppIcons.Edit, null) },
+                            modifier = Modifier.clickable { controls = false; visual.open() },
+                        )
+                    }
                     ListItem(
                         headlineContent = { Text(if (pendingCount > 0) "同步游戏收藏 · $pendingCount 项待上报" else "同步游戏收藏") },
                         leadingContent = { Icon(AppIcons.Sync, null) },
@@ -373,6 +420,10 @@ fun GameScreen(settings: AppearanceSettings, modifier: Modifier = Modifier, page
             OutlinedTextField(minutes, { minutes = it }, label = { Text("分钟（1–1440）") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
         }, confirmButton = { TextButton(onClick = { viewModel.record(game, minutes.toLong()); record = null }, enabled = !busy && minutes.toLongOrNull() in 1L..1440L) { Text("保存") } }, dismissButton = { TextButton(onClick = { record = null }) { Text("取消") } })
     }
+    val pendingPreview by viewModel.pendingPreview.collectAsStateWithLifecycle()
+    pendingPreview?.let { rows ->
+        GamePendingDialog(rows, games, { viewModel.pendingPreview.value = null }, viewModel::retryPending)
+    }
     if (sync) AlertDialog(onDismissRequest = { sync = false }, title = { Text("同步游戏收藏") }, text = {
         Text("使用已连接的 Bangumi 账号。导入会更新状态和评分，保留本地时长、日期与心得；上报会用本地状态和评分更新 Bangumi 收藏。自动上报沿用同步设置中的开关。")
     }, confirmButton = { TextButton(onClick = { sync = false; viewModel.importCollections() }) { Text("从 Bangumi 导入") } }, dismissButton = {
@@ -419,19 +470,20 @@ internal fun GameCover(game: GameEntity, modifier: Modifier) {
 @Composable
 private fun GameRow(game: GameEntity, compact: Boolean, onClick: () -> Unit, onRecord: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null, selected: Boolean = false, modifier: Modifier = Modifier) {
+    val density = LocalContentDensity.current
     val rowColor by animateColorAsState(
         targetValue = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
         animationSpec = motionAnimationSpec(180),
         label = "gameRowCardColor",
     )
-    Card(modifier = modifier.clip(RoundedCornerShape(20.dp)).animatedPressClick(onClick = onClick, onLongClick = onLongClick, onLongClickLabel = "选择游戏").semantics { this.selected = selected }, shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = rowColor)) {
-        Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            GameCover(game, Modifier.width(if (compact) 64.dp else 88.dp).aspectRatio(0.72f).clip(RoundedCornerShape(12.dp)))
+    Card(modifier = modifier.visual(Part.CARD).clip(RoundedCornerShape(20.dp)).animatedPressClick(onClick = onClick, onLongClick = onLongClick, onLongClickLabel = "选择游戏").semantics { this.selected = selected }, shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = rowColor)) {
+        Row(Modifier.fillMaxWidth().padding(12.dp * density.scale), horizontalArrangement = Arrangement.spacedBy(14.dp * density.scale)) {
+            GameCover(game, Modifier.width((if (compact) 64.dp else 88.dp) * density.itemScale).aspectRatio(0.72f).clip(RoundedCornerShape(12.dp)).visual(Part.COVER))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text((if (selected) "已选 · " else "") + game.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
-                Text("${game.status} · ${game.selectedPlatform.ifBlank { game.platforms.ifBlank { "平台待补充" } }}", style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (compact) Text(game.catalogSource, style = MaterialTheme.typography.labelSmall)
-                Text(gamePlayTime(game.playMinutes), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                Text((if (selected) "已选 · " else "") + game.title, modifier = Modifier.visual(Part.TITLE), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
+                Text("${game.status} · ${game.selectedPlatform.ifBlank { game.platforms.ifBlank { "平台待补充" } }}", modifier = Modifier.visual(Part.META), style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(game.catalogSource, style = MaterialTheme.typography.labelSmall)
+                Text(gamePlayTime(game.playMinutes), modifier = Modifier.visual(Part.PROGRESS), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                 if (!compact && onRecord != null) FilledTonalButton(onClick = if (game.status == "在玩" || game.status == "想玩") onRecord else onClick) { Text(if (game.status == "在玩" || game.status == "想玩") "记录本次游玩" else "修改记录") }
             }
         }

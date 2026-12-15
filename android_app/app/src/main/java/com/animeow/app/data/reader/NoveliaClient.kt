@@ -20,11 +20,35 @@ import kotlinx.coroutines.Dispatchers
 import org.json.JSONArray
 import org.json.JSONObject
 
-internal data class NoveliaTitle(val id: String, val title: String, val originalTitle: String)
+internal enum class NovelSource(val key: String, val label: String, val website: String) {
+    NOVELIA("novelia", "Novelia", "https://n.novelia.cc/wenku"),
+    MOJIMOON("mojimoon", "Mojimoon", "https://wenku.mojimoon.top/"),
+    ;
+
+    fun storageId(id: String): String = if (this == NOVELIA) id else "$key:$id"
+
+    companion object {
+        fun forStorageId(id: String): NovelSource = if (id.startsWith("${MOJIMOON.key}:")) MOJIMOON else NOVELIA
+    }
+}
+
+internal data class NoveliaTitle(
+    val id: String,
+    val title: String,
+    val originalTitle: String,
+    val source: NovelSource = NovelSource.NOVELIA,
+) {
+    val storageId get() = source.storageId(id)
+}
 
 internal data class NoveliaEdition(val id: String, val label: String)
 
-internal data class NoveliaFile(val volumeId: String, val title: String, val editions: List<NoveliaEdition>)
+internal data class NoveliaFile(
+    val volumeId: String,
+    val title: String,
+    val editions: List<NoveliaEdition>,
+    val downloadUrl: String? = null,
+)
 
 internal data class NoveliaDetail(
     val book: NoveliaTitle,
@@ -33,7 +57,7 @@ internal data class NoveliaDetail(
     val files: List<NoveliaFile>,
 )
 
-internal class NoveliaHttpException(val status: Int) : IOException("Novelia HTTP $status")
+internal class NoveliaHttpException(val status: Int) : IOException("HTTP $status")
 
 private const val NOVELIA_HOST = "n.novelia.cc"
 
@@ -62,12 +86,7 @@ internal class NoveliaClient(context: Context) {
             .appendQueryParameter("translations", edition.id)
             .appendQueryParameter("filename", file.volumeId)
             .build()
-        get(uri) { input, length ->
-            destination.outputStream().use { output ->
-                input.copyBounded(output, length, BookFileHasher.MAX_EBOOK_FILE_BYTES)
-                output.fd.sync()
-            }
-        }
+        get(uri) { input, length -> input.saveNovelFile(destination, length) }
     }
 
     private suspend fun getJson(uri: Uri): JSONObject = get(uri, acceptJson = true) { input, length ->
@@ -81,42 +100,19 @@ internal class NoveliaClient(context: Context) {
         uri: Uri,
         acceptJson: Boolean = false,
         read: suspend (InputStream, Long) -> T,
-    ): T = withContext(Dispatchers.IO) {
-        var url = URL(uri.toString())
-        repeat(5) {
-            currentCoroutineContext().ensureActive()
-            if (url.protocol != "https" || url.host != base.host || url.port !in setOf(-1, 443) ||
-                url.userInfo != null
-            ) throw IOException("下载地址无效")
-            val connection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+    ): T = getNovelResponse(
+        URL(uri.toString()),
+        setOf(NOVELIA_HOST),
+        accept = if (acceptJson) "application/json" else null,
+        openConnection = { url ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 NoveliaHttpEngine.openConnection(applicationContext, url)
             } else {
                 url.openConnection() as HttpURLConnection
             }
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = 12_000
-            connection.readTimeout = 25_000
-            connection.setRequestProperty("User-Agent", "AniMeow/${BuildConfig.VERSION_NAME} (Android)")
-            if (acceptJson) {
-                connection.setRequestProperty("Accept", "application/json")
-            } else {
-                connection.setRequestProperty("Accept-Encoding", "identity")
-            }
-            try {
-                when (connection.responseCode) {
-                    HttpURLConnection.HTTP_OK -> return@withContext connection.inputStream.use { read(it, connection.contentLengthLong) }
-                    301, 302, 303, 307, 308 -> {
-                        val location = connection.getHeaderField("Location") ?: throw IOException("缺少跳转地址")
-                        url = URL(url, location)
-                    }
-                    else -> throw NoveliaHttpException(connection.responseCode)
-                }
-            } finally {
-                connection.disconnect()
-            }
-        }
-        throw IOException("文库跳转次数过多")
-    }
+        },
+        read = read,
+    )
 
     companion object {
         private val editions = listOf(
@@ -171,7 +167,50 @@ private fun JSONObject.text(key: String): String = if (isNull(key)) "" else optS
 private fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else
     (0 until length()).map(::getJSONObject)
 
-private suspend fun InputStream.copyBounded(output: OutputStream, length: Long, limit: Long) {
+internal suspend fun <T> getNovelResponse(
+    address: URL,
+    hosts: Set<String>,
+    accept: String? = null,
+    openConnection: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
+    read: suspend (InputStream, Long) -> T,
+): T = withContext(Dispatchers.IO) {
+    var url = address
+    repeat(5) {
+        currentCoroutineContext().ensureActive()
+        if (url.protocol != "https" || url.host !in hosts || url.port !in setOf(-1, 443) || url.userInfo != null) {
+            throw IOException("下载地址无效")
+        }
+        val connection = openConnection(url)
+        connection.instanceFollowRedirects = false
+        connection.connectTimeout = 12_000
+        connection.readTimeout = 25_000
+        connection.setRequestProperty("User-Agent", "AniMeow/${BuildConfig.VERSION_NAME} (Android)")
+        connection.setRequestProperty("Accept-Encoding", "identity")
+        if (accept != null) connection.setRequestProperty("Accept", accept)
+        try {
+            when (connection.responseCode) {
+                HttpURLConnection.HTTP_OK -> return@withContext connection.inputStream.use { read(it, connection.contentLengthLong) }
+                301, 302, 303, 307, 308 -> {
+                    val location = connection.getHeaderField("Location") ?: throw IOException("缺少跳转地址")
+                    url = URL(url, location)
+                }
+                else -> throw NoveliaHttpException(connection.responseCode)
+            }
+        } finally {
+            connection.disconnect()
+        }
+    }
+    throw IOException("文库跳转次数过多")
+}
+
+internal suspend fun InputStream.saveNovelFile(destination: File, length: Long) {
+    destination.outputStream().use { output ->
+        copyBounded(output, length, BookFileHasher.MAX_EBOOK_FILE_BYTES)
+        output.fd.sync()
+    }
+}
+
+internal suspend fun InputStream.copyBounded(output: OutputStream, length: Long, limit: Long) {
     if (length > limit) throw IOException("文件过大")
     val coroutine = currentCoroutineContext()
     val buffer = ByteArray(32 * 1024)

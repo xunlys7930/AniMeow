@@ -26,10 +26,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
+import android.os.Build
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
+import com.animeow.app.ui.components.WallpaperLayer
 import com.animeow.app.data.background.BackgroundScaleMode
 import com.animeow.app.data.background.DEFAULT_BACKGROUND_COLOR_PRESETS
 import com.animeow.app.ui.components.CustomizableColorSelector
@@ -59,7 +63,7 @@ internal fun BackgroundColorControls(
         if (uri != null) pendingWallpaper.value = uri
     }
     val wallpaperFile = remember(settings.backgroundImagePath) { wallpaperResolver(settings.backgroundImagePath) }
-    val hasWallpaper = wallpaperFile != null && wallpaperFile.exists()
+    val hasWallpaper = wallpaperFile != null
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         pendingWallpaper.value?.let { picked ->
@@ -118,25 +122,6 @@ internal fun BackgroundColorControls(
         )
 
         if (hasWallpaper) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(130.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainer),
-            ) {
-                AsyncImage(
-                    model = wallpaperFile,
-                    contentDescription = "背景壁纸预览",
-                    contentScale = when (settings.backgroundScaleMode) {
-                        BackgroundScaleMode.COVER -> ContentScale.Crop
-                        BackgroundScaleMode.CONTAIN -> ContentScale.Fit
-                        BackgroundScaleMode.STRETCH -> ContentScale.FillBounds
-                    },
-                    modifier = Modifier.matchParentSize(),
-                )
-            }
-
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -163,44 +148,7 @@ internal fun BackgroundColorControls(
                 onSelected = onScaleMode,
             )
 
-            var opacityDraft by remember(settings.backgroundImageOpacity) {
-                mutableFloatStateOf(settings.backgroundImageOpacity)
-            }
-            Text("壁纸不透明度：${(opacityDraft * 100).roundToInt()}%", style = MaterialTheme.typography.labelMedium)
-            Slider(
-                value = opacityDraft,
-                onValueChange = { opacityDraft = it },
-                onValueChangeFinished = { onOpacity(opacityDraft) },
-                valueRange = 0.05f..1f,
-            )
-
-            var blurDraft by remember(settings.backgroundImageBlur) {
-                mutableFloatStateOf(settings.backgroundImageBlur.toFloat())
-            }
-            Text("壁纸高斯模糊：${blurDraft.roundToInt()} dp", style = MaterialTheme.typography.labelMedium)
-            Slider(
-                value = blurDraft,
-                onValueChange = { blurDraft = it },
-                onValueChangeFinished = { onBlur(blurDraft.roundToInt()) },
-                valueRange = 0f..30f,
-                steps = 29,
-            )
-
-            var dimDraft by remember(settings.backgroundDimOverlay) {
-                mutableFloatStateOf(settings.backgroundDimOverlay)
-            }
-            Text("页面遮罩浓度：${(dimDraft * 100).roundToInt()}%", style = MaterialTheme.typography.labelMedium)
-            Slider(
-                value = dimDraft,
-                onValueChange = { dimDraft = it },
-                onValueChangeFinished = { onDimOverlay(dimDraft) },
-                valueRange = 0f..0.95f,
-            )
-            Text(
-                "调节遮罩浓度可平衡壁纸透出感与文字对比度，建议保持在 50%~75%。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            WallpaperAdjustments(requireNotNull(wallpaperFile), settings, onOpacity, onBlur, onDimOverlay)
         } else {
             FilledTonalButton(
                 onClick = { wallpaperLauncher.launch("image/*") },
@@ -209,5 +157,51 @@ internal fun BackgroundColorControls(
                 Text("从相册选择背景壁纸")
             }
         }
+    }
+}
+
+@Composable
+internal fun WallpaperAdjustments(
+    image: File,
+    settings: AppearanceSettings,
+    onOpacity: (Float) -> Unit,
+    onBlur: (Int) -> Unit,
+    onDimOverlay: (Float) -> Unit,
+) {
+    var opacity by remember(image, settings.backgroundImageOpacity) { mutableFloatStateOf(settings.backgroundImageOpacity) }
+    var blur by remember(image, settings.backgroundImageBlur) { mutableFloatStateOf(settings.backgroundImageBlur.toFloat()) }
+    var dim by remember(image, settings.backgroundDimOverlay) { mutableFloatStateOf(settings.backgroundDimOverlay) }
+    val visiblePercent = (opacity * (1f - dim) * 100).roundToInt()
+    val background = MaterialTheme.colorScheme.background
+    Box(
+        Modifier.fillMaxWidth().height(130.dp).clip(RoundedCornerShape(16.dp)).background(background)
+            .semantics {
+                contentDescription = "背景壁纸预览"
+                stateDescription = "壁纸可见度 $visiblePercent%"
+            },
+    ) {
+        WallpaperLayer(image, settings.backgroundScaleMode, opacity, blur.roundToInt())
+        Box(Modifier.matchParentSize().background(background.copy(alpha = dim)))
+        Text("我的收藏", modifier = Modifier.align(Alignment.BottomStart).padding(16.dp),
+            style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onBackground)
+    }
+    Text("壁纸不透明度 ${(opacity * 100).roundToInt()}%", style = MaterialTheme.typography.labelMedium)
+    Slider(value = opacity, onValueChange = { opacity = it }, onValueChangeFinished = { onOpacity(opacity) },
+        modifier = Modifier.semantics { contentDescription = "壁纸不透明度" }, valueRange = 0f..1f)
+    Text("页面遮罩浓度 ${(dim * 100).roundToInt()}%", style = MaterialTheme.typography.labelMedium)
+    Slider(value = dim, onValueChange = { dim = it }, onValueChangeFinished = { onDimOverlay(dim) },
+        modifier = Modifier.semantics { contentDescription = "页面遮罩浓度" }, valueRange = 0f..1f)
+    Text(when {
+        opacity == 0f -> "不透明度为 0%，调高后可看到壁纸。"
+        dim == 1f -> "遮罩已完全盖住壁纸，调低后可看到壁纸。"
+        else -> "叠加遮罩后，壁纸可见度约为 $visiblePercent%。"
+    }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        Text("壁纸高斯模糊 ${blur.roundToInt()} dp", style = MaterialTheme.typography.labelMedium)
+        Slider(value = blur, onValueChange = { blur = it }, onValueChangeFinished = { onBlur(blur.roundToInt()) },
+            modifier = Modifier.semantics { contentDescription = "壁纸高斯模糊" }, valueRange = 0f..30f, steps = 29)
+    } else {
+        Text("壁纸模糊需要 Android 12 或更高版本。已有数值会保留。",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }

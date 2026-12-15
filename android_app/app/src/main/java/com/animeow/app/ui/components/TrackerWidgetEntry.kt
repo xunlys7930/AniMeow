@@ -5,6 +5,8 @@ import com.animeow.app.ui.icons.AppIcon as Icon
 import com.animeow.app.ui.icons.AppIcons
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -57,24 +59,20 @@ internal fun TrackerWidgetSetupDialog(onDismiss: () -> Unit) {
         icon = { Icon(AppIcons.Widgets, null) },
         title = { Text("把继续记录放到桌面") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 // 预览卡片
-                Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.primaryContainer) {
-                    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("AniMeow · 继续记录", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text("最近在看的作品", style = MaterialTheme.typography.bodyMedium)
-                                Text("第 6 / 12 集", style = MaterialTheme.typography.labelMedium)
+                androidx.compose.ui.viewinterop.AndroidView(
+                    factory = {
+                        android.widget.RemoteViews(it.packageName, com.animeow.app.R.layout.widget_tracker_preview)
+                            .apply(it, android.widget.FrameLayout(it)).also { preview ->
+                                preview.findViewById<android.view.View>(com.animeow.app.R.id.widget_add_one).isClickable = false
                             }
-                            Icon(AppIcons.Add, "记录一集")
-                        }
-                        LinearProgressIndicator(progress = { 0.5f }, modifier = Modifier.fillMaxWidth())
-                    }
-                }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(160.dp),
+                )
 
                 // 功能说明
-                Text("显示最近两部未看完的在看作品。点击作品打开详情，点 +1 记录进度，点标题回到资料库。")
+                Text("显示最近添加的两部在看动画或真人影视，已看完的作品会自动移出。点作品打开详情，点 +1 记录一集，点顶部标题打开收藏。")
 
                 // 添加方法说明
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {

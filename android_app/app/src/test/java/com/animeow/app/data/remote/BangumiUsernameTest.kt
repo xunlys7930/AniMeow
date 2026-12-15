@@ -5,28 +5,28 @@ import org.junit.Test
 
 class BangumiUsernameTest {
     @Test fun stripsTheMentionPrefixThatBangumiWouldTreatAsPartOfTheName() {
-        // 线上故障原样：@599157 被编码成 %40599157，Bangumi 侧必然 404。
-        assertEquals("599157", normalizeBangumiUsername("@599157"))
-        assertEquals("599157", normalizeBangumiUsername("  @599157  "))
+        // 示例：@123456789 被编码成 %40123456789，Bangumi 侧必然 404。
+        assertEquals("123456789", normalizeBangumiUsername("@123456789"))
+        assertEquals("123456789", normalizeBangumiUsername("  @123456789  "))
     }
 
     @Test fun acceptsAProfileLinkAndKeepsOnlyTheName() {
-        assertEquals("599157", normalizeBangumiUsername("https://bgm.tv/user/599157"))
-        assertEquals("xunlys", normalizeBangumiUsername("http://bangumi.tv/user/xunlys"))
-        assertEquals("xunlys", normalizeBangumiUsername("bgm.tv/user/xunlys"))
-        assertEquals("599157", normalizeBangumiUsername("https://bgm.tv/user/599157/collections"))
-        assertEquals("xunlys", normalizeBangumiUsername("https://www.bgm.tv/user/xunlys?tab=anime"))
+        assertEquals("123456789", normalizeBangumiUsername("https://bgm.tv/user/123456789"))
+        assertEquals("sample_user", normalizeBangumiUsername("http://bangumi.tv/user/sample_user"))
+        assertEquals("sample_user", normalizeBangumiUsername("bgm.tv/user/sample_user"))
+        assertEquals("123456789", normalizeBangumiUsername("https://bgm.tv/user/123456789/collections"))
+        assertEquals("sample_user", normalizeBangumiUsername("https://www.bgm.tv/user/sample_user?tab=anime"))
     }
 
     @Test fun keepsPlainNamesAndUidsUntouched() {
-        assertEquals("599157", normalizeBangumiUsername("599157"))
-        assertEquals("xunlys", normalizeBangumiUsername("xunlys"))
+        assertEquals("123456789", normalizeBangumiUsername("123456789"))
+        assertEquals("sample_user", normalizeBangumiUsername("sample_user"))
         assertEquals("some-user_01", normalizeBangumiUsername("some-user_01"))
     }
 
     @Test fun dropsTrailingPathCopiedAlongWithTheName() {
-        assertEquals("599157", normalizeBangumiUsername("599157/collections"))
-        assertEquals("599157", normalizeBangumiUsername("599157?subject_type=2"))
+        assertEquals("123456789", normalizeBangumiUsername("123456789/collections"))
+        assertEquals("123456789", normalizeBangumiUsername("123456789?subject_type=2"))
     }
 
     @Test fun reportsEmptyInputAsEmptySoCallersCanAskAgain() {

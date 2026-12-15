@@ -17,6 +17,7 @@ fn progress_increment_auto_transitions_status_across_all_media_kinds() {
     let book_id = create_curator_item(
         &sync_conn,
         &NewCuratorItemInput {
+            tags: Vec::new(),
             kind: "book".into(),
             title: "转生史莱姆轻小说".into(),
             original_title: None,
@@ -39,6 +40,7 @@ fn progress_increment_auto_transitions_status_across_all_media_kinds() {
     let anime_id = create_curator_item(
         &sync_conn,
         &NewCuratorItemInput {
+            tags: Vec::new(),
             kind: "anime".into(),
             title: "败犬女主太多了！".into(),
             original_title: None,
@@ -61,6 +63,7 @@ fn progress_increment_auto_transitions_status_across_all_media_kinds() {
     let game_id = create_curator_item(
         &sync_conn,
         &NewCuratorItemInput {
+            tags: Vec::new(),
             kind: "game".into(),
             title: "命运石之门".into(),
             original_title: None,
@@ -83,6 +86,7 @@ fn progress_increment_auto_transitions_status_across_all_media_kinds() {
     let game_session_id = create_curator_item(
         &sync_conn,
         &NewCuratorItemInput {
+            tags: Vec::new(),
             kind: "game".into(),
             title: "白箱视觉小说".into(),
             original_title: None,
@@ -105,6 +109,7 @@ fn progress_increment_auto_transitions_status_across_all_media_kinds() {
     let audio_id = create_curator_item(
         &sync_conn,
         &NewCuratorItemInput {
+            tags: Vec::new(),
             kind: "audio".into(),
             title: "耳语音声测试".into(),
             original_title: None,
@@ -230,6 +235,7 @@ fn custom_cover_survives_no_cover_restore_and_avoids_nested_restored_prefixes() 
     let item_id = create_curator_item(
         &sync_conn,
         &NewCuratorItemInput {
+            tags: Vec::new(),
             kind: "book".into(),
             title: "自定义封面轻小说".into(),
             original_title: None,
@@ -436,6 +442,7 @@ fn completed_status_auto_fills_total_episodes() {
     let mut sync_conn = init_sync_db(&tmp.path().join("sync.db")).unwrap();
 
     let make_input = |title: &str, status: &str, total: i64| NewCuratorItemInput {
+        tags: Vec::new(),
         kind: "anime".into(),
         title: title.into(),
         original_title: None,
@@ -1145,6 +1152,7 @@ fn series_merge_rejects_deleted_target_and_keeps_linked_members() {
     let tmp = TempDir::new().unwrap();
     let mut sync = init_sync_db(&tmp.path().join("sync.db")).unwrap();
     let game = create_curator_item(&sync, &NewCuratorItemInput {
+        tags: Vec::new(),
         kind: "game".into(),
         title: "测试游戏".into(),
         ..Default::default()
@@ -1175,6 +1183,7 @@ fn duplicate_merge_rejects_trashed_keep_for_every_carrier() {
     let local = init_local_db(&tmp.path().join("local.db")).unwrap();
     for kind in ["anime", "book", "game", "audio"] {
         let make = |title: &str| create_curator_item(&sync, &NewCuratorItemInput {
+            tags: Vec::new(),
             kind: kind.into(),
             title: title.into(),
             ..Default::default()
@@ -1199,6 +1208,7 @@ fn duplicate_merge_rejects_a_drop_from_another_carrier_before_writes() {
     let mut sync = init_sync_db(&tmp.path().join("sync.db")).unwrap();
     let local = init_local_db(&tmp.path().join("local.db")).unwrap();
     let make = |kind: &str, title: &str| create_curator_item(&sync, &NewCuratorItemInput {
+        tags: Vec::new(),
         kind: kind.into(),
         title: title.into(),
         ..Default::default()
@@ -1253,4 +1263,271 @@ fn csv_reimport_skips_existing_audio_without_merging_other_carriers() {
         [], |row| Ok((row.get(0)?, row.get(1)?)),
     ).unwrap();
     assert_eq!(counts, (1, 1));
+}
+
+#[test]
+fn watch_dates_roundtrip_validation_and_history_recording() {
+    use animeow_core::repository::{
+        query_curator_items, update_anime_progress_guarded_with_record,
+        update_curator_cell_returning_watch_record,
+    };
+    use animeow_core::watch_records::list_watch_records;
+
+    let tmp = TempDir::new().unwrap();
+    let mut sync = init_sync_db(&tmp.path().join("animeow.db")).unwrap();
+    let local = init_local_db(&tmp.path().join("desktop_local.db")).unwrap();
+
+    let anime_id = create_curator_item(
+        &sync,
+        &NewCuratorItemInput {
+            tags: Vec::new(),
+            kind: "anime".into(),
+            title: "剑豪生死斗".into(),
+            status: Some("想看".into()),
+            total_episodes: Some(12),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let book_id = create_curator_item(
+        &sync,
+        &NewCuratorItemInput {
+            tags: Vec::new(),
+            kind: "book".into(),
+            title: "测试书籍".into(),
+            status: Some("想看".into()),
+            total_episodes: Some(10),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. 非法日期格式拒绝且不产生部分写入（评分不被修改）
+    let invalid = update_curator_cell(
+        &sync,
+        &CellPatch {
+            kind: "anime".into(),
+            id: anime_id,
+            raw_rating: Some(90),
+            watch_finish_date: Some("2026-13-40".into()),
+            ..Default::default()
+        },
+    );
+    assert!(invalid.is_err());
+    let items_after_err = query_curator_items(&sync, &local).unwrap();
+    let item_err = items_after_err.iter().find(|i| i.id == anime_id).unwrap();
+    assert_eq!(item_err.raw_rating, None);
+    assert_eq!(item_err.watch_finish_date, None);
+
+    // 2. 进度 +1（record_watch_history = true）写入 1 条 watch_records，并自动填 watchStartDate
+    let wr1 = update_curator_cell_returning_watch_record(
+        &sync,
+        &CellPatch {
+            kind: "anime".into(),
+            id: anime_id,
+            progress_primary: Some(1),
+            record_watch_history: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(wr1.is_some());
+    assert_eq!(list_watch_records(&sync, Some(anime_id)).unwrap().len(), 1);
+
+    // 同日同集重复推进不会产生重复记录
+    let wr_dup = update_curator_cell_returning_watch_record(
+        &sync,
+        &CellPatch {
+            kind: "anime".into(),
+            id: anime_id,
+            progress_primary: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(wr_dup, None);
+    let wr_again = update_curator_cell_returning_watch_record(
+        &sync,
+        &CellPatch {
+            kind: "anime".into(),
+            id: anime_id,
+            progress_primary: Some(1),
+            record_watch_history: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(wr_again, None);
+    assert_eq!(list_watch_records(&sync, Some(anime_id)).unwrap().len(), 1);
+
+    // 3. 书籍或 record_watch_history = false 不污染 watch_records
+    let wr_book = update_curator_cell_returning_watch_record(
+        &sync,
+        &CellPatch {
+            kind: "book".into(),
+            id: book_id,
+            progress_primary: Some(1),
+            record_watch_history: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(wr_book, None);
+    assert!(list_watch_records(&sync, Some(book_id)).unwrap().is_empty());
+
+    // 4. 同时设状态为「看完」并显式指定历史 watch_finish_date 时，保留用户指定值
+    let wr_status = update_curator_cell_returning_watch_record(
+        &sync,
+        &CellPatch {
+            kind: "anime".into(),
+            id: anime_id,
+            status: Some("看完".into()),
+            watch_start_date: Some("2023-05-01".into()),
+            watch_finish_date: Some("2023-06-01".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(wr_status, None);
+    let items_custom = query_curator_items(&sync, &local).unwrap();
+    let a_custom = items_custom.iter().find(|i| i.id == anime_id).unwrap();
+    assert_eq!(a_custom.watch_start_date.as_deref(), Some("2023-05-01"));
+    assert_eq!(a_custom.watch_finish_date.as_deref(), Some("2023-06-01"));
+
+    // 5. 清空开始与完成日期
+    update_curator_cell(
+        &sync,
+        &CellPatch {
+            kind: "anime".into(),
+            id: anime_id,
+            watch_start_date: Some("".into()),
+            watch_finish_date: Some("".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let items_cleared = query_curator_items(&sync, &local).unwrap();
+    let a_cleared = items_cleared.iter().find(|i| i.id == anime_id).unwrap();
+    assert_eq!(a_cleared.watch_start_date, None);
+    assert_eq!(a_cleared.watch_finish_date, None);
+
+    // 6. 乐观锁进度更新返回 watch_record_id，不匹配时不写 watch_records
+    let guarded_fail = update_anime_progress_guarded_with_record(
+        &mut sync,
+        &CellPatch {
+            kind: "anime".into(),
+            id: anime_id,
+            progress_primary: Some(11),
+            record_watch_history: true,
+            ..Default::default()
+        },
+        99,
+        "看完",
+        "剑豪生死斗",
+    )
+    .unwrap();
+    assert!(!guarded_fail.updated);
+    assert_eq!(guarded_fail.watch_record_id, None);
+
+    let guarded_ok = update_anime_progress_guarded_with_record(
+        &mut sync,
+        &CellPatch {
+            kind: "anime".into(),
+            id: anime_id,
+            status: Some("在看".into()),
+            progress_primary: Some(11),
+            record_watch_history: true,
+            ..Default::default()
+        },
+        12,
+        "看完",
+        "剑豪生死斗",
+    )
+    .unwrap();
+    assert!(guarded_ok.updated);
+    // 11 < 12 不会触发 clamped > prev_watched，再推进到 12 集应写入第 12 集并标记 completed
+    let guarded_advance = update_anime_progress_guarded_with_record(
+        &mut sync,
+        &CellPatch {
+            kind: "anime".into(),
+            id: anime_id,
+            status: Some("看完".into()),
+            progress_primary: Some(12),
+            record_watch_history: true,
+            ..Default::default()
+        },
+        11,
+        "在看",
+        "剑豪生死斗",
+    )
+    .unwrap();
+    assert!(guarded_advance.updated);
+    assert!(guarded_advance.watch_record_id.is_some());
+    let records = list_watch_records(&sync, Some(anime_id)).unwrap();
+    assert_eq!(records.len(), 2);
+    let ep12 = records.iter().find(|r| r.episode == 12).unwrap();
+    assert_eq!(ep12.status.as_deref(), Some("completed"));
+    let undo=CellPatch {
+        kind: "anime".into(), id:anime_id, status:Some("在看".into()),
+        progress_primary:Some(11), ..Default::default()
+    };
+    let remove=|db:&mut rusqlite::Connection|animeow_core::repository::apply_video_progress(
+        db,&undo,12,"看完","剑豪生死斗",guarded_advance.watch_record_id
+    ).unwrap().updated;
+    sync.execute("UPDATE watch_records SET recordDateEditedAt=1 WHERE id=?1",[ep12.id]).unwrap();
+    assert!(!remove(&mut sync));
+    assert_eq!(list_watch_records(&sync,Some(anime_id)).unwrap().len(),2);
+    sync.execute("UPDATE watch_records SET recordDateEditedAt=NULL WHERE id=?1",[ep12.id]).unwrap();
+    assert!(remove(&mut sync));
+    assert!(!remove(&mut sync));
+    assert_eq!(list_watch_records(&sync,Some(anime_id)).unwrap().len(),1);
+}
+
+#[test]
+fn live_action_search_result_keeps_its_category_tags_and_episode_progress() {
+    let mut sync = init_sync_db(std::path::Path::new(":memory:")).unwrap();
+    let input: NewCuratorItemInput = serde_json::from_value(serde_json::json!({
+        "kind": "live_action",
+        "title": "迪迦奥特曼",
+        "externalSource": "bangumi",
+        "externalId": "11304",
+        "totalEpisodes": 52,
+        "tags": ["特摄"],
+        "status": "想看"
+    })).unwrap();
+    let id = create_curator_item(&sync, &input).unwrap();
+    let patch: CellPatch = serde_json::from_value(serde_json::json!({
+        "kind": "live_action", "id": id, "progressPrimary": 12
+    })).unwrap();
+    update_curator_cell(&sync, &patch).unwrap();
+    let actual: (String, String, i64, i64, String) = sync.query_row(
+        "SELECT a.subjectType, a.status, a.watchedEpisodes, a.totalEpisodes, t.name
+         FROM animes a JOIN anime_tags at ON at.animeId = a.id JOIN tags t ON t.id = at.tagId
+         WHERE a.id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    ).unwrap();
+    assert_eq!(actual, ("live_action".into(), "在看".into(), 12, 52, "特摄".into()));
+
+    let remote: animeow_core::cloud::BangumiDiffRow = serde_json::from_value(serde_json::json!({
+        "subjectId": 6016,
+        "remoteSubjectType": 6,
+        "title": "假面骑士空我",
+        "diffKind": "only_remote",
+        "localSummary": "",
+        "remoteSummary": "",
+        "remoteStatus": "在看",
+        "remoteWatchedEps": 10,
+        "remoteTotalEps": 49,
+        "remoteCoverUrl": "",
+        "remoteAirDate": "",
+        "remoteComment": "",
+        "remoteTags": ["特摄"]
+    })).unwrap();
+    assert_eq!(animeow_core::cloud::bangumi_apply_pull_to_local(&mut sync, &[remote], false).unwrap(), 1);
+    let imported: (String, i64, i64) = sync.query_row(
+        "SELECT subjectType, watchedEpisodes, totalEpisodes FROM animes WHERE externalId = '6016'",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert_eq!(imported, ("live_action".into(), 10, 49));
 }

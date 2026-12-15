@@ -1,5 +1,6 @@
 package com.animeow.app.ui.screens
 
+import com.animeow.app.ui.search.ToolNames
 import com.animeow.app.ui.icons.AppIcons
 
 import android.widget.Toast
@@ -77,10 +78,11 @@ import com.animeow.app.ui.components.motionAnimationSpec
 import com.animeow.app.ui.components.motionAnimateContentSize
 import com.animeow.app.ui.components.motionDurationMillis
 import com.animeow.app.ui.theme.AppearanceSettings
-import com.animeow.app.ui.theme.FrontendMode
 import com.animeow.app.ui.theme.ThemeMode
 import com.animeow.app.ui.theme.canSetNavigationDestinationVisible
-import com.animeow.app.ui.theme.isNavigationDestinationVisible
+import com.animeow.app.ui.navigation.orderedDestinations
+import com.animeow.app.ui.navigation.mainDestinations
+import com.animeow.app.ui.navigation.launchDestination
 import com.animeow.app.ui.navigation.AppDestination
 import com.animeow.app.ui.backup.NativeBackupUiState
 import com.animeow.app.ui.backup.NativeBackupViewModel
@@ -90,6 +92,11 @@ import com.animeow.app.data.backup.NativeRestoreSelection
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.text.style.TextAlign
+
+// Keep these anchors in the same order as the keyed rows in ProfileScreen.
+internal fun toolSectionIndex(section: String?): Int = listOf(
+    "watching", "reading", "categories", "quick-actions", "library", "data", "extensions", "help",
+).indexOf(section.orEmpty()).coerceAtLeast(0)
 
 @Composable
 fun ProfileScreen(
@@ -112,6 +119,7 @@ fun ProfileScreen(
     onBangumiUploadRequested: () -> Unit = {},
     onLegadoSyncRequested: () -> Unit = {},
     onOpenAnimeDetail: (Long) -> Unit = {},
+    onFollowListRequested: () -> Unit = {},
     onSpreadsheetTransferRequested: () -> Unit,
     onCloudAccountRequested: () -> Unit,
     onDiagnosticsRequested: () -> Unit,
@@ -139,11 +147,23 @@ fun ProfileScreen(
     val nativeExportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/zip"),
     ) { uri -> uri?.let(nativeBackupViewModel::export) }
+    var showBackupScope by rememberSaveable { mutableStateOf(false) }
+    if (showBackupScope) {
+        com.animeow.app.ui.backup.NativeBackupScopeDialog(
+            onChooseFile = {
+                if (showBackupScope) {
+                    showBackupScope = false
+                    nativeExportLauncher.launch("AniMeow_${java.time.LocalDate.now()}.animeow.zip")
+                }
+            },
+            onDismiss = { showBackupScope = false },
+        )
+    }
     val nativeRestoreLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri -> uri?.let(nativeBackupViewModel::inspectRestore) }
     var expandedSection by rememberSaveable(initialSection) { mutableStateOf(initialSection) }
-    var showCategories by remember { mutableStateOf(false) }
+    var showCategories by rememberSaveable(initialSection) { mutableStateOf(initialSection == "categories") }
     var showRecentBooks by rememberSaveable { mutableStateOf(false) }
     var showNovelDownloads by rememberSaveable { mutableStateOf(false) }
     if (showRecentBooks) {
@@ -158,7 +178,7 @@ fun ProfileScreen(
     val visibleCategories by com.animeow.app.data.preferences.LibraryCategories.visible.collectAsStateWithLifecycle()
     LazyColumn(
         state = androidx.compose.foundation.lazy.rememberLazyListState(
-            initialFirstVisibleItemIndex = when (initialSection) { "library" -> 3; "data" -> 4; "extensions" -> 5; "help" -> 6; else -> 0 },
+            initialFirstVisibleItemIndex = toolSectionIndex(initialSection),
         ),
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(
@@ -179,19 +199,31 @@ fun ProfileScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     SettingsSurface {
-                        PreferenceRow(AppIcons.History, "播放历史", "查看本机播放位置并继续观看", "打开") {
+                        PreferenceRow(AppIcons.History, ToolNames.HISTORY, "查看本机播放位置并继续观看", "打开") {
                             context.startActivity(com.animeow.app.ui.playback.PlaybackActivity.history(context))
                         }
                         SettingsDivider()
-                        PreferenceRow(AppIcons.Download, "下载管理", "下载任务、离线播放与空间管理", "打开") {
+                        PreferenceRow(AppIcons.Download, ToolNames.DOWNLOADS, "视频下载、离线播放与空间管理", "打开") {
                             context.startActivity(com.animeow.app.ui.playback.PlaybackActivity.downloads(context))
                         }
-                        SettingsDivider()
-                        PreferenceRow(AppIcons.Download, "小说下载", "查看、续读或移除 Novelia 下载", "查看") {
+                    }
+                }
+            }
+            item(key = "reading") {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "小说与阅读",
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    SettingsSurface {
+                        PreferenceRow(AppIcons.Download, "小说下载", "查看、续读或移除已下载的小说", "查看") {
                             showNovelDownloads = true
                         }
                         SettingsDivider()
-                        PreferenceRow(AppIcons.Book, "最近阅读", "续读 Novelia、本地电子书与《开源阅读》记录", "查看") {
+                        PreferenceRow(AppIcons.Book, "最近阅读", "续读已下载的小说、本地电子书或查看同步记录", "查看") {
                             showRecentBooks = true
                         }
                     }
@@ -207,7 +239,7 @@ fun ProfileScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     SettingsSurface {
-                        PreferenceRow(AppIcons.Tune, "分类显示", "收藏页与发现页只显示勾选的类型；音声默认关闭", "设置") { showCategories = true }
+                        PreferenceRow(AppIcons.Tune, ToolNames.CATEGORIES, "收藏页与发现页只显示勾选的类型；音声默认关闭", "设置") { showCategories = true }
                     }
                 }
             }
@@ -245,7 +277,7 @@ fun ProfileScreen(
                     onExpandedChange = { expandedSection = if (it) "data" else null },
                 ) {
                     PreferenceRow(AppIcons.Archive, "导出完整备份", "包含资料、封面、角色和自定义设置", "导出") {
-                        nativeExportLauncher.launch("AniMeow_${java.time.LocalDate.now()}.animeow.zip")
+                        showBackupScope = true
                     }
                     SettingsDivider()
                     PreferenceRow(AppIcons.History, "从备份恢复", "校验备份文件后恢复收藏资料与提醒", "恢复") {
@@ -261,6 +293,8 @@ fun ProfileScreen(
                     PreferenceRow(AppIcons.CloudDownload, "导入 Bangumi 收藏", "拉回 Bangumi 公开或私密收藏并安全合并", "导入", onBangumiImportRequested)
                     SettingsDivider()
                     PreferenceRow(AppIcons.Book, "《开源阅读》书架同步", "支持本地备份、WebDAV 与局域网服务同步小说进度", "同步", onLegadoSyncRequested)
+                    SettingsDivider()
+                    PreferenceRow(AppIcons.Table, "B 站追番清单", "从 CSV、XLSX 或 AniMeow 分页 JSON 预览动画收藏", "打开", onFollowListRequested)
                     SettingsDivider()
                     PreferenceRow(AppIcons.Table, "Excel / CSV 搬家", "自定义列映射、冲突策略与导出", "打开", onSpreadsheetTransferRequested)
                 }
@@ -323,7 +357,7 @@ fun ProfileScreen(
             Column {
                 Text("取消勾选的类型不会出现在收藏页与发现页；已收藏的数据不会删除。",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                listOf("anime" to "动画", "book" to "书籍", "game" to "游戏", "audio" to "音声").forEach { (key, label) ->
+                listOf("anime" to "动画", "book" to "书籍", "live_action" to "真人影视", "game" to "游戏", "audio" to "音声").forEach { (key, label) ->
                     TogglePreferenceRow(
                         title = label,
                         subtitle = if (key == "audio") "默认关闭" else "默认开启",
@@ -440,7 +474,7 @@ private fun NativeBackupDialogs(
 @Composable
 private fun NativeBackupSummaryText(summary: NativeBackupSummary) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text("${summary.animeCount} 部动画/书籍 · ${summary.gameCount} 部游戏、${summary.audioCount} 部音声 · ${summary.tagCount} 个标签")
+        Text("${summary.animeCount} 部动画、书籍或真人影视 · ${summary.gameCount} 部游戏、${summary.audioCount} 部音声 · ${summary.tagCount} 个标签")
         Text("${summary.characterCount} 个角色 · ${summary.groupCount} 个角色组")
         Text("${summary.coverCount} 张本地封面")
         Text("备份时间：${summary.createdAt.replace('T', ' ').take(19)}", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -454,10 +488,15 @@ internal fun NavigationCustomizationContent(
     onOrderChanged: (List<String>) -> Unit,
     onStartDestinationSelected: (String) -> Unit,
 ) {
-    val ordered = AppDestination.entries.sortedBy { destination ->
-        settings.navigationOrder.indexOf(destination.route).takeIf { it >= 0 } ?: Int.MAX_VALUE
+    val ordered = settings.orderedDestinations()
+    val visible = settings.mainDestinations()
+    val launch = settings.launchDestination()
+    fun move(index: Int, offset: Int) {
+        val routes = ordered.map(AppDestination::route).toMutableList()
+        val route = routes.removeAt(index)
+        routes.add(index + offset, route)
+        onOrderChanged(routes)
     }
-    val visible = ordered.filter { destination -> settings.isNavigationDestinationVisible(destination.route) }
     Column(
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -468,33 +507,24 @@ internal fun NavigationCustomizationContent(
                 Icon(destination.icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 Text(destination.label, modifier = Modifier.weight(1f).padding(start = 10.dp))
                 IconButton(
-                    onClick = {
-                        val routes = ordered.map(AppDestination::route).toMutableList()
-                        val item = routes.removeAt(index)
-                        routes.add(index - 1, item)
-                        onOrderChanged(routes)
-                    },
+                    onClick = { move(index, -1) },
                     enabled = index > 0,
-                ) { Icon(AppIcons.Collapse, contentDescription = "上移") }
+                ) { Icon(AppIcons.Collapse, contentDescription = "上移${destination.label}") }
                 IconButton(
-                    onClick = {
-                        val routes = ordered.map(AppDestination::route).toMutableList()
-                        val item = routes.removeAt(index)
-                        routes.add(index + 1, item)
-                        onOrderChanged(routes)
-                    },
+                    onClick = { move(index, 1) },
                     enabled = index < ordered.lastIndex,
-                ) { Icon(AppIcons.Expand, contentDescription = "下移") }
+                ) { Icon(AppIcons.Expand, contentDescription = "下移${destination.label}") }
             }
         }
         Text("启动落点", style = MaterialTheme.typography.labelLarge)
+        Text("隐藏启动页后，下次启动会打开排序最靠前的可见页面。", style = MaterialTheme.typography.bodySmall)
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(7.dp),
             verticalArrangement = Arrangement.spacedBy(7.dp),
         ) {
             visible.forEach { destination ->
                 FilterChip(
-                    selected = settings.startDestination == destination.route,
+                    selected = launch == destination.route,
                     onClick = { onStartDestinationSelected(destination.route) },
                     label = { Text(destination.label) },
                 )

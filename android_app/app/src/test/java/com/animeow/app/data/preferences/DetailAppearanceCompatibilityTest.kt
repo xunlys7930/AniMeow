@@ -11,6 +11,24 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [36])
 class DetailAppearanceCompatibilityTest {
+    @Test fun quietOnlyChangesColumnsWhenExplicitlyApplied() {
+        for (columns in 2..6) {
+            val legacy = AppearanceSettingsCodec.fromJson(JSONObject().put("schemaVersion", 15)
+                .put("gridColumns", columns).put("fontScale", 1.2).put("showRating", false))
+            val current = ConfigurationBundle(legacy, TrackerSettings(cardTitleSizeSp = 16))
+            val stored = ConfigurationBundleCodec.toJson(current)
+            val preview = AppearanceSuite.QUIET.preview(current)
+            assertEquals(3, preview.appearance.gridColumns)
+            assertEquals(1.2f, preview.appearance.fontScale)
+            assertEquals(preview, AppearanceSuite.QUIET.preview(preview))
+            val restored = ConfigurationBundleCodec.fromJson(stored)
+            assertEquals(columns, restored.appearance.gridColumns)
+            assertFalse(restored.appearance.showRating)
+            assertEquals(16, restored.tracker?.cardTitleSizeSp)
+            assertEquals(current, restored)
+        }
+    }
+
     @Test fun oldProfilesKeepBothAffordancesAndTheirExistingLayout() {
         listOf("classic", "dashboard", "magazine", "minimal").forEach { value ->
             val settings = AppearanceSettingsCodec.fromJson(JSONObject().put("schemaVersion", 15).put("detailLayout", value))

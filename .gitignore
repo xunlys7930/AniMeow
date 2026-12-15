@@ -1,5 +1,8 @@
 # Local and private configuration
 **/local.properties
+**/.git-credentials
+**/.netrc
+**/.npmrc
 **/.env
 **/.env.*
 !**/.env.example
@@ -32,6 +35,7 @@
 **/target/
 **/coverage/
 desktop_studio/release-output/
+desktop_studio/src-tauri/gen/
 **/*.exe
 **/*.msi
 **/*.nsis.zip

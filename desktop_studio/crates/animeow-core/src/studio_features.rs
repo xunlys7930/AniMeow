@@ -48,6 +48,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 pub use crate::backup::diff::{preview_backup_diff, BackupDiffEntry};
+pub(crate) use crate::bangumi_search::live_action_tags;
 pub use crate::bangumi_search::search_bangumi_subjects;
 pub use crate::taxonomy::tag_management::{
     delete_tag, list_tags_manage, merge_tags, purge_unused_tag_by_id, purge_unused_tags,
@@ -80,6 +81,8 @@ pub struct NewCuratorItemInput {
     pub synopsis: Option<String>,
     #[serde(default)]
     pub media_format: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +99,8 @@ pub struct RemoteCatalogHit {
     pub public_score: Option<f64>,
     pub studio_or_circle: String,
     pub synopsis: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,7 +119,14 @@ pub struct PlaySessionRow {
 
 /// 在跨端主库 `animeow.db` 中新建藏品（支持动画、书籍、游戏、音声四类载体，幂等防重复外部源）
 pub fn create_curator_item(sync_conn: &Connection, input: &NewCuratorItemInput) -> Result<i64> {
-    insert_curator_item(sync_conn, input, true)
+    if input.kind != "live_action" || input.tags.is_empty() {
+        return insert_curator_item(sync_conn, input, true);
+    }
+    let tx = sync_conn.unchecked_transaction()?;
+    let id = insert_curator_item(&tx, input, true)?;
+    crate::repository::append_anime_tags(&tx, id, &input.tags, false)?;
+    tx.commit()?;
+    Ok(id)
 }
 
 pub(crate) fn create_new_curator_item(sync_conn: &Connection, input: &NewCuratorItemInput) -> Result<i64> {
@@ -138,7 +150,7 @@ fn insert_curator_item(sync_conn: &Connection, input: &NewCuratorItemInput, allo
     let syn = input.synopsis.as_deref().unwrap_or("").trim();
 
     match input.kind.as_str() {
-        "anime" | "book" => {
+        "anime" | "book" | "live_action" => {
             let default_status = "在看";
             let status = input
                 .status
@@ -168,7 +180,7 @@ fn insert_curator_item(sync_conn: &Connection, input: &NewCuratorItemInput, allo
                     if !allow_existing {
                         return Err(duplicate());
                     }
-                    let today = Utc::now().format("%Y-%m-%d").to_string();
+                    let today = chrono::Local::now().date_naive().format("%Y-%m-%d").to_string();
                     let status_changed_at = Utc::now().timestamp_millis();
                     if is_completed_status(status) {
                         sync_conn.execute(
@@ -201,12 +213,12 @@ fn insert_curator_item(sync_conn: &Connection, input: &NewCuratorItemInput, allo
                 .to_string()
             });
 
-            let subject_type = if input.kind == "book" { "book" } else { "anime" };
+            let subject_type = input.kind.as_str();
             let total_eps = input.total_episodes.unwrap_or(0).max(0);
             let completed = is_completed_status(status);
             let initial_watched = if completed && total_eps > 0 { total_eps } else { 0 };
             let finish_date = if completed {
-                Some(Utc::now().format("%Y-%m-%d").to_string())
+                Some(chrono::Local::now().date_naive().format("%Y-%m-%d").to_string())
             } else {
                 None
             };

@@ -81,6 +81,9 @@ export function useSlidingIndicator(
         })
         observer.observe(container)
         resizeObserverRef.current = observer
+        // The observer delivers initial geometry after layout. Avoid forcing the
+        // entire workspace to lay out synchronously on the first React commit.
+        if (document.documentElement.dataset.startup) return
       }
     }
 

@@ -22,11 +22,16 @@ import com.animeow.app.data.local.normalizeSubjectType
 import com.animeow.app.data.preferences.GlobalSearchPreferences
 import com.animeow.app.data.remote.DiscoverySourceFilter
 import com.animeow.app.data.remote.RemoteAnime
+import com.animeow.app.ui.character.CharacterCatalogEntry
+import com.animeow.app.ui.character.CharacterCatalogIndex
 import com.animeow.app.util.runCatchingCancellable
 import com.animeow.app.util.userSafeMessage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -46,11 +51,19 @@ enum class GlobalSearchScope(val storageKey: String, val label: String) {
     ALL("all", "全部"),
     SETTINGS("settings", "设置"),
     LOCAL("local", "本地"),
-    ONLINE("online", "在线");
+    ONLINE("online", "在线"),
+    BOOK("book", "书籍"),
+    ANIME("anime", "动画"),
+    LIVE_ACTION("live_action", "真人影视");
 
     val includesLocal: Boolean get() = this == ALL || this == LOCAL
     val includesSettings: Boolean get() = this == ALL || this == SETTINGS
-    val includesOnline: Boolean get() = this == ALL || this == ONLINE
+    val includesOnline: Boolean get() = this == ALL || this == ONLINE || storageKey in onlineWorkTypes
+    val onlineTypes: Set<String> get() = when {
+        storageKey in onlineWorkTypes -> setOf(storageKey)
+        includesOnline -> onlineWorkTypes.keys
+        else -> emptySet()
+    }
 
     companion object {
         fun fromStorage(value: String?): GlobalSearchScope = entries.firstOrNull { it.storageKey == value } ?: ALL
@@ -62,7 +75,7 @@ internal fun shouldSearchOnline(scope: GlobalSearchScope, query: String): Boolea
 
 internal val RemoteAnime.globalSearchKey: String get() = "${normalizeSubjectType(subjectType)}:$uniqueKey"
 
-private val onlineWorkTypes = mapOf("anime" to "动画", "book" to "书籍")
+internal val onlineWorkTypes = mapOf("anime" to "动画", "book" to "书籍", "live_action" to "真人影视")
 
 /** A related work appears once, under the first matching work in its series. */
 internal fun searchSeriesSuggestions(
@@ -91,6 +104,7 @@ data class GlobalSearchUiState(
     val series: List<SeriesEntity> = emptyList(),
     val tags: List<TagEntity> = emptyList(),
     val characters: List<CharacterListItem> = emptyList(),
+    val characterHints: Map<Long, String> = emptyMap(),
     val groups: List<CharacterGroupSummary> = emptyList(),
     val statuses: List<WatchStatusEntity> = emptyList(),
     val games: List<GameEntity> = emptyList(),
@@ -139,11 +153,32 @@ private data class MediaSearchData(
 )
 
 private data class CharacterSearchData(
-    val characters: List<CharacterListItem>,
+    val index: CharacterCatalogIndex?,
     val groups: List<CharacterGroupSummary>,
 )
 
+// The source is cold: blank, online-only and settings queries never load the cast tables.
+// While typing locally the same index survives until the underlying records change.
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+internal fun activeCharacterIndex(
+    localQuery: Flow<String>,
+    source: Flow<CharacterCatalogIndex>,
+): Flow<CharacterCatalogIndex?> = localQuery.map { normalizeSearchText(it).isNotEmpty() }
+    .distinctUntilChanged().flatMapLatest { active -> if (active) source else flowOf(null) }
+
+internal fun CharacterCatalogIndex.globalMatches(query: String, terms: SearchTerms = SearchTerms(query)): List<CharacterCatalogEntry> {
+    if (terms.isEmpty) return emptyList()
+    val matches = search(query).associateBy { it.item.character.id }
+    // Keep original exact, prefix, substring, notes and multi-word ranks, then append new matches.
+    return characters.rankedSearch { item ->
+        val person = item.character
+        terms.rank(person.name, person.nameCn, person.summary, person.review)
+            ?: 5.takeIf { person.id in matches }
+    }.map { matches[it.character.id] ?: CharacterCatalogEntry(it) }
+}
+
 private data class RemoteSearchData(
+    val types: Set<String> = emptySet(),
     val query: String = "",
     val loadingTypes: Set<String> = emptySet(),
     val nextPages: Map<String, Int> = emptyMap(),
@@ -163,7 +198,7 @@ class GlobalSearchViewModel(application: Application, private val savedStateHand
     private val scope = savedStateHandle.getStateFlow("scope", GlobalSearchScope.ALL.storageKey)
     private val searchRequest = combine(inputQuery, scope) { text, scopeKey -> SearchRequest(text, GlobalSearchScope.fromStorage(scopeKey)) }
     private val onlineQuery = searchRequest.map { request ->
-        request.query.trim().takeIf { shouldSearchOnline(request.scope, it) }
+        request.query.trim().takeIf { shouldSearchOnline(request.scope, it) }?.let { it to request.scope.onlineTypes }
     }.distinctUntilChanged()
     private val retry = MutableStateFlow(0)
     private val moreRequests = MutableSharedFlow<String>(extraBufferCapacity = 2)
@@ -186,15 +221,26 @@ class GlobalSearchViewModel(application: Application, private val savedStateHand
     )
 
     private val characterData = combine(
-        characters.observeCharacters(),
+        activeCharacterIndex(
+            searchRequest.map { if (it.scope.includesLocal) it.query else "" },
+            combine(
+                characters.observeCharacters().distinctUntilChanged(),
+                characters.observeCharacterTags().distinctUntilChanged(),
+                characters.observeCharacterTagLinks().distinctUntilChanged(),
+                characters.observeCharacterSearchCredits(),
+                ::CharacterCatalogIndex,
+            ),
+        ),
         characters.observeGroups(),
-    ) { characterItems, groups -> CharacterSearchData(characterItems, groups) }
+        ::CharacterSearchData,
+    )
 
     private val localSearch = combine(searchRequest, libraryData, characterData) { request, libraryData, characterData ->
         val rawQuery = request.query
         val clean = rawQuery.trim()
         val terms = SearchTerms(clean)
         val hasQuery = request.scope.includesLocal && !terms.isEmpty
+        val people = if (hasQuery) characterData.index?.globalMatches(clean, terms).orEmpty() else emptyList()
         val seriesById = libraryData.series.associateBy { it.id }
         val membersBySeriesId = libraryData.animes.filter { it.seriesId != null }.groupBy { it.seriesId!! }
         GlobalSearchUiState(
@@ -209,14 +255,8 @@ class GlobalSearchViewModel(application: Application, private val savedStateHand
                 terms.rank(series.name, series.description)
             } else emptyList(),
             tags = if (hasQuery) libraryData.tags.rankedSearch { terms.rank(it.name) } else emptyList(),
-            characters = if (hasQuery) characterData.characters.rankedSearch { item ->
-                terms.rank(
-                    item.character.name,
-                    item.character.nameCn,
-                    item.character.summary,
-                    item.character.review,
-                )
-            } else emptyList(),
+            characters = people.map { it.item },
+            characterHints = people.mapNotNull { entry -> entry.match?.let { entry.item.character.id to it } }.toMap(),
             groups = if (hasQuery) characterData.groups.rankedSearch { item ->
                 terms.rank(item.group.name, item.group.description, item.group.shareCode)
             } else emptyList(),
@@ -251,7 +291,7 @@ class GlobalSearchViewModel(application: Application, private val savedStateHand
 
     val state: StateFlow<GlobalSearchUiState> = combine(localSearch, preferences.recentQueries, remote) { local, recent, remoteData ->
         val clean = local.query.trim()
-        val visibleRemote = if (local.scope.includesOnline && remoteData.query == clean) remoteData else RemoteSearchData()
+        val visibleRemote = if (local.scope.includesOnline && remoteData.query == clean && remoteData.types == local.scope.onlineTypes) remoteData else RemoteSearchData()
         local.copy(
             recentQueries = recent,
             remoteItems = visibleRemote.items,
@@ -269,15 +309,16 @@ class GlobalSearchViewModel(application: Application, private val savedStateHand
 
     init {
         viewModelScope.launch {
-            combine(onlineQuery, retry) { text, _ -> text }.collectLatest { clean ->
-                if (clean == null) {
+            combine(onlineQuery, retry) { request, _ -> request }.collectLatest { request ->
+                if (request == null) {
                     updateRemote(RemoteSearchData())
                     return@collectLatest
                 }
-                updateRemote(RemoteSearchData(query = clean, loadingTypes = onlineWorkTypes.keys))
+                val (clean, types) = request
+                updateRemote(RemoteSearchData(query = clean, types = types, loadingTypes = types))
                 delay(450)
                 coroutineScope {
-                    onlineWorkTypes.keys.forEach { type -> launch { fetchOnlinePage(clean, type, 1) } }
+                    types.forEach { type -> launch { fetchOnlinePage(clean, type, 1) } }
                     moreRequests.collect { type ->
                         val current = remote.value
                         val page = current.nextPages[type] ?: return@collect
@@ -296,7 +337,7 @@ class GlobalSearchViewModel(application: Application, private val savedStateHand
         val label = onlineWorkTypes.getValue(type)
         val error = result.exceptionOrNull()?.let { "$label：${it.userSafeMessage("搜索失败")}" }
         remote.update { current ->
-            if (current.query != query) return@update current
+            if (current.query != query || type !in current.types) return@update current
             val nextPages = when {
                 page == null -> current.nextPages
                 page.hasMore -> current.nextPages + (type to (pageNumber + 1))
@@ -305,7 +346,7 @@ class GlobalSearchViewModel(application: Application, private val savedStateHand
             current.copy(
                 loadingTypes = current.loadingTypes - type,
                 nextPages = nextPages,
-                items = (current.items + page?.items.orEmpty()).distinctBy(RemoteAnime::globalSearchKey),
+                items = (current.items + page?.items.orEmpty().filter { normalizeSubjectType(it.subjectType) == type }).distinctBy(RemoteAnime::globalSearchKey),
                 warnings = (current.warnings + page?.warnings.orEmpty().map { "$label：$it" }).distinct(),
                 errors = if (error == null) current.errors - type else current.errors + (type to error),
             )

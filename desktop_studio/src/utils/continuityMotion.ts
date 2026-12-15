@@ -115,7 +115,7 @@ function isValidRect(rect: MotionRect | null | undefined): rect is MotionRect {
 export function isReducedMotionPreferred(): boolean {
   if (typeof document !== 'undefined') {
     const docEl = document.documentElement
-    if (docEl?.dataset?.reduceMotion === 'true') {
+    if (docEl?.dataset?.reduceMotion === 'true'||docEl?.dataset?.motionTier==='lite'||docEl?.dataset?.motionTier==='off'||docEl?.dataset?.startup==='true') {
       return true
     }
   }
@@ -297,7 +297,7 @@ export async function runSafeViewTransition(
   options?: SafeViewTransitionOptions
 ): Promise<boolean> {
   const skipReduced = options?.skipWhenReduced !== false
-  if (skipReduced && isReducedMotionPreferred()) {
+  if (skipReduced && (isReducedMotionPreferred()|| (typeof document!=='undefined'&&document.documentElement?.dataset?.motionTier==='balanced'))) {
     await update()
     return false
   }

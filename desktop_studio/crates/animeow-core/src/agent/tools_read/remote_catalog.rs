@@ -33,6 +33,9 @@ pub async fn exec_search_remote_catalog(studio_data_dir: &Path, args: &Value) ->
                 .get("kind")
                 .and_then(|v| v.as_str())
                 .unwrap_or(if source == "book" { "book" } else { "anime" });
+            if !matches!(kind, "anime" | "live_action" | "book") {
+                return Err(StudioError::InvalidInput("请明确指定动画、真人影视或书籍类型".into()));
+            }
             let offset = args
                 .get("offset")
                 .and_then(|v| v.as_u64())

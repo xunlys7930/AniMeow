@@ -18,21 +18,51 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import com.animeow.app.data.RemoteMetadataFields
 import com.animeow.app.ui.components.StableModalBottomSheet
+import com.animeow.app.ui.components.batchSelectionLabel
 import com.animeow.app.ui.tracker.*
 
 @Composable
-internal fun BatchMetadataOptionsDialog(selectedCount: Int, onStart: (BatchMetadataOptions) -> Unit, onDismissRequest: () -> Unit) {
+internal fun BatchMetadataOptionsDialog(
+    selectedCount: Int,
+    onStart: (BatchMetadataOptions) -> Unit,
+    onDismissRequest: () -> Unit,
+    hiddenCount: Int = 0,
+    previousReport: (suspend () -> BatchMetadataState?)? = null,
+) {
+    var previous by remember { mutableStateOf<BatchMetadataState?>(null) }
+    var reading by remember { mutableStateOf(false) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(reading) {
+        if (reading) try {
+            previous = previousReport?.invoke()
+            notice = if (previous == null) "暂无上次补全记录" else null
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            notice = "上次明细暂时无法读取"
+        } finally {
+            reading = false
+        }
+    }
     var fields by remember { mutableStateOf(RemoteMetadataFields()) }
     var overwrite by remember { mutableStateOf(false) }
     val windowPixels = LocalWindowInfo.current.containerSize.height
     val windowHeight = if (windowPixels > 0) with(LocalDensity.current) { windowPixels.toDp() }
         else LocalConfiguration.current.screenHeightDp.dp
     StableModalBottomSheet(onDismissRequest = onDismissRequest) {
+        previous?.let {
+            BatchMetadataProgressContent(it, {}, {}, null, { previous = null })
+            return@StableModalBottomSheet
+        }
         Column(Modifier.fillMaxWidth().heightIn(max = windowHeight * 0.86f)
             .navigationBarsPadding().padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("批量补全资料", style = MaterialTheme.typography.headlineSmall)
-            Text("已选 $selectedCount 部作品 · 逐部核对同一作品", style = MaterialTheme.typography.bodyMedium)
+            Text(batchSelectionLabel(selectedCount, hiddenCount), style = MaterialTheme.typography.bodyMedium)
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (previousReport != null) {
+                    TextButton({ reading = true }, enabled = !reading) { Text("查看上次补全记录") }
+                    notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                }
                 Text("1  选择写入方式", style = MaterialTheme.typography.titleSmall)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(!overwrite, { overwrite = false }, label = { Text("只补空白") })
@@ -76,7 +106,7 @@ internal fun BatchMetadataProgressDialog(state: BatchMetadataState, onSkip: () -
 
 @Composable
 internal fun BatchMetadataProgressContent(state: BatchMetadataState, onSkip: () -> Unit, onStop: () -> Unit,
-    onRetry: () -> Unit, onClose: () -> Unit) {
+    onRetry: (() -> Unit)?, onClose: () -> Unit) {
     var onlyUnresolved by remember { mutableStateOf(false) }
     val windowPixels = LocalWindowInfo.current.containerSize.height
     val windowHeight = if (windowPixels > 0) with(LocalDensity.current) { windowPixels.toDp() }
@@ -98,7 +128,7 @@ internal fun BatchMetadataProgressContent(state: BatchMetadataState, onSkip: () 
                     color = if (it == BatchMetadataOutcome.FAILED && state.count(it) > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        if (!state.isRunning && state.completed < state.total) Text("剩余 ${state.total - state.completed} 部未完成，可继续重试。", style = MaterialTheme.typography.bodySmall)
+        if (onRetry != null && !state.isRunning && state.completed < state.total) Text("剩余 ${state.total - state.completed} 部未完成，可继续重试。", style = MaterialTheme.typography.bodySmall)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(!onlyUnresolved, { onlyUnresolved = false }, label = { Text("全部明细") })
             FilterChip(onlyUnresolved, { onlyUnresolved = true }, label = { Text("待处理 ${state.retryIds.size}") })
@@ -112,7 +142,7 @@ internal fun BatchMetadataProgressContent(state: BatchMetadataState, onSkip: () 
                         val running = state.isRunning && state.currentAnimeId == row.animeId
                         Text(if (running) state.stage else row.outcome.label, style = MaterialTheme.typography.labelMedium,
                             color = if (row.outcome == BatchMetadataOutcome.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
-                        if (!running) Text(row.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (!running && row.detail.isNotBlank()) Text(row.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -124,8 +154,8 @@ internal fun BatchMetadataProgressContent(state: BatchMetadataState, onSkip: () 
                 TextButton(onStop, modifier = Modifier.weight(1f)) { Text("停止补全") }
             }
         } else {
-            if (state.retryIds.isNotEmpty()) Button(onRetry, modifier = Modifier.fillMaxWidth()) { Text("仅重试待处理 ${state.retryIds.size} 部") }
-            TextButton(onClose, modifier = Modifier.fillMaxWidth()) { Text("完成") }
+            if (onRetry != null && state.retryIds.isNotEmpty()) Button(onRetry, modifier = Modifier.fillMaxWidth()) { Text("仅重试待处理 ${state.retryIds.size} 部") }
+            TextButton(onClose, modifier = Modifier.fillMaxWidth()) { Text(if (onRetry == null) "返回补全设置" else "完成") }
         }
     }
 }

@@ -1,0 +1,113 @@
+.desk-folders {
+  padding: 4px 10px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.desk-folders .tree-item {
+  width: 100%;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.personal-desk {
+  padding: clamp(14px, 2vw, 34px);
+  overflow: auto;
+  flex: 1;
+  min-height: 0;
+  color: var(--text-primary);
+}
+.desk-heading,
+.desk-row,
+.desk-dialog label,
+.desk-dialog footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+.desk-heading {
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+.desk-heading h1 {
+  font-size: 1.9rem;
+  margin: 6px 0;
+}
+.desk-heading button {
+  margin: 4px;
+}
+.desk-groups {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-top: 20px;
+  align-items: flex-start;
+}
+.desk-group,
+.desk-dialog {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  padding: 18px;
+  border-radius: 14px;
+  color: var(--text-primary);
+}
+.desk-group {
+  flex: 1 1 315px;
+  min-width: min(270px, 100%);
+}
+.desk-group h2 {
+  font-size: 1.12rem;
+  margin: 0 0 12px;
+}
+.personal-desk small,
+.desk-dialog p {
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+}
+.desk-row {
+  border-top: 1px solid var(--border-subtle);
+  padding: 10px 0;
+}
+.desk-row > button:not(.btn) {
+  flex: 1;
+  min-width: 0;
+  background: none;
+  text-align: left;
+  border: 0;
+  cursor: pointer;
+  color: inherit;
+}
+.desk-row strong,
+.desk-row small {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  line-height: 1.7;
+}
+.desk-row button:hover strong {
+  color: var(--accent);
+}
+.desk-dialog {
+  width: min(455px, 90vw);
+  margin: auto;
+  padding: 24px;
+  max-height: 90vh;
+  overflow: auto;
+}
+.desk-dialog::backdrop {
+  background: #0006;
+}
+.desk-dialog label {
+  margin: 8px 0;
+}
+.desk-dialog :is(input, select) {
+  width: 64%;
+  padding: 6px;
+  background: var(--bg-canvas);
+  color: inherit;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+}
+.desk-dialog footer {
+  flex-wrap: wrap;
+  margin-top: 18px;
+}

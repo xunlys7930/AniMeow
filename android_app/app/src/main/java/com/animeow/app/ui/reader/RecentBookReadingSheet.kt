@@ -70,10 +70,12 @@ fun RecentBookReadingSheet(onDismiss: () -> Unit, onOpenAnimeDetail: (Long) -> U
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(entry.title, style = MaterialTheme.typography.titleSmall)
+                            Text(entry.volumeLabel ?: entry.title, style = MaterialTheme.typography.titleSmall)
+                            if (entry.volumeLabel != null) Text(entry.title, style = MaterialTheme.typography.bodyMedium)
+                            val detail = entry.volumeLabel?.let { entry.description.removePrefix("$it · ") } ?: entry.description
                             val description = if (!entry.hasFile && entry.volumeId != null) {
-                                "${entry.description} · 需重新下载"
-                            } else entry.description
+                                "$detail · 需重新下载"
+                            } else detail
                             Text(description, style = MaterialTheme.typography.bodySmall)
                             entry.readAt?.let {
                                 Text(timeFormat.format(it), style = MaterialTheme.typography.bodySmall,

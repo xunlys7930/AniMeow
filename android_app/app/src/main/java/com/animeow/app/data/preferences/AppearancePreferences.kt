@@ -1,6 +1,8 @@
 package com.animeow.app.data.preferences
 
 import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -60,7 +62,28 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 
 private val Context.appearanceDataStore by preferencesDataStore(
     name = "appearance_preferences",
+    produceMigrations = { listOf(UnifiedAppearanceMigration) },
 )
+
+internal object UnifiedAppearanceMigration : androidx.datastore.core.DataMigration<androidx.datastore.preferences.core.Preferences> {
+    private val mode = stringPreferencesKey("frontend_mode")
+
+    override suspend fun shouldMigrate(currentData: androidx.datastore.preferences.core.Preferences) =
+        currentData[mode] == "legacy"
+
+    override suspend fun migrate(currentData: androidx.datastore.preferences.core.Preferences): androidx.datastore.preferences.core.Preferences {
+        val next = currentData.toMutablePreferences()
+        // Missing classic keys meant the classic defaults, even if another mode had saved values.
+        next[stringPreferencesKey("navigation_bar_style")] =
+            currentData[stringPreferencesKey("legacy_navigation_bar_style")] ?: NavigationBarStyle.DEFAULT.storageKey
+        next[stringPreferencesKey("calendar_layout_preset")] =
+            currentData[stringPreferencesKey("legacy_calendar_layout_preset")] ?: CalendarLayoutPreset.MONTH.storageKey
+        next[mode] = "modern"
+        return next.toPreferences()
+    }
+
+    override suspend fun cleanUp() = Unit
+}
 
 private data class StatisticsPresetValues(
     val density: ContentDensity,
@@ -69,8 +92,12 @@ private data class StatisticsPresetValues(
     val tagChart: StatisticsChartStyle,
 )
 
-class AppearancePreferences(context: Context) {
-    private val dataStore = context.applicationContext.appearanceDataStore
+class AppearancePreferences private constructor(private val dataStore: DataStore<Preferences>) {
+    internal companion object {
+        fun fromStore(store: DataStore<Preferences>) = AppearancePreferences(store)
+    }
+
+    constructor(context: Context) : this(context.applicationContext.appearanceDataStore)
 
     val settings: Flow<AppearanceSettings> = dataStore.data
         .catch { error ->
@@ -211,12 +238,6 @@ class AppearancePreferences(context: Context) {
             ).normalizedNavigationVisibility()
         }
 
-    suspend fun setFrontendMode(mode: FrontendMode) {
-        dataStore.edit { preferences ->
-            preferences[Keys.FRONTEND_MODE] = mode.storageKey
-            preferences[Keys.FRONTEND_MODE_CHOICE_MADE] = true
-        }
-    }
 
     suspend fun setAppStyle(style: AppStyle) {
         dataStore.edit { preferences ->
@@ -243,6 +264,25 @@ class AppearancePreferences(context: Context) {
             it[Keys.SHOW_TITLE] = poster.showTitle
             it[Keys.SHOW_PROGRESS] = poster.showProgress
             it[Keys.SHOW_RATING] = poster.showRating
+        }
+    }
+
+    internal suspend fun restoreCardStyle(snapshot: AppearanceSettings) {
+        dataStore.edit { preferences ->
+            preferences[Keys.COVER_TITLE_POSITION] = snapshot.coverTitlePosition.storageKey
+            preferences[Keys.COVER_ASPECT_RATIO] = snapshot.coverAspectRatio.storageKey
+            preferences[Keys.COVER_BADGE_STYLE] = snapshot.coverBadgeStyle.storageKey
+            preferences[Keys.CARD_INFO_ORDER] = snapshot.cardInfoOrder.joinToString(",") { it.storageKey }
+            preferences[Keys.SHOW_TITLE] = snapshot.showTitle
+            preferences[Keys.SHOW_STATUS] = snapshot.showStatus
+            preferences[Keys.SHOW_RATING] = snapshot.showRating
+            preferences[Keys.SHOW_PROGRESS] = snapshot.showProgress
+            preferences[Keys.SHOW_SERIES_EDIT_BUTTON] = snapshot.showSeriesEditButton
+            preferences[Keys.SHOW_PIN_BADGES] = snapshot.showPinBadges
+            preferences[Keys.RATING_ICON_STYLE] = snapshot.ratingIconStyle.storageKey
+            preferences[Keys.RATING_BADGE_COLOR_STYLE] = snapshot.ratingBadgeColorStyle.storageKey
+            preferences[Keys.RATING_BADGE_CUSTOM_COLOR] = snapshot.ratingBadgeCustomColor
+            preferences[Keys.STATUS_CHIP_FILLED] = snapshot.statusChipFilled
         }
     }
 
@@ -659,7 +699,7 @@ class AppearancePreferences(context: Context) {
 
     suspend fun setNavigationBarStyle(style: NavigationBarStyle) {
         dataStore.edit { preferences ->
-            val key = if (FrontendMode.fromStorage(preferences[Keys.FRONTEND_MODE]) == FrontendMode.LEGACY) Keys.LEGACY_NAVIGATION_BAR_STYLE else Keys.NAVIGATION_BAR_STYLE
+            val key = Keys.NAVIGATION_BAR_STYLE
             preferences[key] = style.storageKey
         }
     }
@@ -682,7 +722,7 @@ class AppearancePreferences(context: Context) {
 
     suspend fun setCalendarLayoutPreset(preset: CalendarLayoutPreset) {
         dataStore.edit { preferences ->
-            val key = if (FrontendMode.fromStorage(preferences[Keys.FRONTEND_MODE]) == FrontendMode.LEGACY) Keys.LEGACY_CALENDAR_LAYOUT_PRESET else Keys.CALENDAR_LAYOUT_PRESET
+            val key = Keys.CALENDAR_LAYOUT_PRESET
             preferences[key] = preset.storageKey
         }
     }

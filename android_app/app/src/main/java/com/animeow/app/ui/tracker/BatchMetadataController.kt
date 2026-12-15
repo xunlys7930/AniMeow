@@ -1,6 +1,7 @@
 package com.animeow.app.ui.tracker
 
 import com.animeow.app.data.LibraryRepository
+import com.animeow.app.data.MetadataSelectionChanged
 import com.animeow.app.data.local.AnimeEntity
 import com.animeow.app.data.remote.RemoteAnime
 import com.animeow.app.data.remote.RemoteFetchResult
@@ -40,6 +41,7 @@ internal class BatchMetadataController(
     private val scope: CoroutineScope,
     private val repository: LibraryRepository,
     private val search: suspend (AnimeEntity, String) -> RemoteFetchResult,
+    private val report: BatchMetadataReport? = null,
     private val onError: (Exception) -> Unit,
     private val onFinished: (Set<Long>) -> Unit,
 ) {
@@ -50,35 +52,70 @@ internal class BatchMetadataController(
     private var skipMetadataRequested = false
     private var currentMetadataRequest: Deferred<RemoteAnime?>? = null
 
+    suspend fun previousReport() = report?.load(repository)
+
     fun startBatchMetadataMatch(options: BatchMetadataOptions, ids: Set<Long>) {
         if (_batchMetadataState.value.isRunning || !options.fields.hasSelection || ids.isEmpty()) return
+        val selection = ids.toList()
+        val writer = report?.begin()
         batchMetadataOptions = options
-        _batchMetadataState.value = BatchMetadataState(isRunning = true, total = ids.size)
-        batchMetadataJob = scope.launch {
+        _batchMetadataState.value = BatchMetadataState(isRunning = true, total = selection.size,
+            results = selection.map { BatchMetadataResult(it, "作品 #$it") })
+        // Enter try/finally before the first dispatch so an immediate stop cannot strand the batch.
+        batchMetadataJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var message = "批量补全已完成"
+            suspend fun checkpoint(state: BatchMetadataState) {
+                if (writer == null) return
+                try {
+                    report.save(writer, state)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    if (!state.isRunning) message += "，本次明细未能保存在本机"
+                    onError(error)
+                }
+            }
             try {
-                val candidates = repository.getActiveAnimesSnapshot().filter { it.id in ids }
-                _batchMetadataState.update { it.copy(total = candidates.size,
-                    results = candidates.map { anime -> BatchMetadataResult(anime.id, anime.title) }) }
+                yield()
+                val byId = repository.getBatchMetadataSnapshot(selection)
+                val candidates = selection.mapNotNull { byId[it] }
+                val missing = selection.size - candidates.size
+                _batchMetadataState.update { it.copy(completed = missing, failed = missing,
+                    results = selection.map { id ->
+                        val anime = byId[id]
+                        if (anime == null) BatchMetadataResult(id, "作品 #$id", BatchMetadataOutcome.FAILED,
+                            "作品已移除或不存在，请恢复后重试")
+                        else BatchMetadataResult(id, anime.title)
+                    }) }
+                checkpoint(state.value)
                 for (anime in candidates) {
+                    ensureActive()
                     skipMetadataRequested = false
                     _batchMetadataState.update { it.copy(currentTitle = anime.title, currentAnimeId = anime.id, stage = "正在搜索并核对资料") }
                     var detail = ""
                     val outcome = try {
                         val remote = findRemoteMetadataMatch(anime)
+                        ensureActive()
                         if (skipMetadataRequested) throw MetadataMatchSkipped()
                         if (remote == null) {
                             detail = "未找到可安全匹配的同一部作品，可在编辑页手动选择"
                             BatchMetadataOutcome.UNMATCHED
                         } else {
                             _batchMetadataState.update { it.copy(stage = "正在保存所选资料", usedSources = it.usedSources + remote.sourceLabel) }
-                            val changed = repository.applyRemoteMetadata(animeId = anime.id, remote = remote, fields = options.fields,
-                                overwriteExisting = options.overwriteExisting, preservePersonalProgress = true)
+                            // Finish the single in-flight transaction and account for it before stopping.
+                            val changed = withContext(NonCancellable) {
+                                repository.applyRemoteMetadata(animeId = anime.id, remote = remote, fields = options.fields,
+                                    overwriteExisting = options.overwriteExisting, preservePersonalProgress = true, expected = anime)
+                            }
                             detail = "${remote.sourceLabel} · " + if (changed) "已保存所选字段" else "所选字段没有可补内容或已是最新"
                             BatchMetadataOutcome.UPDATED.takeIf { changed } ?: BatchMetadataOutcome.UNCHANGED
                         }
                     } catch (_: MetadataMatchSkipped) {
                         detail = "本次主动跳过，尚未修改资料"
                         BatchMetadataOutcome.SKIPPED
+                    } catch (_: MetadataSelectionChanged) {
+                        detail = "作品已移除或本地资料已修改，本次未覆盖，请核对后重试"
+                        BatchMetadataOutcome.FAILED
                     } catch (cancelled: CancellationException) { throw cancelled }
                     catch (error: Exception) {
                         detail = "来源或保存暂时失败，可重试；未完成的写入已撤销"
@@ -90,16 +127,21 @@ internal class BatchMetadataController(
                         unmatched = old.unmatched + if (outcome == BatchMetadataOutcome.UNMATCHED) 1 else 0,
                         failed = old.failed + if (outcome == BatchMetadataOutcome.FAILED) 1 else 0,
                         results = old.results.map { if (it.animeId == anime.id) it.copy(outcome = outcome, detail = detail) else it }) }
+                    ensureActive()
+                    if (state.value.completed % 10 == 0) checkpoint(state.value)
                 }
-                _batchMetadataState.update { it.copy(isRunning = false, currentTitle = null, currentAnimeId = null, message = "批量补全已完成") }
             } catch (_: CancellationException) {
-                _batchMetadataState.update { it.copy(isRunning = false, currentTitle = null, currentAnimeId = null, message = "已停止，已保存的资料保留") }
+                message = "已停止，已保存的资料保留"
             } catch (error: Exception) {
-                _batchMetadataState.update { it.copy(isRunning = false, currentTitle = null, currentAnimeId = null, message = "暂时无法开始，请关闭后重试") }
+                message = "批量补全中断，可重试待处理作品"
             } finally {
-                onFinished(_batchMetadataState.value.results.filter { !it.outcome.retryable }.mapTo(linkedSetOf()) { it.animeId })
                 currentMetadataRequest = null
                 batchMetadataJob = null
+                val finished = _batchMetadataState.value.results.filter { !it.outcome.retryable }.mapTo(linkedSetOf()) { it.animeId }
+                val final = state.value.copy(isRunning = false, currentTitle = null, currentAnimeId = null)
+                if (writer != null) withContext(NonCancellable) { checkpoint(final) }
+                _batchMetadataState.value = final.copy(message = message)
+                onFinished(finished)
             }
         }
     }
@@ -107,7 +149,7 @@ internal class BatchMetadataController(
     fun retryBatchMetadataMatch() = startBatchMetadataMatch(batchMetadataOptions, _batchMetadataState.value.retryIds)
 
     fun skipCurrentMetadataMatch() {
-        if (_batchMetadataState.value.stage != "正在搜索并核对资料") return
+        if (!_batchMetadataState.value.isRunning || _batchMetadataState.value.stage != "正在搜索并核对资料") return
         skipMetadataRequested = true
         currentMetadataRequest?.cancel()
     }

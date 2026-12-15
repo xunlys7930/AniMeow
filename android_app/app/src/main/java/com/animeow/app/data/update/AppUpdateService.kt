@@ -269,14 +269,26 @@ internal class AppUpdateService(
         ) {
             return UpdateInstallerPreparation.Unavailable("安装包位置不安全，请重新下载")
         }
-        val archive = appContext.packageManager.getPackageArchiveInfo(canonicalFile.path, 0)
+        // Both archives use the platform's backwards-compatible signer identity (including key rotation).
+        @Suppress("DEPRECATION")
+        val flags = android.content.pm.PackageManager.GET_SIGNATURES
+        val archive = appContext.packageManager.getPackageArchiveInfo(canonicalFile.path, flags)
             ?: return invalidateTrackedDownload(downloadId, "下载文件不是有效的 Android 安装包")
         if (archive.packageName != appContext.packageName) {
             return invalidateTrackedDownload(downloadId, "安装包包名与当前 AniMeow 不一致，已阻止打开")
         }
+        val installed = appContext.packageManager.getPackageInfo(appContext.packageName, flags)
+        @Suppress("DEPRECATION")
+        val sameSigner = !installed.signatures.isNullOrEmpty() &&
+            installed.signatures?.toSet() == archive.signatures?.toSet()
+        if (!sameSigner) {
+            return invalidateTrackedDownload(downloadId, "安装包签名与当前应用不符，请换用可信渠道重新下载")
+        }
         val expectedVersionCode = preferences.getInt(KEY_TARGET_VERSION_CODE, 0).toLong()
         val archiveVersionCode = PackageInfoCompat.getLongVersionCode(archive)
-        if (expectedVersionCode > 0L && archiveVersionCode != expectedVersionCode) {
+        val targetName = preferences.getString(KEY_TARGET_VERSION_NAME, null).orEmpty()
+        if (!matchesUpdateVersion(expectedVersionCode, targetName, archiveVersionCode, archive.versionName) ||
+            archiveVersionCode < PackageInfoCompat.getLongVersionCode(installed)) {
             return invalidateTrackedDownload(
                 downloadId,
                 "安装包版本号与更新服务器声明不一致，已阻止打开",
@@ -428,3 +440,7 @@ private data class VersionToken(
     val number: Long? = null,
     val text: String = "",
 )
+
+internal fun matchesUpdateVersion(expectedCode: Long, expectedName: String, code: Long, name: String?): Boolean =
+    if (expectedCode > 0) code == expectedCode
+    else expectedName.isNotBlank() && expectedName.trim().removePrefix("v") == name?.trim()?.removePrefix("v")

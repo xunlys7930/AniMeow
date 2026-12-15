@@ -32,6 +32,15 @@ class CharacterGroupShareLinksTest {
         )
     }
 
+    @Test fun rejectsAmbiguousOrOversizedTargets() {
+        listOf("animeow://anime/42/1", "animeow://work/42?id=1", "animeow://anime?id=1&id=2",
+            "animeow://nobody@anime/42", "animeow://anime:12/42", "animeow://anime/0",
+            "animeow://community/share/A9K3M8PX/extra", "animeow://oauth/bangumi/other?ticket=123",
+            "animeow://anime/42?" + "a".repeat(8200)).forEach { assertNull(it, parseAniMeowDeepLink(it)) }
+        assertNull(extractCharacterGroupShareCode("cg#A9K3M8PX cg#B9K3M8PX"))
+        assertEquals("A9K3M8PX", extractCharacterGroupShareCode("cg#A9K3M8PX cg#a9k3m8px"))
+    }
+
     @Test
     fun ignoresForeignOrMalformedLinks() {
         assertNull(parseAniMeowDeepLink("https://example.com/anime/42"))

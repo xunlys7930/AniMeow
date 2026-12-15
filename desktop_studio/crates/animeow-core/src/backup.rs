@@ -833,7 +833,7 @@ pub fn restore_native_backup_with_decisions(
                 selection.library_and_characters,
                 selection.analysis_history,
                 decisions,
-            )
+            )?
         } else {
             remote_rewritten
         };

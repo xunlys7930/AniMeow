@@ -55,6 +55,41 @@ class BangumiUploadViewModelTest {
     }
 
     @Test
+    fun oldReportFinishingAfterAccountSwitchCannotPopulateTheNewSession() = runBlocking {
+        val service = BangumiUploadService(context, db, remote, BangumiUploadJournal(directory))
+        val owner = java.util.concurrent.atomic.AtomicLong(1)
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val job = kotlinx.coroutines.SupervisorJob()
+        val scope = kotlinx.coroutines.CoroutineScope(job + kotlinx.coroutines.Dispatchers.Default)
+        try {
+            val manager = com.animeow.app.data.bangumi.BangumiUploadSessionManager(
+                context, service, scope, enableNotifications = false, currentOwner = owner::get,
+                readLastReport = { id ->
+                    if (id == 1L) {
+                        entered.countDown()
+                        release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                        org.json.JSONObject().put("user_id", id).toString()
+                    } else null
+                },
+            )
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            owner.set(2)
+            manager.refreshSession()
+            release.countDown()
+            kotlinx.coroutines.withTimeout(5000) { job.children.toList().forEach { it.join() } }
+            assertNull(manager.state.value.report)
+            owner.set(1)
+            manager.refreshSession()
+            kotlinx.coroutines.withTimeout(5000) { job.children.toList().forEach { it.join() } }
+            assertEquals(1L, org.json.JSONObject(manager.state.value.report!!).getLong("user_id"))
+        } finally {
+            release.countDown()
+            job.cancel()
+        }
+    }
+
+    @Test
     fun newRemoteSelectionEnforcesStatusInvariantBothWays() = runBlocking {
         db.libraryDao().insertAnime(
             AnimeEntity(title = "新作品", externalSource = "bangumi", externalId = "1", status = "在看", rating = 90, watchedEpisodes = 4),

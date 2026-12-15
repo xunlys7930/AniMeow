@@ -14,6 +14,7 @@ pub const BACKUP_TABLES: &[&str] = &[
     "tags",
     "anime_tags",
     "watch_records",
+    "rewatch_events",
     "episode_details",
     "book_reading_states",
     "book_bookmarks",
@@ -43,6 +44,7 @@ pub const CLEAR_ORDER: &[&str] = &[
     "characters",
     "anime_analysis_records",
     "watch_records",
+    "rewatch_events",
     "book_bookmarks",
     "book_reading_states",
     "episode_details",
@@ -170,6 +172,12 @@ pub fn apply_sync_schema(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS index_anime_tags_tagId ON anime_tags (tagId);
 
+        CREATE TABLE IF NOT EXISTS rewatch_events (
+            id TEXT NOT NULL PRIMARY KEY, animeId INTEGER NOT NULL, sequence INTEGER NOT NULL,
+            roundId TEXT NOT NULL, action TEXT NOT NULL, episode INTEGER NOT NULL, total INTEGER NOT NULL,
+            recordedAt TEXT NOT NULL, FOREIGN KEY(animeId) REFERENCES animes(id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS index_rewatch_events_animeId_sequence ON rewatch_events(animeId, sequence);
         CREATE TABLE IF NOT EXISTS watch_records (
             id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
             animeId INTEGER NOT NULL,

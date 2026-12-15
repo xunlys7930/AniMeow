@@ -334,6 +334,7 @@ mod tests {
     fn bangumi_result_supports_offset_pagination_and_has_more() {
         let hits: Vec<RemoteCatalogHit> = (1..=5)
             .map(|i| RemoteCatalogHit {
+                tags: Vec::new(),
                 kind: "book".into(),
                 external_source: "bangumi".into(),
                 external_id: i.to_string(),

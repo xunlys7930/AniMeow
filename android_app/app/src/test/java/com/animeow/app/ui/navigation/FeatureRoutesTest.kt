@@ -28,7 +28,7 @@ class FeatureRoutesTest {
             communityRoutes(controller)
             preferenceRoutes(controller)
             searchRoutes(controller, AppearanceSettings())
-            animeRoutes(controller, AppearanceSettings(), false, false, {}, {}, {}, {})
+            animeRoutes(controller, AppearanceSettings(), false, {}, {}, {}, {})
         }
         for (route in listOf(LIBRARY_MANAGEMENT_ROUTE, TRASH_ROUTE, DUPLICATES_ROUTE, SERIES_SHELF_ROUTE,
             SERIES_DETAIL_ROUTE, IMAGE_SEARCH_ROUTE, AppDestination.STATISTICS.route, AppDestination.STATISTICS.pageRoute,
@@ -55,7 +55,7 @@ class FeatureRoutesTest {
                 libraryRoutes(controller, AppearanceSettings(), Color.Transparent)
                 preferenceRoutes(controller)
                 searchRoutes(controller, AppearanceSettings())
-                animeRoutes(controller, AppearanceSettings(), true, false, {}, {}, {}, {})
+                animeRoutes(controller, AppearanceSettings(), false, {}, {}, {}, {})
             }
             controller.navigate(TAG_INDEX_ROUTE)
             assertEquals(LIBRARY_MANAGEMENT_ROUTE, controller.previousBackStackEntry?.destination?.route)

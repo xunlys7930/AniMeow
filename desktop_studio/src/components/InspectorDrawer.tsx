@@ -1,3 +1,6 @@
+import { PanelGrip } from './PanelGrip'
+import { BookReader } from './BookReader'
+import { Rewatch, isVideo } from './Rewatch'
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react'
 import {
   formatArchiveCode,
@@ -80,6 +83,8 @@ export function InspectorDrawer({
   const [volumesInput, setVolumesInput] = useState<string>('')
   const [chaptersInput, setChaptersInput] = useState<string>('')
   const [mediaFormatInput, setMediaFormatInput] = useState<string>('')
+  const [watchStartDateInput, setWatchStartDateInput] = useState<string>('')
+  const [watchFinishDateInput, setWatchFinishDateInput] = useState<string>('')
   const [memoInput, setMemoInput] = useState<string>('')
   const [tagsDraft, setTagsDraft] = useState<string[]>([])
   const [newTagInput, setNewTagInput] = useState<string>('')
@@ -92,6 +97,7 @@ export function InspectorDrawer({
   const [seriesRoleInput, setSeriesRoleInput] = useState<string>('')
   const [coverUrlInput, setCoverUrlInput] = useState<string>('')
   const [feedback, setFeedback] = useState<string | null>(null)
+  const [feedbackTone, setFeedbackTone] = useState<'ok' | 'error'>('ok')
 
   const asideRef = useRef<HTMLElement | null>(null)
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
@@ -350,6 +356,8 @@ export function InspectorDrawer({
     setVolumesInput(item.bookVolumes != null ? String(item.bookVolumes) : '')
     setChaptersInput(item.bookChapters != null ? String(item.bookChapters) : '')
     setMediaFormatInput(item.mediaFormat ?? '')
+    setWatchStartDateInput(item.watchStartDate ?? '')
+    setWatchFinishDateInput(item.watchFinishDate ?? '')
     setMemoInput(item.memo ?? '')
     setTagsDraft(item.tags ?? [])
     setNewTagInput('')
@@ -371,7 +379,7 @@ export function InspectorDrawer({
       .catch(() => {
         if (!cancelled) setBoundFiles([])
       })
-    if (item.kind === 'anime' || item.kind === 'book') {
+    if (item.kind === 'anime' || item.kind === 'book' || item.kind === 'live_action') {
       studioApi
         .listWorkCharacters(item.id)
         .then((list) => {
@@ -395,6 +403,8 @@ export function InspectorDrawer({
     item?.bookVolumes,
     item?.bookChapters,
     item?.mediaFormat,
+    item?.watchStartDate,
+    item?.watchFinishDate,
     item?.memo,
     item?.title,
     item?.originalTitle,
@@ -421,6 +431,7 @@ export function InspectorDrawer({
           } as CSSProperties
         }
       >
+      <PanelGrip detail/>
         <div
           className="inspector-drag-bar"
           {...panelDragHandlers}
@@ -460,9 +471,10 @@ export function InspectorDrawer({
     Boolean(mp.legadoChapterTitle) ||
     mp.bookmarkCount > 0
 
-  const flashSaved = (msg = '已保存修改') => {
+  const flashSaved = (msg = '已保存修改', tone: 'ok' | 'error' = 'ok') => {
+    setFeedbackTone(tone)
     setFeedback(msg)
-    window.setTimeout(() => setFeedback(null), 2200)
+    window.setTimeout(() => setFeedback(null), tone === 'error' ? 3200 : 2200)
   }
 
   const commitTags = async (nextTags: string[]) => {
@@ -527,7 +539,13 @@ export function InspectorDrawer({
         chaptersInput.trim() === '' ? -1 : Math.max(0, Number.parseInt(chaptersInput, 10) || 0)
       patch.mediaFormat = mediaFormatInput.trim()
     }
-    if (item.kind === 'anime' || item.kind === 'book') {
+    if (item.kind === 'anime' || item.kind === 'book' || item.kind === 'live_action') {
+      if (watchStartDateInput.trim() !== (item.watchStartDate ?? '').trim()) {
+        patch.watchStartDate = watchStartDateInput.trim()
+      }
+      if (watchFinishDateInput.trim() !== (item.watchFinishDate ?? '').trim()) {
+        patch.watchFinishDate = watchFinishDateInput.trim()
+      }
       patch.memo = memoInput
     }
     if (showMetaEdit) {
@@ -536,13 +554,17 @@ export function InspectorDrawer({
       patch.studioOrCircle = studioInput.trim()
       patch.releaseDate = releaseDateInput.trim()
       patch.coverUrl = coverUrlInput.trim()
-      if (item.kind === 'anime' || item.kind === 'book') {
+      if (item.kind === 'anime' || item.kind === 'book' || item.kind === 'live_action') {
         patch.seriesName = seriesNameInput.trim()
         patch.seriesRole = seriesRoleInput.trim()
       }
     }
-    await onUpdateCell(patch)
-    flashSaved('已保存修改')
+    try {
+      await onUpdateCell(patch)
+      flashSaved('已保存修改', 'ok')
+    } catch (err) {
+      flashSaved(err instanceof Error ? err.message : String(err), 'error')
+    }
   }
 
   const handleUnbind = async (fileId: number) => {
@@ -595,6 +617,7 @@ export function InspectorDrawer({
         } as CSSProperties
       }
     >
+      <PanelGrip detail/>
       {/* 顶部拖拽握把栏：可任意拖动位置防遮挡，双击归位 */}
       <div
         className="inspector-drag-bar"
@@ -704,17 +727,18 @@ export function InspectorDrawer({
           style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}
         >
           <div style={{ display: 'flex', gap: 8 }}>
-            {item.kind === 'anime' && onWatchAnimeOnline && (
+            {item.kind === 'book' && <BookReader key={item.id} item={item} />}
+            {(item.kind === 'anime' || item.kind === 'live_action') && onWatchAnimeOnline && (
               <button
                 className="btn btn-primary"
                 style={{ flex: 1 }}
                 onClick={() => onWatchAnimeOnline(item)}
               >
-                在线看番
+                在线播放
               </button>
             )}
             <button
-              className={`btn ${item.kind === 'anime' && onWatchAnimeOnline ? '' : 'btn-primary'}`}
+              className={`btn ${(item.kind === 'anime' || item.kind === 'live_action') && onWatchAnimeOnline ? '' : 'btn-primary'}`}
               style={{ flex: 1 }}
               onClick={() => onOpenReviewStudio(item)}
             >
@@ -829,7 +853,7 @@ export function InspectorDrawer({
                   />
                 </label>
               </div>
-              {(item.kind === 'anime' || item.kind === 'book') && (
+              {(item.kind === 'anime' || item.kind === 'book' || item.kind === 'live_action') && (
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                   <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
                     <span style={{ color: 'var(--text-secondary)', fontSize: '0.8846rem' }}>所属系列</span>
@@ -958,6 +982,7 @@ export function InspectorDrawer({
             </div>
           </div>
 
+          {isVideo(item) && <Rewatch key={item.id} item={item} />}
           <div className="card-box" style={{ background: 'var(--bg-canvas)', padding: 12 }}>
             <div style={{ fontWeight: 600, fontSize: '0.9231rem', marginBottom: 8 }}>进度与评分</div>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
@@ -969,7 +994,7 @@ export function InspectorDrawer({
                   onChange={(val) => onUpdateCell({ kind: item.kind, id: item.id, status: val })}
                   options={statusOptionsFor(item.kind, item.status, watchStatuses).map((st) => {
                     const ws =
-                      item.kind === 'anime' || item.kind === 'book'
+                      item.kind === 'anime' || item.kind === 'book' || item.kind === 'live_action'
                         ? watchStatuses?.find((w) => w.name === st)
                         : undefined
                     return {
@@ -1123,7 +1148,58 @@ export function InspectorDrawer({
               </>
             )}
 
-            {(item.kind === 'anime' || item.kind === 'book') && (
+            {(item.kind === 'anime' || item.kind === 'book' || item.kind === 'live_action') && (
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: 10 }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4 }}>
+                    <span style={{ color: 'var(--text-secondary)', fontSize: '0.8846rem' }}>
+                      {item.kind === 'book' ? '开始阅读日期' : '开始观看日期'}
+                    </span>
+                    {watchStartDateInput && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ height: 18, padding: '0 4px', fontSize: '0.7692rem' }}
+                        onClick={() => setWatchStartDateInput('')}
+                      >
+                        清除
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    className="inline-input tabular"
+                    type="date"
+                    value={watchStartDateInput}
+                    onChange={(e) => setWatchStartDateInput(e.target.value)}
+                  />
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4 }}>
+                    <span style={{ color: 'var(--text-secondary)', fontSize: '0.8846rem' }}>
+                      {item.kind === 'book' ? '完成阅读日期' : '完成观看日期'}
+                    </span>
+                    {watchFinishDateInput && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ height: 18, padding: '0 4px', fontSize: '0.7692rem' }}
+                        onClick={() => setWatchFinishDateInput('')}
+                      >
+                        清除
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    className="inline-input tabular"
+                    type="date"
+                    value={watchFinishDateInput}
+                    onChange={(e) => setWatchFinishDateInput(e.target.value)}
+                  />
+                </div>
+              </div>
+            )}
+
+            {(item.kind === 'anime' || item.kind === 'book' || item.kind === 'live_action') && (
               <label style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 10 }}>
                 <span style={{ color: 'var(--text-secondary)', fontSize: '0.8846rem' }}>
                   私人备注（随备份同步，不公开）
@@ -1140,16 +1216,32 @@ export function InspectorDrawer({
             )}
 
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 10 }}>
-              <span style={{ fontSize: '0.8846rem', color: 'var(--positive)' }}>{feedback ?? ''}</span>
+              <span
+                style={{
+                  fontSize: '0.8846rem',
+                  color: feedbackTone === 'error' ? 'var(--danger)' : 'var(--positive)'
+                }}
+              >
+                {feedback ?? ''}
+              </span>
               <button className="btn btn-primary" onClick={saveQuickFields}>
                 保存修改
               </button>
             </div>
           </div>
 
+          {item.review.trim() && (
+            <section className="card-box" style={{ background: 'var(--bg-canvas)', padding: 12 }}>
+              <h3 style={{ fontWeight: 600, fontSize: '0.9231rem', margin: '0 0 8px' }}>我的评价</h3>
+              <div style={{ color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                {item.review}
+              </div>
+            </section>
+          )}
+
           <WorkExternalBindingCard key={item.kind + ':' + item.id} item={item} onRefresh={onRefreshItems} />
 
-          {(item.kind === 'anime' || item.kind === 'book') && (() => {
+          {(item.kind === 'anime' || item.kind === 'book' || item.kind === 'live_action') && (() => {
             const bgmSubjectId = item.externalSource === 'bangumi' && item.externalId && /^\d+$/.test(item.externalId)
               ? Number.parseInt(item.externalId, 10) : null
             const handleQuickFetchChars = async () => {

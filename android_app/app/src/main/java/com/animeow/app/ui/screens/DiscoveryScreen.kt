@@ -1,5 +1,6 @@
 package com.animeow.app.ui.screens
 
+import com.animeow.app.ui.theme.LocalContentDensity
 import com.animeow.app.ui.navigation.PageActionRequests
 
 import com.animeow.app.ui.icons.AppIcons
@@ -39,6 +40,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import com.animeow.app.ui.visual.VisualScroll
 import androidx.compose.material3.Surface
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
@@ -159,6 +161,7 @@ private fun CatalogDiscoveryScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
+    VisualScroll(listState)
     val coroutineScope = rememberCoroutineScope()
     var showFilters by rememberSaveable { mutableStateOf(false) }
     var showNetworkSettings by rememberSaveable { mutableStateOf(false) }
@@ -177,8 +180,6 @@ private fun CatalogDiscoveryScreen(
     val display = state.networkSettings.display
     val searching = state.query.isNotBlank()
     val displayedItems = state.batchCandidates ?: if (state.query.isBlank()) state.featured else state.results
-    val classic = com.animeow.app.ui.legacy.LocalFrontendMode.current == com.animeow.app.ui.theme.FrontendMode.LEGACY
-    val classicFeature = displayedItems.firstOrNull().takeIf { classic && state.query.isBlank() && display.layout != DiscoveryResultLayout.LIST }
     if (showBroadcast && state.subjectType == "anime") {
         com.animeow.app.ui.discovery.DailyBroadcastScreen(onBack = { showBroadcast = false }, onSelect = viewModel::select,
             isAdded = { "${it.importSource}:${it.importId}" in state.localIdsByIdentity }, modifier = modifier)
@@ -191,10 +192,10 @@ private fun CatalogDiscoveryScreen(
             3 -> 7f
             else -> 8f
         }
-        val pageSpacing = (baseGridSpacing * display.density.scale).dp
-        val verticalSpacing = minOf(pageSpacing, 8.dp)
-        val gridRows = remember(displayedItems, classicFeature, gridColumns) {
-            (if (classicFeature != null) displayedItems.drop(1) else displayedItems).chunked(gridColumns)
+        val pageSpacing = (baseGridSpacing * display.density.scale * LocalContentDensity.current.scale).dp
+        val verticalSpacing = minOf(pageSpacing, 10.dp * LocalContentDensity.current.scale)
+        val gridRows = remember(displayedItems, gridColumns) {
+            displayedItems.chunked(gridColumns)
         }
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -226,8 +227,8 @@ private fun CatalogDiscoveryScreen(
                     if (searching) {
                         Text("搜索结果", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                     } else {
-                        LazyRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(com.animeow.app.ui.discovery.discoveryFeeds(state.subjectType)) { mode ->
+                        FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            com.animeow.app.ui.discovery.discoveryFeeds(state.subjectType).forEach { mode ->
                                 FilterChip(state.feedMode == mode, { viewModel.selectFeedMode(mode) }, label = { Text(mode.displayName) }, shape = CircleShape)
                             }
                         }
@@ -284,6 +285,8 @@ private fun CatalogDiscoveryScreen(
                     rows = 2,
                     layout = skeletonLayout,
                     columns = gridColumns,
+                    columnGap = pageSpacing,
+                    rowGap = verticalSpacing,
                     aspectRatio = 2f / 3f,
                 )
             }
@@ -362,7 +365,8 @@ private fun CatalogDiscoveryScreen(
                                 state.filters.activeCount > 0 && state.hasNextPage -> "本页没有符合筛选条件的作品，可以继续下一页或放宽条件"
                                 state.filters.activeCount > 0 -> "没有找到符合当前筛选条件的作品，可以放宽条件后重试"
                                 featured && state.skippedOwnedCount > 0 && state.hasNextPage -> "当前批次作品大多已在藏品库中（已跳过 ${state.skippedOwnedCount} 部），可点下一页继续发现"
-                                featured -> "暂时没有获取到推荐作品"
+                                featured && state.skippedOwnedCount > 0 -> "已跳过 ${state.skippedOwnedCount} 部已收藏作品，没有更多推荐"
+                                featured -> "暂无推荐候选，可切换来源或浏览排行"
                                 else -> "没有找到匹配作品，试试原文标题或切换来源"
                             },
                         )
@@ -404,27 +408,6 @@ private fun CatalogDiscoveryScreen(
                 )
             }
         } else {
-            if (classicFeature != null) item(key = "classic-feature") {
-                val isSelected = "${classicFeature.importSource}:${classicFeature.importId}" in state.batchSelected
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    com.animeow.app.ui.legacy.ClassicSectionHeading(state.feedMode.displayName, "${displayedItems.size} 部作品")
-                    RemoteResultCard(
-                        anime = classicFeature,
-                        importing = state.importingKey == classicFeature.uniqueKey,
-                        alreadyAdded = "${classicFeature.importSource}:${classicFeature.importId}" in state.localIdsByIdentity,
-                        display = display,
-                        selectionMode = state.batchMode,
-                        isSelected = isSelected,
-                        onToggleSelect = { viewModel.toggleBatch(classicFeature) },
-                        onLongClick = { viewModel.beginBatch(classicFeature) },
-                        onClick = {
-                            if (state.batchMode) viewModel.toggleBatch(classicFeature)
-                            else viewModel.select(classicFeature)
-                        },
-                        onImport = { viewModel.import(classicFeature) },
-                    )
-                }
-            }
             items(
                 items = gridRows,
                 key = { row -> row.joinToString("|") { it.uniqueKey } },
@@ -1480,7 +1463,8 @@ internal fun RemoteGridCard(
     } else null
     val compactFacts = buildList {
         addAll(discoveryScheduleFacts(anime, display.showAirDate))
-        if (display.showSource) add(anime.source.displayName)
+        if (anime.subjectType == "live_action") add("真人影视")
+        if (display.showSource) add("${anime.source.displayName} #${anime.importId}")
         anime.format?.let(::add)
     }.joinToString(" · ")
     ElevatedCard(
@@ -1625,7 +1609,7 @@ private fun RemoteDetailSheet(
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
                         Text(anime.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                         anime.originalTitle?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                        DisplayPill(anime.sourceLabel)
+                        DisplayPill("${anime.sourceLabel} · #${anime.importId}")
                         if (anime.titleLanguage != null && !anime.titleLanguage.isChineseLanguage()) {
                             Text("${com.animeow.app.data.remote.remoteLanguageLabel(anime.titleLanguage)}标题 · 暂无可靠中文译名", style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1748,7 +1732,8 @@ private fun remoteMeta(
     display: DiscoveryDisplayConfig? = null,
     includeSchedule: Boolean = true,
 ): String = buildList {
-    if (display?.showSource != false) add(anime.source.displayName)
+    if (anime.subjectType == "live_action") add("真人影视")
+    if (display?.showSource != false) add("${anime.source.displayName} #${anime.importId}")
     if (display?.showScore != false) anime.score?.let {
         add(if (anime.importSource == "bangumi" || it <= 10.0) "%.1f".format(it) else "${it.toInt()}%")
         anime.ratingCount?.let { count -> add("$count 人评分") }

@@ -177,7 +177,7 @@ internal object SettingsPatchApplier {
     private val allowedHomeLayouts = setOf("bento", "card_feed", "poster_wall", "compact_index", "time_line")
     private val allowedDetailLayouts = setOf("classic", "dashboard", "magazine", "minimal", "theater")
     private val allowedDensities = setOf("comfortable", "compact", "spacious")
-    private val allowedMotions = setOf("full", "reduced", "none")
+    private val allowedMotions = MotionLevel.choices.map { it.storageKey }.toSet()
     private val allowedNavStyles = setOf("floating", "liquid_glass", "minimal", "default")
     private val allowedNavLabelModes = setOf("selected", "always", "icons_only")
     private val allowedExitBehaviors = setOf("double_press", "confirm_dialog", "direct")
@@ -287,7 +287,7 @@ internal object SettingsPatchApplier {
                 "motionLevel" -> {
                     val s = (valObj as? String)?.trim()?.lowercase()
                         ?.takeIf { it in allowedMotions }
-                        ?: return Result.failure(IllegalArgumentException("motionLevel 仅支持 full / reduced / none"))
+                        ?: return Result.failure(IllegalArgumentException("motionLevel 仅支持 full / reduced"))
                     revertPatch.put(key, currentApp.motionLevel.storageKey)
                     cleanPatch.put(key, s)
                     appearancePrefs.setMotionLevel(MotionLevel.fromStorage(s))

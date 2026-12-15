@@ -130,15 +130,19 @@ private object GlassBackdropApi31 {
             }
         }
         val lensStrengthPx = with(LocalDensity.current) { 5.dp.toPx() * downsample }
+        val effects = remember(gaussian, quality, lensStrengthPx) {
+            SizedGlassEffect { size ->
+                if (Build.VERSION.SDK_INT >= 33 && quality != GlassQuality.BLUR) {
+                    LiquidGlassApi33.createEffect(gaussian, size, lensStrengthPx) ?: gaussian?.asComposeRenderEffect()
+                } else gaussian?.asComposeRenderEffect()
+            }
+        }
         return onGloballyPositioned { position = it.positionInRoot() }.drawWithCache {
             val inset = ceil(scaledRadius * 2f).toInt()
             val scaledWidth = ceil(size.width * downsample).toInt().coerceAtLeast(1)
             val scaledHeight = ceil(size.height * downsample).toInt().coerceAtLeast(1)
             val layerSize = IntSize(scaledWidth + inset * 2, scaledHeight + inset * 2)
-            blurLayer.renderEffect = if (Build.VERSION.SDK_INT >= 33 && quality != GlassQuality.BLUR) {
-                LiquidGlassApi33.createEffect(gaussian, layerSize, lensStrengthPx)
-                    ?: gaussian?.asComposeRenderEffect()
-            } else gaussian?.asComposeRenderEffect()
+            blurLayer.renderEffect = effects.forSize(layerSize)
             val blurredHighlightBrush = createGlassHighlightBrush(tintAlpha)
             val fallbackHighlightBrush = createGlassHighlightBrush(fallbackAlpha)
             onDrawWithContent {
@@ -172,6 +176,20 @@ private object GlassBackdropApi31 {
                 drawContent()
             }
         }
+    }
+}
+
+// Cache one size per surface. Changing tint or position should not compile another shader.
+internal class SizedGlassEffect(private val build: (IntSize) -> androidx.compose.ui.graphics.RenderEffect?) {
+    private var previousSize: IntSize? = null
+    private var effect: androidx.compose.ui.graphics.RenderEffect? = null
+
+    fun forSize(size: IntSize): androidx.compose.ui.graphics.RenderEffect? {
+        if (previousSize != size) {
+            effect = build(size)
+            previousSize = size
+        }
+        return effect
     }
 }
 

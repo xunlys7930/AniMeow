@@ -54,7 +54,7 @@ class DailyPolishUiTest {
                 CompositionLocalProvider(LocalDensity provides Density(2f, 1.4f)) {
                     com.animeow.app.ui.screens.SettingsScreen(
                         settings = com.animeow.app.ui.theme.AppearanceSettings(),
-                        onThemeModeSelected = {}, onFrontendModeSelected = {},
+                        onThemeModeSelected = {},
                         onPredictiveBackEnabledChanged = {}, onExitBehaviorChanged = {},
                         onShowDiscoveryChanged = {}, onShowCalendarChanged = {},
                         onShowCommunityChanged = {}, onShowStatisticsChanged = {},
@@ -66,6 +66,10 @@ class DailyPolishUiTest {
                 }
             } }
             controller.visible(); draw(activity, "settings-home-six-entries-light-large")
+            compose.onNodeWithText("文字大小").performScrollTo().performClick()
+            assertEquals("size", opened)
+            compose.onNodeWithText("管理常用").performScrollTo().performClick()
+            compose.onNodeWithText("取消").performClick()
             compose.onNodeWithText("外观与阅读").performScrollTo().performClick()
             assertEquals("appearance", opened)
             compose.onNodeWithText("导航与启动").performScrollTo().performClick()
@@ -169,7 +173,7 @@ class DailyPolishUiTest {
                         Surface(Modifier.fillMaxSize()) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text("最近观看", style = MaterialTheme.typography.titleLarge)
                             RecentPlaybackCard(PlaybackHistoryEntry("key", 1, "合成动画：长标题与完播后的观看操作", "", "第 1 集", 0,
-                                PlaybackCheckpoint("seven", "work", "1", 1440000, 1440000)), {}, { replay++ }, Modifier.fillMaxWidth(), { next++ })
+                                PlaybackCheckpoint("source-b", "work", "1", 1440000, 1440000)), {}, { replay++ }, Modifier.fillMaxWidth(), { next++ })
                             Text("音声快捷记录", style = MaterialTheme.typography.titleLarge)
                             Text("合成音声 · 已听 8:20 / 10:00")
                             AudioQuickProgressActions(AudioWork(title = "合成音声", listenedSeconds = 500, durationSeconds = 600), false, { added++ }, { finished++ })
@@ -194,7 +198,7 @@ class DailyPolishUiTest {
         val store = ViewModelStore()
         val model = PlaybackViewModel(app, 0).also { store.put("downloads", it) }
         fun row(id: String, title: String, bytes: Long, status: Int) = PlaybackDownloadRow(id,
-            PlaybackDownloadInfo(1, id, title, "seven", PlaybackWork("work", title, ""), PlaybackEpisode(id, "第 1 集", 1), "line", "合成线路", emptyMap()),
+            PlaybackDownloadInfo(1, id, title, "source-b", PlaybackWork("work", title, ""), PlaybackEpisode(id, "第 1 集", 1), "line", "合成线路", emptyMap()),
             status, bytes, bytes, 100f, if (status == Download.STATE_FAILED) "解析失败" else "已下载")
         val rows = listOf(row("large", "合成大文件作品", 104857600, Download.STATE_COMPLETED),
             row("small", "合成小文件作品", 52428800, Download.STATE_COMPLETED), row("failed", "合成失败作品", 0, Download.STATE_FAILED))

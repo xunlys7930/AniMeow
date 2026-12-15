@@ -376,6 +376,7 @@ fn d6_score_bangumi_candidate_never_hides_date_or_episode_mismatch_or_missing() 
         existing_bangumi_id: Some("471345".into()),
     };
     let hit = RemoteCatalogHit {
+        tags: Vec::new(),
         kind: "anime".into(),
         external_source: "bangumi".into(),
         external_id: "471345".into(),
@@ -868,6 +869,7 @@ fn d2_d3_d5_d6_d7_d8_d9_d10_full_acceptance_and_auto_enriched_create() {
         existing_bangumi_id: Some("76326".into()),
     };
     let hit_mismatch = RemoteCatalogHit {
+        tags: Vec::new(),
         kind: "anime".into(),
         external_source: "bangumi".into(),
         external_id: "76326".into(),

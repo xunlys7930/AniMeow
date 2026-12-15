@@ -375,7 +375,7 @@ pub fn build_stable_tool_schemas(
                         "items": { "type": "integer" },
                         "description": "批量核实库内 1~50 部未绑定外部来源的动画或书籍作品 ID 数组（与 work_id 互斥，超出 50 将报错）。若返回 VERIFY_RESULT_SAVE_FAILED，请重试本批。"
                     },
-                    "kind": { "type": "string", "enum": ["anime", "book"], "description": "填写 work_id 或 work_ids 时必需；传 result_id 时可选（默认 all）" },
+                    "kind": { "type": "string", "enum": ["anime", "live_action", "book"], "description": "通过 keyword 或 keywords 搜索真人影视用 live_action，仅支持检索。填写 work_id 或 work_ids 时必需；传 result_id 时可选（默认 all）" },
                     "compact": { "type": "boolean", "description": "核实默认紧凑输出。单部设 false 时，唯一匹配或已有绑定的条目附 detail（标签、封面、简介、角色摘要）；批量设 false 时展开核实证据。" },
                     "max_candidates": { "type": "integer", "description": "可选：限制每部返回的候选数 1~8（精确匹配时默认精简）" },
                     "bangumi_subject_id": { "type": "integer", "description": "source=character 时按 Bangumi 作品 ID 拉取整部作品出场角色（已按主角/主要角色优先排序）" },

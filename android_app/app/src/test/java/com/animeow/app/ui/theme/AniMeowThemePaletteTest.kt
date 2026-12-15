@@ -154,6 +154,8 @@ class AniMeowThemePaletteTest {
         )
         assertEquals(expectedKeys, RatingIconStyle.entries.map { it.storageKey })
         assertEquals(RatingIconStyle.TROPHY, RatingIconStyle.fromStorage("trophy"))
-        assertEquals(RatingIconStyle.PAW, RatingIconStyle.fromStorage("unknown"))
+        assertEquals(RatingIconStyle.NONE, RatingIconStyle.fromStorage("unknown"))
+        assertEquals(RatingIconStyle.NONE, RatingIconStyle.fromStorage(null))
+        assertEquals(RatingIconStyle.NONE, AppearanceSettings().ratingIconStyle)
     }
 }

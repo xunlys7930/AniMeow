@@ -64,7 +64,7 @@ class BookReaderRepository(
     internal suspend fun loadNoveliaBook(animeId: Long, volumeId: Long): LoadedReaderBook = withContext(Dispatchers.IO) {
         val anime = libraryDao.getAnime(animeId)?.takeIf { it.deletedAt == null }
             ?: throw IllegalStateException("该作品已不存在或已移入回收站")
-        val volume = database.noveliaDao().getVolume(volumeId)?.takeIf { it.novelId in anime.noveliaIds() }
+        val volume = database.noveliaDao().getVolume(volumeId)?.takeIf { it.novelId in anime.downloadedNovelIds() }
             ?: throw IllegalStateException("这卷电子书已不在本机")
         val file = NoveliaLibrary(appContext, database).fileFor(volume)
         check(file.isFile) { "本机缺少这卷电子书，请在文库重新下载" }
@@ -301,7 +301,7 @@ class BookReaderRepository(
             if (volumeId != null) {
                 val dao = database.noveliaDao()
                 val anime = libraryDao.getAnime(animeId)?.takeIf { it.deletedAt == null } ?: return@withTransaction null
-                val volume = dao.getVolume(volumeId)?.takeIf { it.novelId in anime.noveliaIds() }
+                val volume = dao.getVolume(volumeId)?.takeIf { it.novelId in anime.downloadedNovelIds() }
                     ?: return@withTransaction null
                 val next = volume.copy(
                     chapterIndex = safeChapter,
@@ -408,7 +408,7 @@ class BookReaderRepository(
         val id = if (volumeId == null) bookDao.insertBookmark(entity) else {
             val dao = database.noveliaDao()
             database.withTransaction {
-                val novelIds = libraryDao.getAnime(animeId)?.takeIf { it.deletedAt == null }?.noveliaIds().orEmpty()
+                val novelIds = libraryDao.getAnime(animeId)?.takeIf { it.deletedAt == null }?.downloadedNovelIds().orEmpty()
                 val volume = dao.getVolume(volumeId)
                 check(volume != null && volume.novelId in novelIds) { "这卷电子书已不在本机" }
                 dao.insertBookmark(

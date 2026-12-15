@@ -325,9 +325,10 @@ internal fun CommunityPostTileGrid(posts: List<CommunityPost>, columns: Int, tok
 
 /** 瀑布流的空状态文案：区分关注页未登录、没有关注、服务器不支持筛选。 */
 @Composable
-internal fun WaterfallEmptyState(state: CommunityUiState, onLogin: () -> Unit) {
+internal fun WaterfallEmptyState(state: CommunityUiState, onLogin: () -> Unit, onLatest: () -> Unit) {
     val (title, body) = when {
-        state.feedFilterUnsupported -> "当前服务器暂不支持此筛选" to "服务器更新后即可按关注或标签查看，现在可以切回“最新”浏览全部帖子。"
+        state.feedFilterUnsupported && state.feedSort == "following" -> "暂时无法按关注筛选" to "可切回最新查看全部帖子，关注名单不受影响。"
+        state.feedFilterUnsupported -> "暂时无法使用当前筛选" to "可清除标签和筛选，查看最新帖子。"
         state.feedSort == "following" && state.session == null -> "登录后查看关注" to "登录后，在喜欢的作者个人空间点“关注”，他们的新帖子会出现在这里。"
         state.feedSort == "following" -> "还没有关注的作者" to "进入作者的个人空间，点“关注”后，对方的新帖子会出现在这里。"
         state.feedTag != null -> "这个标签下还没有帖子" to "发帖时添加 #${state.feedTag}，就会出现在这里。"
@@ -338,7 +339,9 @@ internal fun WaterfallEmptyState(state: CommunityUiState, onLogin: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
         Text(body, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
-        if (state.feedSort == "following" && state.session == null) {
+        if (state.feedFilterUnsupported) {
+            FilledTonalButton(onClick = onLatest) { Text("切回最新") }
+        } else if (state.feedSort == "following" && state.session == null) {
             FilledTonalButton(onClick = onLogin) { Text("登录或注册") }
         }
     }

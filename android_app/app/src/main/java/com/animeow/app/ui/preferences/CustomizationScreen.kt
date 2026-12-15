@@ -1,6 +1,8 @@
 package com.animeow.app.ui.preferences
 
 import com.animeow.app.ui.icons.AppIcons
+import com.animeow.app.ui.screens.CardRatingSourceSetting
+import com.animeow.app.ui.screens.withCardRatingPreview
 
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -8,6 +10,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,7 +21,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,7 +34,6 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Button
@@ -72,6 +74,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
@@ -88,6 +92,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.animeow.app.data.local.AnimeEntity
+import com.animeow.app.data.preferences.BentoCollectionLayout
+import com.animeow.app.ui.screens.AnimeListCard
+import com.animeow.app.ui.screens.CompactAnimeRow
+import com.animeow.app.ui.screens.LargeAnimeCard
+import com.animeow.app.ui.screens.PosterAnimeCard
+import com.animeow.app.ui.screens.readableGridColumns
+import com.animeow.app.ui.theme.densityFor
 import com.animeow.app.data.preferences.ConfigurationProfile
 import com.animeow.app.data.preferences.TrackerSettings
 import com.animeow.app.ui.components.glassBackdropSource
@@ -113,7 +125,8 @@ import com.animeow.app.ui.theme.HomeLayout
 import com.animeow.app.ui.theme.MotionLevel
 import com.animeow.app.ui.theme.NavigationBarStyle
 import com.animeow.app.ui.theme.NavigationLabelMode
-import com.animeow.app.ui.theme.isNavigationDestinationVisible
+import com.animeow.app.ui.navigation.mainDestinations
+import com.animeow.app.ui.navigation.navigationSafeBottom
 import com.animeow.app.ui.navigation.AppDestination
 import com.animeow.app.ui.navigation.FloatingNavigationBar
 import com.animeow.app.ui.components.StatusBadgeControls
@@ -136,6 +149,7 @@ fun CustomizationScreen(
     onBack: () -> Unit,
     onBrandingRequested: () -> Unit,
     onCloudAccountRequested: () -> Unit = {},
+    onVisual: () -> Unit = {},
     initialQuery: String = "",
     initialSection: String? = null,
     viewModel: CustomizationViewModel = viewModel(),
@@ -194,6 +208,8 @@ fun CustomizationScreen(
     // 仅在搜索结果中用于按分区筛选
     var selectedSection by rememberSaveable { mutableStateOf<String?>(null) }
     var showPreview by rememberSaveable { mutableStateOf(false) }
+    var showCoverPreview by rememberSaveable { mutableStateOf(true) }
+    var bottomGap by remember(settings.floatingBarBottomMargin) { mutableIntStateOf(settings.floatingBarBottomMargin) }
     val searchTargets = remember(query) { searchCustomizationTargets(query) }
     val matchingSections = remember(searchTargets) {
         searchTargets.mapNotNull { customizationSection(it.section) }.distinctBy { it.key }
@@ -205,31 +221,11 @@ fun CustomizationScreen(
     androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
         viewModel.refreshCloudAccount()
     }
-    LaunchedEffect(uiState.message, uiState.classicUndoDeadline) {
-        uiState.message?.takeIf { uiState.classicUndoDeadline == null }?.let {
+    LaunchedEffect(uiState.message) {
+        uiState.message?.let {
             snackbarHost.showSnackbar(it)
             viewModel.clearMessage()
         }
-    }
-    LaunchedEffect(uiState.classicUndoDeadline) {
-        val deadline = uiState.classicUndoDeadline ?: return@LaunchedEffect
-        snackbarHost.currentSnackbarData?.dismiss()
-        val remaining = (deadline - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(1)
-        val result = kotlinx.coroutines.withTimeoutOrNull(remaining) {
-            snackbarHost.showSnackbar("已切换经典界面。返回新版：我的 → 设置 → 帮助与维护 → 界面版本。",
-                actionLabel = "撤销", duration = androidx.compose.material3.SnackbarDuration.Indefinite)
-        }
-        if (result == androidx.compose.material3.SnackbarResult.ActionPerformed) viewModel.undoClassicSuite().join()
-        else viewModel.finishClassicUndo()
-    }
-    if (uiState.confirmClassicSuite) {
-        AlertDialog(
-            onDismissRequest = viewModel::dismissClassicSuite,
-            title = { Text("切换到经典界面？") },
-            text = { Text("“经典书架”预设会切换为经典界面，并调整书架密度、导航和装饰。\n\n切换后 5 秒内可点“撤销”恢复当前设置。之后也可在 我的 → 设置 → 帮助与维护 → 界面版本 中选择新版。") },
-            confirmButton = { TextButton(onClick = { viewModel.confirmClassicSuite() }) { Text("确认切换") } },
-            dismissButton = { TextButton(onClick = viewModel::dismissClassicSuite) { Text("保留当前界面") } },
-        )
     }
     fun requestExit() {
         if (uiState.busy) return
@@ -291,17 +287,25 @@ fun CustomizationScreen(
                     }
                 },
                 actions = {
+                    TextButton(onClick = {
+                        if (uiState.hasChanges) scope.launch { snackbarHost.showSnackbar("先应用或放弃当前修改，再进入实景编辑") }
+                        else onVisual()
+                    }, enabled = !uiState.busy) { Text("实景编辑") }
                     if (previewSectionFor(openSection) in PREVIEW_SECTIONS || (openSection == null && !searching)) {
-                        IconButton(onClick = { showPreview = !showPreview }) {
-                            Icon(AppIcons.Visibility, contentDescription = if (showPreview) "收起实时预览" else "展开实时预览")
+                        val coverPage = openSection == "card" || openSection == "cover"
+                        val expanded = if (coverPage) showCoverPreview else showPreview
+                        IconButton(onClick = {
+                            if (coverPage) showCoverPreview = !expanded else showPreview = !expanded
+                        }) {
+                            Icon(AppIcons.Visibility, contentDescription = if (expanded) "收起示意预览" else "展开示意预览")
                         }
                     }
                 },
             )
         },
     ) { padding ->
-      val pageMotion = if (LocalIconSystemAnimationsEnabled.current) settings.motionLevel else MotionLevel.NONE
-      val sectionTransitions = PageTransitions(settings.pageTransitionStyle, pageMotion, transparentPages = true)
+        val pageMotion = if (LocalIconSystemAnimationsEnabled.current) settings.motionLevel else MotionLevel.NONE
+        val sectionTransitions = PageTransitions(settings.pageTransitionStyle, pageMotion, transparentPages = true)
       AnimatedContent(
         targetState = openSection to sectionHistory.size,
         modifier = Modifier.fillMaxSize().padding(padding).clipToBounds(),
@@ -315,7 +319,12 @@ fun CustomizationScreen(
         },
         label = "customization-depth",
       ) { (pageSection, _) ->
-        val pageListState = if (pageSection == null) listState else rememberLazyListState()
+        // Compose the requested card controls even when a large-font preview occupies the whole viewport.
+        val focusCardControls = pageSection == "card" && focusedControl.isNotEmpty() &&
+            CoverFillTarget.entries.none { it.control == focusedControl }
+        val pageListState = if (pageSection == null) listState else rememberLazyListState(
+            initialFirstVisibleItemIndex = if (focusCardControls) 1 else 0,
+        )
         val visibleSectionKeys = visibleKeysFor(pageSection)
         val previewSection = previewSectionFor(pageSection)
         val overview = pageSection == null && !searching
@@ -381,15 +390,13 @@ fun CustomizationScreen(
             contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 32.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (showPreview && previewSection in PREVIEW_SECTIONS) item(key = "preview-$previewSection") {
+            if (showPreview && previewSection in PREVIEW_SECTIONS && previewSection != "nav" && "cover" !in visibleSectionKeys) item(key = "preview-$previewSection") {
                 Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background).padding(bottom = 8.dp)) {
                     Column(Modifier.fillMaxWidth()) {
                         when (previewSection) {
                             "visual" -> VisualSuitePreview(settings)
                             "layout" -> LayoutLivePreview(settings, trackerSettings)
                             "size" -> SizePreview(fontDraft, cornerDraft, settings.fontScale)
-                            "card", "cover" -> CardInfoPreview(settings, trackerSettings)
-                            "nav" -> NavigationPreview(settings)
                         }
                     }
                 }
@@ -401,9 +408,8 @@ fun CustomizationScreen(
                         title = "整套外观预设", subtitle = "搭配颜色与布局；保留操作习惯",
                         expanded = suitesExpanded, onExpandedChange = { suitesExpanded = it },
                     ) {
-                        Column(Modifier.padding(16.dp)) {
-                            Text("外观预设不会修改进度操作、手势或返回方式。", style = MaterialTheme.typography.bodySmall)
-                            AppearanceSuitePicker(settings, { viewModel.applySuite(it) }, enabled = !uiState.busy)
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            AppearanceSuitePicker(settings, trackerSettings, { viewModel.applySuite(it) }, enabled = !uiState.busy)
                         }
                     }
                 }
@@ -440,7 +446,6 @@ fun CustomizationScreen(
                     ToggleRow("增强可读性", "提高文字对比度，透明浮层使用更稳定的底色", settings.highContrast, viewModel::setHighContrast)
                     Text("界面风格", style = MaterialTheme.typography.labelLarge)
                     ChoiceFlow(AppStyle.entries, settings.appStyle, { it.displayName }, viewModel::setAppStyle)
-                    Text("外观模式", style = MaterialTheme.typography.labelLarge)
                     ChoiceFlow(ThemeMode.entries, settings.themeMode, { it.displayName }, viewModel::setThemeMode)
                     com.animeow.app.ui.overlay.OverlayStylePreference(settings.overlayStyle, viewModel::setOverlayStyle)
                     ToggleRow("使用系统动态色", "Android 12+ 从壁纸获取默认配色，独立设置的主题色仍会保留", settings.useDynamicColor, viewModel::setDynamicColor)
@@ -515,10 +520,12 @@ fun CustomizationScreen(
                         valueRange = 0.5f..1.5f,
                     )
 
-                    CustomizationGroup("首页与模块", "布局、首页模块与显示顺序") {
+                    CustomizationGroup("首页与模块", "布局、首页模块与显示顺序", forceExpanded = focusedControl == "home-layout") {
                         HomeModuleControls(trackerSettings, viewModel::setHomeModuleVisible, viewModel::moveHomeModule)
-                        Text("首页布局", style = MaterialTheme.typography.labelLarge)
-                        ChoiceFlow(HomeLayout.selectable, settings.homeLayout, { it.displayName }, viewModel::setHomeLayout)
+                        SearchableSetting("home-layout", "首页布局", focusedControl, { focusedControl = "" }) {
+                            Text("首页布局", style = MaterialTheme.typography.labelLarge)
+                            ChoiceFlow(HomeLayout.selectable, settings.homeLayout, { it.displayName }, viewModel::setHomeLayout)
+                        }
                         if (settings.homeLayout == HomeLayout.TIME_LINE) {
                             Text("时间线分组依据", style = MaterialTheme.typography.labelLarge)
                             ChoiceFlow(
@@ -561,8 +568,8 @@ fun CustomizationScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             style = MaterialTheme.typography.bodySmall,
                         )
-                        Text("栏目间距", style = MaterialTheme.typography.labelLarge)
                         PageDensityControls(settings, viewModel)
+                        Text("收藏首页栏目间距", style = MaterialTheme.typography.labelLarge)
                         ChoiceFlow(
                             values = com.animeow.app.ui.theme.SectionSpacing.entries,
                             selected = settings.sectionSpacing,
@@ -626,21 +633,44 @@ fun CustomizationScreen(
                 }
             }
 
+            if ("cover" in visibleSectionKeys) item(key = "cover-fill") {
+                CoverFillEditor(
+                    settings = settings,
+                    tracker = trackerSettings,
+                    showPreview = showCoverPreview,
+                    focusedControl = focusedControl,
+                    onHighlightFinished = { focusedControl = "" },
+                    onReveal = { viewModel.revealCoverFill(it) },
+                    onCommit = viewModel::setCoverFill,
+                )
+            }
+
             if ("card" in visibleSectionKeys) item(key = "card") {
                 SettingSection("卡片信息", "同一设置会在支持的首页布局中保持一致") {
                     ChangedSettingsPanel(uiState.changesFromDefault, "card", viewModel::resetCategory)
-                    CustomizationGroup("显示内容与顺序", "标题、状态、进度与编辑入口") {
-                        ToggleRow("显示标题", "隐藏后仍可通过封面与详情识别作品", settings.showTitle, viewModel::setShowTitle)
-                        ToggleRow("显示状态", "在卡片上展示当前观看状态", settings.showStatus, viewModel::setShowStatus)
-                        ToggleRow(
-                            "状态填充色",
-                            "开启后状态文字带半透明背景色，更醒目；关闭则仅显示彩色文字",
-                            settings.statusChipFilled,
-                            viewModel::setStatusChipFilled,
-                        )
-                        ToggleRow("显示评分", "展示本地或在线评分", settings.showRating, viewModel::setShowRating)
-                        StatusBadgeControls(trackerSettings, viewModel::setStatusBadgeBackground, viewModel::setStatusBadgeCustomColor)
-                        ToggleRow("显示进度", "展示已看/总集数", settings.showProgress, viewModel::setShowProgress)
+                    CustomizationGroup("显示内容与顺序", "标题、状态、进度与编辑入口", forceExpanded = focusedControl in setOf("show-rating", "show-title", "show-status", "status-fill", "show-progress")) {
+                        SearchableSetting("show-title", "显示标题", focusedControl, { focusedControl = "" }) {
+                            ToggleRow("显示标题", "隐藏后仍可通过封面与详情识别作品", settings.showTitle, viewModel::setShowTitle)
+                        }
+                        SearchableSetting("show-status", "显示状态", focusedControl, { focusedControl = "" }) {
+                            ToggleRow("显示状态", "在卡片上展示当前观看状态", settings.showStatus, viewModel::setShowStatus)
+                        }
+                        SearchableSetting("status-fill", "状态填充色", focusedControl, { focusedControl = "" }) {
+                            ToggleRow(
+                                "状态填充色",
+                                "开启后状态文字带半透明背景色，更醒目；关闭则仅显示彩色文字",
+                                settings.statusChipFilled,
+                                viewModel::setStatusChipFilled,
+                            )
+                        }
+                        SearchableSetting("show-rating", "显示评分", focusedControl, { focusedControl = "" }) {
+                            ToggleRow("显示评分", "展示本地或在线评分", settings.showRating, viewModel::setShowRating)
+                        }
+                        StatusBadgeControls(trackerSettings, viewModel::setStatusBadgeBackground,
+                            viewModel::setStatusBadgeCustomColor, filled = settings.statusChipFilled)
+                        SearchableSetting("show-progress", "显示进度", focusedControl, { focusedControl = "" }) {
+                            ToggleRow("显示进度", "展示已看/总集数", settings.showProgress, viewModel::setShowProgress)
+                        }
                             var showCardInfoSort by remember { mutableStateOf(false) }
                             Row(
                                 modifier = Modifier
@@ -674,20 +704,27 @@ fun CustomizationScreen(
                             viewModel::setShowStatusCount,
                         )
                     }
+                    CardRatingSourceSetting(trackerSettings.showBangumiCardRating, viewModel::setShowBangumiCardRating)
                     CustomizationGroup("评分与角标细节", "图标、颜色与封面标题位置", initiallyExpanded = false, forceExpanded = searching) {
                         Text("角标样式", style = MaterialTheme.typography.labelLarge)
                         ChoiceFlow(CoverBadgeStyle.entries, settings.coverBadgeStyle, { it.displayName }, viewModel::setBadgeStyle)
-                        Text("评分图标", style = MaterialTheme.typography.labelLarge)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            RatingIconStyle.entries.forEach { ratingStyle ->
-                                FilterChip(
-                                    selected = settings.ratingIconStyle == ratingStyle,
-                                    onClick = { viewModel.setRatingIcon(ratingStyle) },
-                                    label = { Text(ratingStyle.displayName) },
-                                    leadingIcon = ratingStyle.glyph?.let { glyph ->
-                                        { Icon(glyph, null, Modifier.size(18.dp)) }
-                                    },
-                                )
+                        SearchableSetting("rating-icon", "评分图标", focusedControl, { focusedControl = "" }) {
+                            Text("评分图标", style = MaterialTheme.typography.labelLarge)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                RatingIconStyle.entries.forEach { ratingStyle ->
+                                    FilterChip(
+                                        selected = settings.ratingIconStyle == ratingStyle,
+                                        onClick = { viewModel.setRatingIcon(ratingStyle) },
+                                        label = { Text(ratingStyle.displayName) },
+                                        leadingIcon = ratingStyle.glyph?.let { glyph ->
+                                            { Icon(glyph, null, Modifier.size(18.dp)) }
+                                        },
+                                    )
+                                }
+                            }
+                            if (!settings.showRating) {
+                                Text("卡片已隐藏评分。启用「显示评分」后才会看到所选图标。")
+                                TextButton(onClick = { focusedControl = "show-rating" }) { Text("定位到显示评分") }
                             }
                         }
                         Text("评分底色", style = MaterialTheme.typography.labelLarge)
@@ -730,7 +767,6 @@ fun CustomizationScreen(
                         Text("封面标题位置", style = MaterialTheme.typography.labelLarge)
                         ChoiceFlow(CoverTitlePosition.entries, settings.coverTitlePosition, { it.displayName }, viewModel::setTitlePosition)
                     }
-                    if (showPreview && previewSection == null) CardInfoPreview(settings, trackerSettings)
                 }
             }
 
@@ -757,25 +793,31 @@ fun CustomizationScreen(
                             steps = 14,
                         )
                     }
-                    if (showPreview && previewSection == null) CardInfoPreview(settings, trackerSettings)
                 }
             }
 
             if ("motion" in visibleSectionKeys) item(key = "motion") {
-                SettingSection("视觉动效", "动画风格与强度可分别调整；不会改变操作习惯") {
+                SettingSection("视觉动效", "强化保留共享元素和图标反馈，弱化缩短转场并减少位移。系统关闭动画时立即切换。") {
                     ChangedSettingsPanel(uiState.changesFromDefault, "motion", viewModel::resetCategory)
-                    TextButton(onClick = { openPage("behavior") }) { Text("手势、返回与触感已移到操作与反馈") }
-                    Text("玻璃性能档位", style = MaterialTheme.typography.labelLarge)
-                    ChoiceFlow(com.animeow.app.ui.theme.GlassQuality.entries, settings.glassQuality, { it.label }, viewModel::setGlassQuality)
-                    Text("自动模式在低内存设备或省电模式下减少特效；轻量模式关闭模糊与折射。", style = MaterialTheme.typography.bodySmall)
-                    Text("动效强度", style = MaterialTheme.typography.labelLarge)
-                    ChoiceFlow(MotionLevel.entries, settings.motionLevel, { it.displayName }, viewModel::setMotion)
-                    PageTransitionChooser(
-                        selected = settings.pageTransitionStyle,
-                        motionLevel = pageMotion,
-                        transparentPages = !settings.backgroundImagePath.isNullOrBlank(),
-                        onSelected = viewModel::setPageTransitionStyle,
-                    )
+                    SearchableSetting("motion-level", "动效强度", focusedControl, { focusedControl = "" }) {
+                        Text("动效强度", style = MaterialTheme.typography.labelLarge)
+                        ChoiceFlow(MotionLevel.choices, settings.motionLevel, { it.displayName }, viewModel::setMotion)
+                    }
+                    SearchableSetting("page-transition", "页面过渡", focusedControl, { focusedControl = "" }) {
+                        PageTransitionChooser(
+                            selected = settings.pageTransitionStyle,
+                            motionLevel = pageMotion,
+                            transparentPages = !settings.backgroundImagePath.isNullOrBlank(),
+                            onSelected = viewModel::setPageTransitionStyle,
+                        )
+                    }
+                    androidx.compose.material3.HorizontalDivider()
+                    SearchableSetting("glass-quality", "玻璃效果", focusedControl, { focusedControl = "" }) {
+                        Text("玻璃效果", style = MaterialTheme.typography.labelLarge)
+                        ChoiceFlow(com.animeow.app.ui.theme.GlassQuality.entries, settings.glassQuality, { it.label }, viewModel::setGlassQuality)
+                        Text("自动模式在低内存或省电时减少特效，轻量模式关闭模糊与折射。", style = MaterialTheme.typography.bodySmall)
+                    }
+                    TextButton(onClick = { openPage("behavior") }) { Text("手势、返回与触感") }
 
                 }
             }
@@ -792,7 +834,7 @@ fun CustomizationScreen(
                     CustomizationGroup(
                         "手势与触感", "预测性返回、滑动、触觉与音效",
                         initiallyExpanded = false,
-                        forceExpanded = focusedControl == "predictive-back" || (searching && customizationControlTarget(query) == null),
+                        forceExpanded = focusedControl in setOf("predictive-back", "card-swipe") || (searching && customizationControlTarget(query) == null),
                     ) {
                         SearchableSetting("predictive-back", "预测性返回手势", focusedControl, { focusedControl = "" }) {
                             ToggleRow("预测性返回手势", "从屏幕边缘拖动时预览返回位置，松手确认", settings.predictiveBackEnabled, viewModel::setPredictiveBackEnabled)
@@ -803,12 +845,14 @@ fun CustomizationScreen(
                             OutlinedButton(onClick = { scope.launch { snackbarHost.showSnackbar(feedback.previewHaptic()) } }, enabled = settings.hapticFeedback) { Text("测试触觉") }
                             OutlinedButton(onClick = { scope.launch { snackbarHost.showSnackbar(feedback.previewSound()) } }, enabled = settings.soundFeedback) { Text("试听音效") }
                         }
-                        ToggleRow(
-                            "启用卡片滑动快捷操作",
-                            "默认关闭，避免切换主导航时误加集数或改变状态",
-                            settings.cardSwipeActionsEnabled,
-                            viewModel::setCardSwipeActionsEnabled,
-                        )
+                        SearchableSetting("card-swipe", "卡片滑动", focusedControl, { focusedControl = "" }) {
+                            ToggleRow(
+                                "启用卡片滑动快捷操作",
+                                "默认关闭，避免切换主导航时误加集数或改变状态",
+                                settings.cardSwipeActionsEnabled,
+                                viewModel::setCardSwipeActionsEnabled,
+                            )
+                        }
                         Text("右滑动作", style = MaterialTheme.typography.labelLarge)
                         ChoiceFlow(
                             SwipeAction.entries,
@@ -868,6 +912,48 @@ fun CustomizationScreen(
                             )
                         } else Text("当前底栏样式没有独立背景透明度。可先在上方选择悬浮样式，现有选择不会自动改变。", style = MaterialTheme.typography.bodySmall)
                     }
+                    if (showPreview && (previewSection == "nav" || previewSection == null)) {
+                        val previewRequest = remember { BringIntoViewRequester() }
+                        LaunchedEffect(previewRequest) {
+                            androidx.compose.runtime.withFrameNanos { }
+                            previewRequest.bringIntoView()
+                        }
+                        Box(Modifier.fillMaxWidth().bringIntoViewRequester(previewRequest)) {
+                            NavigationPreview(settings.copy(floatingBarBottomMargin = bottomGap))
+                        }
+                    }
+                    SearchableSetting("nav-bottom-gap", "底部留白", focusedControl, { focusedControl = "" }) {
+                        if (settings.activeNavigationBarStyle.isFloating) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text("底部留白 $bottomGap dp", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                                IconButton(
+                                    enabled = bottomGap > 0,
+                                    onClick = {
+                                        bottomGap = (bottomGap - 1).coerceAtLeast(0)
+                                        viewModel.setFloatingBarBottomMargin(bottomGap)
+                                    },
+                                    modifier = Modifier.semantics { contentDescription = "底栏下移 1 dp" },
+                                ) { Text("−", style = MaterialTheme.typography.titleLarge) }
+                                IconButton(
+                                    enabled = bottomGap < 40,
+                                    onClick = {
+                                        bottomGap = (bottomGap + 1).coerceAtMost(40)
+                                        viewModel.setFloatingBarBottomMargin(bottomGap)
+                                    },
+                                    modifier = Modifier.semantics { contentDescription = "底栏上移 1 dp" },
+                                ) { Text("+", style = MaterialTheme.typography.titleLarge) }
+                            }
+                            Slider(
+                                value = bottomGap.toFloat(),
+                                onValueChange = { bottomGap = it.roundToInt() },
+                                onValueChangeFinished = { viewModel.setFloatingBarBottomMargin(bottomGap) },
+                                valueRange = 0f..40f, steps = 39,
+                                modifier = Modifier.semantics { contentDescription = "底部留白" },
+                            )
+                            Text(com.animeow.app.ui.navigation.navigationDistanceLabel(bottomGap),
+                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        } else Text("当前是贴边底栏。选择悬浮样式后可调节底部留白。", style = MaterialTheme.typography.bodySmall)
+                    }
                     if (settings.activeNavigationBarStyle.isFloating) {
                         CustomizationGroup("底栏尺寸与特效", "高度、间距、圆角、阴影与模糊", initiallyExpanded = false, forceExpanded = searching) {
                             if (settings.activeNavigationBarStyle == NavigationBarStyle.LIQUID_GLASS) {
@@ -882,12 +968,10 @@ fun CustomizationScreen(
                             }
                             DraftIntSlider("胶囊高度 ", "dp", settings.floatingBarHeight, viewModel::setFloatingBarHeight, 48f..80f, steps = 7)
                             DraftIntSlider("左右边距 ", "dp", settings.floatingBarHorizontalMargin, viewModel::setFloatingBarHorizontalMargin, 0f..60f)
-                            DraftIntSlider("距系统导航区 ", "dp", settings.floatingBarBottomMargin, viewModel::setFloatingBarBottomMargin, 0f..40f)
                             DraftIntSlider("圆角弧度 ", "dp", settings.floatingBarCornerRadius, viewModel::setFloatingBarCornerRadius, 0f..48f)
                             DraftIntSlider("阴影深度 ", "dp", settings.floatingBarShadowElevation, viewModel::setFloatingBarShadowElevation, 0f..24f)
                         }
                     }
-                    if (showPreview && previewSection == null) NavigationPreview(settings)
                 }
             }
 
@@ -970,7 +1054,7 @@ fun CustomizationScreen(
             }
 
             if ("brand" in visibleSectionKeys) item(key = "brand") {
-                SettingSection("品牌与启动体验", "默认使用原版图标，也可选用新图标或设置启动封面；此处调整会立即保存") {
+                SettingSection("品牌与启动体验", "可更换图标底色、切换旧版图标、创建自定义桌面入口或设置启动封面") {
                     val widgetContext = LocalContext.current
                     TextButton(onClick = {
                         if (!com.animeow.app.data.widget.TrackerWidget.requestPin(widgetContext)) scope.launch {
@@ -1110,207 +1194,65 @@ internal fun HomePagePreview(
     settings: com.animeow.app.ui.theme.AppearanceSettings,
     trackerSettings: TrackerSettings,
 ) {
-    val previewDensity = settings.pageDensities["tracker"] ?: settings.contentDensity
-    val scale = previewDensity.scale
-    val spacing = settings.sectionSpacing.dpValue.dp * scale
-    PreviewSurface("首页实时预览 · ${settings.homeLayout.displayName} · ${previewDensity.displayName}") {
-        // Mini app bar
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text("AniMeow", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.weight(1f))
-            listOf(
-                MaterialTheme.colorScheme.primary,
-                MaterialTheme.colorScheme.secondary,
-                MaterialTheme.colorScheme.tertiary,
-            ).forEach { color ->
-                Box(Modifier.size(14.dp).clip(CircleShape).background(color))
-            }
-        }
-
-        Spacer(Modifier.height(spacing))
-
-        // Section label
-        Text("在看", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-
-        Spacer(Modifier.height(spacing))
-
-        // Preview cards based on home layout
-        val sampleTitles = listOf("示例番组 A", "示例番组 B", "示例番组 C", "示例番组 D")
-        when (settings.homeLayout) {
-            HomeLayout.POSTER_WALL, HomeLayout.RECOMMEND_GRID -> {
-                val cols = settings.gridColumns.coerceIn(2, 6)
-                sampleTitles.take(cols).chunked(cols).forEach { rowTitles ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy((5 * scale).dp),
-                    ) {
-                        rowTitles.forEach { title ->
-                            MiniPosterCard(
-                                title = title,
-                                settings = settings,
-                                trackerSettings = trackerSettings,
-                                scale = scale,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                        repeat(cols - rowTitles.size) { Spacer(Modifier.weight(1f)) }
-                    }
-                    Spacer(Modifier.height((5 * scale).dp))
-                }
-            }
-            HomeLayout.CARD_FEED -> {
-                sampleTitles.take(2).forEach { title ->
-                    MiniCardFeedRow(title, settings, trackerSettings, scale)
-                    Spacer(Modifier.height((7 * scale).dp))
-                }
-            }
-            HomeLayout.BENTO -> {
-                Row(
-                    modifier = Modifier.fillMaxWidth().height((190 * scale).dp),
-                    horizontalArrangement = Arrangement.spacedBy((7 * scale).dp),
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1.35f).fillMaxSize(),
-                        verticalArrangement = Arrangement.spacedBy((7 * scale).dp),
-                    ) {
-                        MiniPosterCard(sampleTitles[0], settings, trackerSettings, scale, Modifier.fillMaxWidth().weight(1f))
-                    }
-                    Column(
-                        modifier = Modifier.weight(1f).fillMaxSize(),
-                        verticalArrangement = Arrangement.spacedBy((7 * scale).dp),
-                    ) {
-                        MiniCardFeedRow(sampleTitles[1], settings, trackerSettings, scale, compact = true)
-                        MiniCardFeedRow(sampleTitles[2], settings, trackerSettings, scale, compact = true)
-                    }
-                }
-            }
-            HomeLayout.COMPACT_INDEX -> {
-                sampleTitles.take(3).forEach { title ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = (2 * scale).dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Box(
-                            Modifier.size((32 * scale).dp).clip(RoundedCornerShape(6.dp))
-                                .background(MaterialTheme.colorScheme.primaryContainer),
-                        )
-                        Column(Modifier.weight(1f)) {
-                            if (settings.showTitle) Text(title, fontWeight = FontWeight.Medium, style = MaterialTheme.typography.bodySmall)
-                            if (settings.showStatus) {
-                                val sc = Color(0xFF2196F3)
-                                Text("在看", color = sc, style = MaterialTheme.typography.labelSmall,
-                                    modifier = if (settings.statusChipFilled) Modifier.clip(CircleShape).background(sc.copy(alpha = 0.25f)).padding(horizontal = 6.dp, vertical = 1.dp) else Modifier)
-                            }
-                        }
-                        if (settings.showRating) com.animeow.app.ui.icons.RatingText("8.8", settings.ratingIconStyle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            }
-            HomeLayout.TIME_LINE -> {
-                Column(verticalArrangement = Arrangement.spacedBy((6 * scale).dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            "2026年9月",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(Modifier.weight(1f))
-                        Text(
-                            "${sampleTitles.size} 部",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    val cols = settings.gridColumns.coerceIn(2, 6)
-                    sampleTitles.take(cols).chunked(cols).forEach { rowTitles ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy((5 * scale).dp),
-                        ) {
-                            rowTitles.forEach { title ->
-                                MiniPosterCard(
-                                    title = title,
-                                    settings = settings,
-                                    trackerSettings = trackerSettings,
-                                    scale = scale,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                            repeat(cols - rowTitles.size) { Spacer(Modifier.weight(1f)) }
-                        }
-                    }
-                }
-            }
+    val density = settings.densityFor("tracker")
+    val gap = if (trackerSettings.cardGapDp >= 0) trackerSettings.cardGapDp.dp else (8 * density.scale).dp
+    val layout = when (settings.homeLayout) {
+        HomeLayout.BENTO -> trackerSettings.bentoCollectionLayout
+        HomeLayout.COMPACT_INDEX -> BentoCollectionLayout.COMPACT
+        HomeLayout.CARD_FEED -> null // The full-width feed uses a landscape cover.
+        HomeLayout.POSTER_WALL, HomeLayout.RECOMMEND_GRID, HomeLayout.TIME_LINE -> BentoCollectionLayout.GRID
+    }
+    val columns = if (layout == BentoCollectionLayout.GRID) readableGridColumns(settings.gridColumns) else 1
+    val label = when (layout) {
+        BentoCollectionLayout.GRID -> "${columns} 列"
+        else -> layout?.displayName ?: settings.homeLayout.displayName
+    }
+    val packageName = LocalContext.current.packageName
+    val samples = remember(packageName) {
+        listOf("山间来信", "乘风越过群山的旅人 第二季", "晴海", "冬日来信", "星光与河流", "旅途").mapIndexed { i, title ->
+            AnimeEntity(
+                id = i + 1L, title = title, status = "在看", rating = 88 - i,
+                watchedEpisodes = 8 - i, totalEpisodes = 12,
+                coverUrl = "android.resource://$packageName/drawable/preview_cover",
+            ).withCardRatingPreview()
         }
     }
-}
-
-@Composable
-private fun MiniPosterCard(
-    title: String,
-    settings: com.animeow.app.ui.theme.AppearanceSettings,
-    trackerSettings: TrackerSettings,
-    scale: Float,
-    modifier: Modifier = Modifier,
-) {
-    val sample = com.animeow.app.data.local.AnimeEntity(id = 1, title = title, status = "在看", rating = 88, watchedEpisodes = 8, totalEpisodes = 12,
-        coverUrl = "android.resource://${LocalContext.current.packageName}/drawable/preview_cover")
-    Box(modifier) {
-        com.animeow.app.ui.screens.PosterAnimeCard(sample, settings, trackerSettings,
-            selected = false, onClick = {}, onLongClick = {}, swipeEnabled = false, onSwipe = { _, _ -> })
-    }
-}
-
-@Composable
-private fun MiniCardFeedRow(
-    title: String,
-    settings: com.animeow.app.ui.theme.AppearanceSettings,
-    trackerSettings: TrackerSettings,
-    scale: Float,
-    compact: Boolean = false,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy((7 * scale).dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            modifier = Modifier
-                .width(((if (compact) 38 else 60) * scale).dp)
-                .aspectRatio(settings.coverAspectRatio.ratio)
-                .clip(RoundedCornerShape((8 * settings.cornerScale).dp))
-                .background(MaterialTheme.colorScheme.primaryContainer),
-        ) {
-            Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f * trackerSettings.coverImageOpacity)))
-            if (settings.coverBadgeStyle != CoverBadgeStyle.BOTTOM_BAR) {
-                Text("在看", modifier = Modifier.align(Alignment.TopStart).padding(3.dp)
-                    .background(Color.White.copy(alpha = trackerSettings.infoLightBackgroundOpacity), RoundedCornerShape(4.dp))
-                    .padding(horizontal = 3.dp, vertical = 1.dp),
-                    color = Color(0xFF2196F3).copy(alpha = trackerSettings.infoTextOpacity),
-                    style = MaterialTheme.typography.labelSmall)
+    PreviewSurface("收藏预览 · $label · ${density.displayName}") {
+        Column(verticalArrangement = Arrangement.spacedBy(settings.sectionSpacing.dpValue.dp * density.scale)) {
+            if (settings.homeLayout == HomeLayout.TIME_LINE) {
+                Text("2026年9月 · $columns 部", style = MaterialTheme.typography.labelLarge)
+            } else {
+                Text("在看", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
             }
-        }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            if (settings.showTitle) Text(title, fontWeight = FontWeight.SemiBold,
-                style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.bodySmall,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (settings.showStatus) {
-                val sc = Color(0xFF2196F3)
-                Text("在看", color = sc, style = MaterialTheme.typography.labelSmall,
-                    modifier = if (settings.statusChipFilled) Modifier.clip(CircleShape).background(sc.copy(alpha = 0.25f)).padding(horizontal = 4.dp, vertical = 0.dp) else Modifier)
+            // Use the actual card composables, but keep examples out of the action/focus tree.
+            Box(Modifier.fillMaxWidth().clearAndSetSemantics {}) {
+                when (layout) {
+                    BentoCollectionLayout.GRID -> Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+                        repeat(columns) { index ->
+                            Box(Modifier.weight(1f)) {
+                                PosterAnimeCard(samples[index], settings, trackerSettings,
+                                    selected = false, onClick = {}, onLongClick = {}, swipeEnabled = false, onSwipe = { _, _ -> })
+                            }
+                        }
+                    }
+                    BentoCollectionLayout.LIST -> Column(verticalArrangement = Arrangement.spacedBy(gap)) {
+                        repeat(2) { index ->
+                            AnimeListCard(samples[index], settings, trackerSettings, selected = false,
+                                onClick = {}, onLongClick = {}, onCheckIn = {}, swipeEnabled = false, onSwipe = { _, _ -> })
+                        }
+                    }
+                    BentoCollectionLayout.COMPACT -> Column(verticalArrangement = Arrangement.spacedBy(gap)) {
+                        repeat(3) { index ->
+                            CompactAnimeRow(samples[index], settings, trackerSettings, selected = false,
+                                onClick = {}, onLongClick = {}, onCheckIn = {}, swipeEnabled = false, onSwipe = { _, _ -> })
+                        }
+                    }
+                    null -> LargeAnimeCard(samples.first(), settings, trackerSettings, selected = false,
+                        onClick = {}, onLongClick = {}, onCheckIn = {}, swipeEnabled = false, onSwipe = { _, _ -> })
+                }
+                // Hit-test the preview as a single inert surface. Ancestor scrolling remains available.
+                Box(Modifier.matchParentSize().pointerInput(Unit) {})
             }
-            if (settings.showRating) com.animeow.app.ui.icons.RatingText("8.8", settings.ratingIconStyle, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (settings.showProgress) Text(if (compact) "8/12 集" else "已看 8/12 集", color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -1318,38 +1260,28 @@ private fun MiniCardFeedRow(
 @Composable
 private fun VisualSuitePreview(settings: com.animeow.app.ui.theme.AppearanceSettings) {
     PreviewSurface("实时预览 · ${settings.appStyle.displayName}") {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(54.dp)
-                    .clip(MaterialTheme.shapes.large)
-                    .background(MaterialTheme.colorScheme.primaryContainer),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text("A", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Black)
-            }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text("AniMeow 主题组件", fontWeight = FontWeight.SemiBold)
-                Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                    listOf(
-                        MaterialTheme.colorScheme.primary,
-                        MaterialTheme.colorScheme.secondary,
-                        MaterialTheme.colorScheme.tertiary,
-                    ).forEach { color ->
-                        Box(Modifier.size(18.dp).clip(RoundedCornerShape(6.dp)).background(color))
-                    }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            val colors = MaterialTheme.colorScheme
+            Box(Modifier.size(72.dp, 96.dp).clip(RoundedCornerShape(12.dp))
+                .background(androidx.compose.ui.graphics.Brush.linearGradient(listOf(colors.primaryContainer, colors.tertiaryContainer)))) {
+                androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+                    drawCircle(colors.primary.copy(alpha = 0.84f), size.width * 0.19f,
+                        androidx.compose.ui.geometry.Offset(size.width * 0.68f, size.height * 0.3f))
+                    drawCircle(colors.secondary.copy(alpha = 0.60f), size.width * 0.8f,
+                        androidx.compose.ui.geometry.Offset(size.width * 0.19f, size.height * 1.06f))
+                    drawCircle(colors.primary.copy(alpha = 0.90f), size.width * 0.74f,
+                        androidx.compose.ui.geometry.Offset(size.width * 0.88f, size.height * 1.18f))
                 }
-                Text(
-                    if (settings.themeColor != null) "独立主题色 · 强调色分别搭配" else if (settings.useDynamicColor) "使用系统壁纸配色" else if (settings.accentColor != null) "主题色跟随强调色" else "使用所选风格的配色",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall,
-                )
             }
-            FilledTonalButton(onClick = {}) { Text("按钮") }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("山间来信", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text("在看  ·  第 8 集 / 共 12 集", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                androidx.compose.material3.LinearProgressIndicator(progress = { 8f / 12f },
+                    modifier = Modifier.fillMaxWidth(), color = colors.primary, trackColor = colors.surfaceVariant)
+                Text("${settings.themeMode.displayName}  ·  字号 ${(settings.fontScale * 100).roundToInt()}%",
+                    style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+            }
         }
     }
 }
@@ -1379,31 +1311,10 @@ private fun SizePreview(fontDraft: Float, cornerDraft: Float, appliedFontScale: 
 }
 
 @Composable
-private fun CardInfoPreview(settings: com.animeow.app.ui.theme.AppearanceSettings, trackerSettings: TrackerSettings) {
-    val packageName = LocalContext.current.packageName
-    val sample = com.animeow.app.data.local.AnimeEntity(id = 1, title = "山间来信", status = "在看", rating = 88, watchedEpisodes = 8, totalEpisodes = 12,
-        coverUrl = "android.resource://$packageName/drawable/preview_cover")
-    PreviewSurface("卡片与封面实时预览") {
-        Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.width(112.dp)) {
-                com.animeow.app.ui.screens.PosterAnimeCard(sample, settings, trackerSettings,
-                    selected = false, onClick = {}, onLongClick = {}, swipeEnabled = false, onSwipe = { _, _ -> })
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("${settings.coverAspectRatio.displayName} · ${settings.coverTitlePosition.displayName}", style = MaterialTheme.typography.bodySmall)
-                Text("饱和度 ${(trackerSettings.coverSaturation * 100).roundToInt()}%", style = MaterialTheme.typography.labelLarge)
-                Text("图像 ${(trackerSettings.coverImageOpacity * 100).roundToInt()}% · 文字 ${(trackerSettings.infoTextOpacity * 100).roundToInt()}%", style = MaterialTheme.typography.bodySmall)
-                Text("示例使用与首页相同的卡片，修改会立即反映在这里。", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-            }
-        }
-    }
-}
-
-@Composable
 private fun LayoutLivePreview(settings: com.animeow.app.ui.theme.AppearanceSettings, trackerSettings: TrackerSettings) {
     var details by remember { mutableStateOf(false) }
     var previousDetail by remember { mutableStateOf(settings.detailLayout to settings.detailCardStyle) }
-    LaunchedEffect(settings.homeLayout, settings.contentDensity, settings.gridColumns, settings.sectionSpacing) { details = false }
+    LaunchedEffect(settings.homeLayout, settings.densityFor("tracker"), settings.gridColumns, settings.sectionSpacing, trackerSettings.bentoCollectionLayout, trackerSettings.cardGapDp) { details = false }
     LaunchedEffect(settings.detailLayout, settings.detailCardStyle) {
         val currentDetail = settings.detailLayout to settings.detailCardStyle
         if (currentDetail != previousDetail) details = true
@@ -1428,24 +1339,33 @@ private fun DetailLayoutAndCardPreview(settings: com.animeow.app.ui.theme.Appear
 }
 
 @Composable
-private fun NavigationPreview(settings: com.animeow.app.ui.theme.AppearanceSettings) {
-    val destinations = settings.navigationOrder.mapNotNull { route ->
-        AppDestination.entries.firstOrNull { it.route == route && settings.isNavigationDestinationVisible(route) }
-    }
+internal fun NavigationPreview(
+    settings: com.animeow.app.ui.theme.AppearanceSettings,
+    safeBottom: androidx.compose.ui.unit.Dp = navigationSafeBottom(),
+) {
+    val destinations = settings.mainDestinations()
+    val floating = settings.activeNavigationBarStyle.isFloating
+    val reserved = if (floating) safeBottom else 0.dp
     var current by remember { mutableStateOf(AppDestination.TRACKER) }
     val backdrop = com.animeow.app.ui.components.rememberGlassBackdrop()
-    LaunchedEffect(destinations) { if (current !in destinations) current = destinations.first() }
-    PreviewSurface("导航实时预览 · 点击切换") {
-        Box(Modifier.fillMaxWidth().height(126.dp).clip(MaterialTheme.shapes.large)) {
-            Box(Modifier.fillMaxSize().glassBackdropSource(backdrop)) {
+    LaunchedEffect(destinations) { if (current !in destinations) current = destinations.firstOrNull() ?: AppDestination.TRACKER }
+    PreviewSurface(if (reserved > 0.dp) "导航预览 · 底部深色区域为系统安全区" else "导航实时预览 · 点击切换") {
+        Box(Modifier.fillMaxWidth().heightIn(min = 138.dp + reserved).clip(MaterialTheme.shapes.large)
+            .testTag("navigation-preview")) {
+            Box(Modifier.matchParentSize().glassBackdropSource(backdrop)) {
                 androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(com.animeow.app.R.drawable.preview_cover), null,
                     Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
             }
-            if (settings.activeNavigationBarStyle.isFloating) {
-                FloatingNavigationBar(settings, destinations, current, { current = it }, Modifier.align(Alignment.BottomCenter), applySystemInsets = false, backdrop = backdrop)
-            } else if (settings.frontendMode == com.animeow.app.ui.theme.FrontendMode.LEGACY) {
-                com.animeow.app.ui.legacy.LegacyNavigationBar(destinations, current, { current = it },
-                    modifier = Modifier.align(Alignment.BottomCenter), labelMode = settings.navigationLabelMode, applySystemInsets = false)
+            if (floating) {
+                if (reserved > 0.dp) {
+                    Box(
+                        Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(reserved)
+                            .background(Color.Black.copy(alpha = 0.32f)).testTag("navigation-safe-band"),
+                    )
+                }
+                FloatingNavigationBar(settings, destinations, current, { current = it },
+                    Modifier.align(Alignment.BottomCenter).padding(bottom = reserved),
+                    applySystemInsets = false, backdrop = backdrop)
             } else {
                 androidx.compose.material3.NavigationBar(modifier = Modifier.align(Alignment.BottomCenter), windowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0)) {
                     destinations.forEach { destination ->
@@ -1632,7 +1552,7 @@ private fun PageTransitionChooser(
     }
     if (motionLevel == MotionLevel.NONE) {
         Text(
-            "当前已关闭装饰动效，预览和实际页面都会立即切换。",
+            "系统动画已关闭，预览和实际页面都会立即切换。",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             style = MaterialTheme.typography.bodySmall,
         )

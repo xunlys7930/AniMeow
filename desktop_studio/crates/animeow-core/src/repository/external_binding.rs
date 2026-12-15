@@ -275,8 +275,9 @@ pub fn update_work_external_binding(
         .map(|input| normalize_external_id(request.source, input)).transpose()?;
     let tx = sync.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (table, kind_clause) = match request.kind.as_str() {
-        "anime" => ("animes", "AND lower(subjectType) NOT IN ('book', 'manga', 'novel')"),
+        "anime" => ("animes", "AND lower(subjectType) NOT IN ('book', 'manga', 'novel', 'live_action')"),
         "book" => ("animes", "AND lower(subjectType) IN ('book', 'manga', 'novel')"),
+        "live_action" => ("animes", "AND lower(subjectType) = 'live_action'"),
         "game" => ("games", ""),
         "audio" => ("audio_works", ""),
         _ => return Err(StudioError::InvalidInput("不支持的作品载体。".into())),

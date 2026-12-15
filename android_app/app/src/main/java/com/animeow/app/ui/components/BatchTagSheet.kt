@@ -18,6 +18,10 @@ import com.animeow.app.data.local.TagEntity
 import com.animeow.app.data.local.normalizeTagKey
 import com.animeow.app.data.local.simplifyTagName
 
+internal fun batchSelectionLabel(selectedCount: Int, hiddenCount: Int): String =
+    if (hiddenCount == 0) "已选 $selectedCount 部作品"
+    else "共 $selectedCount 部（可见 ${selectedCount - hiddenCount} 部，隐藏 $hiddenCount 部也会处理）"
+
 @Composable
 internal fun BatchTagSheet(
     tags: List<TagEntity>,
@@ -25,6 +29,7 @@ internal fun BatchTagSheet(
     busy: Boolean,
     errorMessage: String?,
     initialRemove: Boolean = false,
+    hiddenCount: Int = 0,
     onApply: (Set<Long>, Boolean, List<BatchTagDraft>) -> Unit,
     onDismissRequest: () -> Unit,
 ) {
@@ -46,7 +51,7 @@ internal fun BatchTagSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text("批量标签", style = MaterialTheme.typography.headlineSmall)
-            Text("已选 $selectedCount 部作品 · $count 个标签", style = MaterialTheme.typography.bodyMedium)
+            Text("${batchSelectionLabel(selectedCount, hiddenCount)} · $count 个标签", style = MaterialTheme.typography.bodyMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(selected = !remove, onClick = { remove = false }, enabled = !busy, label = { Text("添加") })
                 FilterChip(selected = remove, onClick = { remove = true }, enabled = !busy, label = { Text("移除") })

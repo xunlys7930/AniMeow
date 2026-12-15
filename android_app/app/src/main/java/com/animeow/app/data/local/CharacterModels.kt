@@ -21,6 +21,15 @@ data class CharacterWithRole(
     val voiceActor: String? = null,
 )
 
+/** Only explicit, work-specific cast credits participate in local character search. */
+data class CharacterSearchCredit(
+    val characterId: Long,
+    val title: String,
+    val originalTitle: String?,
+    val roleName: String?,
+    val voiceActor: String?,
+)
+
 data class CharacterWorkItem(
     @Embedded val anime: AnimeEntity,
     val roleName: String?,

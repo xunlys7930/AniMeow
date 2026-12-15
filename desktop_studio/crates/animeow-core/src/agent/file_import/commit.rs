@@ -433,6 +433,7 @@ pub fn commit_import_job(
                     validate_status(sync_conn, kind, st, None)?;
                 }
                 let input = NewCuratorItemInput {
+                    tags: Vec::new(),
                     kind: kind.to_string(),
                     title: title.to_string(),
                     original_title: original_title_opt.map(str::to_string),

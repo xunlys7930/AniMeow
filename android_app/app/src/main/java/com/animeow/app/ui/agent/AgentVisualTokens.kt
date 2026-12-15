@@ -21,6 +21,17 @@ import com.animeow.app.ui.theme.LocalGlassQuality
 import com.animeow.app.ui.theme.LocalHighContrast
 import com.animeow.app.ui.theme.LocalThemePowerSave
 
+internal data class AgentPageColors(val background: Color, val topBar: Color)
+
+internal val LocalAgentPageColors = androidx.compose.runtime.compositionLocalOf<AgentPageColors?> { null }
+
+internal fun AgentVisualTokens.pageColors(host: AgentPageColors?): AgentPageColors =
+    host?.takeIf { style == AgentVisualStyle.FOLLOW_APP }
+        ?: AgentPageColors(colors.background, colors.surface)
+
+@Composable
+internal fun agentPageColors() = agentVisualTokens().pageColors(LocalAgentPageColors.current)
+
 internal data class AgentVisualTokens(
     val style: AgentVisualStyle,
     val colors: ColorScheme,

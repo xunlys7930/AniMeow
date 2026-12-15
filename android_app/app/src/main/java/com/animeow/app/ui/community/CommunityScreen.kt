@@ -1,5 +1,6 @@
 package com.animeow.app.ui.community
 
+import com.animeow.app.ui.theme.LocalContentDensity
 import com.animeow.app.ui.navigation.PageAction
 import com.animeow.app.ui.navigation.PageActionRequests
 import com.animeow.app.ui.navigation.HandlePageAction
@@ -43,10 +44,15 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
 import androidx.compose.foundation.lazy.staggeredgrid.items as staggeredGridItems
+import com.animeow.app.ui.visual.LocalVisual
+import com.animeow.app.ui.visual.Part
+import com.animeow.app.ui.visual.VisualScroll
+import com.animeow.app.ui.visual.visual
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -151,8 +157,10 @@ fun CommunityScreen(
     viewModel: CommunityViewModel = viewModel(),
     appearanceViewModel: AppearanceViewModel = viewModel(),
 ) {
+    val visual = LocalVisual.current
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val appearanceSettings by appearanceViewModel.settings.collectAsStateWithLifecycle()
+    val savedAppearanceSettings by appearanceViewModel.settings.collectAsStateWithLifecycle()
+    val appearanceSettings = visual?.draft?.appearance ?: savedAppearanceSettings
     val snackbarHost = remember { SnackbarHostState() }
     var reportTarget by remember { mutableStateOf<CommunityPost?>(null) }
     var deleteTarget by remember { mutableStateOf<CommunityPost?>(null) }
@@ -345,6 +353,7 @@ fun CommunityScreen(
                         state = state,
                         onPostClick = onPostClick,
                         onTabChange = viewModel::setFeedTab,
+                        onLatest = viewModel::showLatestFeed,
                         onTagChange = viewModel::setFeedTag,
                         onLogin = onCloudAccountRequested,
                         onCompose = { if (state.session == null) onCloudAccountRequested() else showComposer = true },
@@ -365,6 +374,8 @@ fun CommunityScreen(
                     onAuthorClick = onUserClick,
                     onPostClick = onPostClick,
                     onSortChange = viewModel::setFeedSort,
+                    onLatest = viewModel::showLatestFeed,
+                    onLogin = onCloudAccountRequested,
                     onCompose = { if (state.session == null) onCloudAccountRequested() else showComposer = true },
                     onReport = { reportTarget = it },
                     onDelete = { deleteTarget = it },
@@ -572,6 +583,8 @@ private fun CommunityFeed(
     onAuthorClick: (Long) -> Unit,
     onPostClick: (CommunityPost) -> Unit,
     onSortChange: (String, Boolean) -> Unit,
+    onLatest: () -> Unit,
+    onLogin: () -> Unit,
     onCompose: () -> Unit,
     onReport: (CommunityPost) -> Unit,
     onDelete: (CommunityPost) -> Unit,
@@ -587,10 +600,13 @@ private fun CommunityFeed(
     onImageClick: (String) -> Unit = {},
 ) {
     val floating = LocalFloatingNavigationInset.current > 0.dp
+    val listState = rememberLazyListState()
+    VisualScroll(listState)
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, maxOf(24.dp, LocalFloatingNavigationInset.current + 16.dp)),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        state = listState,
+        modifier = modifier.fillMaxSize().visual(Part.COMMUNITY_FEED),
+        contentPadding = PaddingValues(16.dp * LocalContentDensity.current.scale, 12.dp, 16.dp * LocalContentDensity.current.scale, maxOf(24.dp, LocalFloatingNavigationInset.current + 16.dp)),
+        verticalArrangement = Arrangement.spacedBy(12.dp * LocalContentDensity.current.scale),
     ) {
         if (floating) item("compose") {
             CommunityComposerEntry(text = if (state.session == null) "登录后参与讨论" else state.draftText,
@@ -611,10 +627,7 @@ private fun CommunityFeed(
         }
         if (state.posts.isEmpty() && state.feedError == null) {
             item("empty") {
-                CommunityUnavailable(
-                    title = "茶话会还很安静",
-                    body = "发一条文字或图片，成为第一个开场的人吧。",
-                )
+                WaterfallEmptyState(state, onLogin, onLatest)
             }
         } else {
             items(state.posts, key = CommunityPost::id) { post ->
@@ -669,6 +682,7 @@ private fun CommunityWaterfallFeed(
     state: CommunityUiState,
     onPostClick: (CommunityPost) -> Unit,
     onTabChange: (String) -> Unit,
+    onLatest: () -> Unit,
     onTagChange: (String?) -> Unit,
     onLogin: () -> Unit,
     onCompose: () -> Unit,
@@ -687,6 +701,7 @@ private fun CommunityWaterfallFeed(
     // 经典底栏时外层已垫过底部安全区；悬浮底栏需要自己让出高度，FAB 再抬高 16dp。
     val bottomInset = maxOf(24.dp, LocalFloatingNavigationInset.current + 16.dp)
     val gridState = androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState()
+    VisualScroll(gridState)
     var autoLoadFailed by remember(state.feedSort, state.feedFeaturedOnly, state.feedTag) { mutableStateOf(false) }
     // 接近末尾时自动加载下一页；失败后停止自动加载，保留手动重试按钮。
     val nearEnd by androidx.compose.runtime.remember {
@@ -704,7 +719,7 @@ private fun CommunityWaterfallFeed(
         if (wasLoadingMore && !state.loadingMore && state.message != null) autoLoadFailed = true
         wasLoadingMore = state.loadingMore
     }
-    Box(modifier = modifier.fillMaxSize()) {
+    Box(modifier = modifier.fillMaxSize().visual(Part.COMMUNITY_FEED)) {
         LazyVerticalStaggeredGrid(
             columns = StaggeredGridCells.Fixed(2),
             state = gridState,
@@ -715,8 +730,8 @@ private fun CommunityWaterfallFeed(
                 end = 12.dp,
                 bottom = bottomInset + 72.dp,
             ),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalItemSpacing = 10.dp,
+            horizontalArrangement = Arrangement.spacedBy(10.dp * LocalContentDensity.current.scale),
+            verticalItemSpacing = 10.dp * LocalContentDensity.current.scale,
         ) {
             item(key = "tabs", span = StaggeredGridItemSpan.FullLine) {
                 WaterfallFeedTabs(current = waterfallTabOf(state), onSelect = onTabChange)
@@ -737,7 +752,7 @@ private fun CommunityWaterfallFeed(
                 }
             } else if (state.posts.isEmpty() && state.feedError == null) {
                 item(key = "empty", span = StaggeredGridItemSpan.FullLine) {
-                    WaterfallEmptyState(state, onLogin)
+                    WaterfallEmptyState(state, onLogin, onLatest)
                 }
             } else {
                 staggeredGridItems(state.posts, key = CommunityPost::id) { post ->
@@ -1149,7 +1164,7 @@ internal fun CommunityPostCard(
         modifier = onClick?.let { modifier.clip(CardDefaults.elevatedShape).animatedPressClick(onClick = it) } ?: modifier,
         colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
     ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.padding(14.dp * LocalContentDensity.current.scale), verticalArrangement = Arrangement.spacedBy(10.dp * LocalContentDensity.current.scale)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CommunityAvatar(
                     profile = post.author,
@@ -1547,6 +1562,8 @@ internal fun CommunityComposer(
                     onRemove = onRemoveTag,
                 )
             }
+            Text("发布到社区公开信息流，文字、图片和引用可能被其他用户看到。请勿填写私人联系方式。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 IconButton(
                     onClick = onPickImages,

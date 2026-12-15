@@ -21,6 +21,7 @@ use tempfile::tempdir;
 
 fn hit(id: &str, title: &str, orig: &str, date: &str, eps: i64) -> RemoteCatalogHit {
     RemoteCatalogHit {
+        tags: Vec::new(),
         kind: "anime".into(),
         external_source: "bangumi".into(),
         external_id: id.into(),

@@ -1,8 +1,9 @@
 pub mod external_binding;
+mod film_groups;
 
 use crate::merger::normalize_subject_type;
 use crate::{Result, StudioError};
-use chrono::Utc;
+use chrono::{Local, NaiveDate, Utc};
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -21,7 +22,7 @@ static RJ_CODE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(RJ\d{6
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CuratorItem {
-    pub kind: String, // "anime" | "book" | "game" | "audio"
+    pub kind: String, // "anime" | "book" | "live_action" | "game" | "audio"
     pub id: i64,
     pub sync_key: String,
     pub title: String,
@@ -50,8 +51,14 @@ pub struct CuratorItem {
     pub external_source: Option<String>,
     #[serde(default)]
     pub external_id: Option<String>,
+    #[serde(default)]
+    pub watch_start_date: Option<String>,
+    #[serde(default)]
+    pub watch_finish_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary_bangumi_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub film_groups: Vec<String>,
     pub mobile_pass_through: MobilePassThroughInfo,
 }
 
@@ -209,6 +216,12 @@ pub struct CellPatch {
     pub series_role: Option<String>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub watch_start_date: Option<String>,
+    #[serde(default)]
+    pub watch_finish_date: Option<String>,
+    #[serde(default)]
+    pub record_watch_history: bool,
 }
 
 pub fn query_curator_items(sync_conn: &Connection, local_conn: &Connection) -> Result<Vec<CuratorItem>> {
@@ -353,7 +366,7 @@ pub fn query_curator_items(sync_conn: &Connection, local_conn: &Connection) -> R
                     COALESCE(a.subjectType, 'anime'), a.bookReadVolumes, a.bookReadChapters,
                     a.sourceRatingJson, a.broadcastDay, a.broadcastTime, a.mergedSourcesJson,
                     a.mediaFormat, a.updatedAt, a.statusChangedAt, a.createdAt,
-                    a.externalSource, a.externalId
+                    a.externalSource, a.externalId, a.watchStartDate, a.watchFinishDate
              FROM animes a
              LEFT JOIN series s ON s.id = a.seriesId
              WHERE a.deletedAt IS NULL
@@ -385,12 +398,15 @@ pub fn query_curator_items(sync_conn: &Connection, local_conn: &Connection) -> R
                     None => weekday.to_string(),
                 }
             });
-            let merged_src_cnt = r
+            let merged_sources = r
                 .get::<_, Option<String>>(20)?
                 .as_deref()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .and_then(|v| v.as_array().map(Vec::len))
-                .unwrap_or(0);
+                .filter(|s| !s.trim().is_empty() && s.trim() != "null")
+                .map(|s| serde_json::from_str::<Vec<Value>>(s).unwrap_or_else(|err| {
+                    eprintln!("作品 {id} 的合并信息无法读取，已沿用主条目资料 ({err})");
+                    Vec::new()
+                }))
+                .unwrap_or_default();
             let media_format = r
                 .get::<_, Option<String>>(21)?
                 .map(|s| s.trim().to_string())
@@ -413,6 +429,14 @@ pub fn query_curator_items(sync_conn: &Connection, local_conn: &Connection) -> R
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"));
             let external_id = r
                 .get::<_, Option<String>>(26)?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"));
+            let watch_start_date = r
+                .get::<_, Option<String>>(27)?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"));
+            let watch_finish_date = r
+                .get::<_, Option<String>>(28)?
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"));
 
@@ -438,11 +462,13 @@ pub fn query_curator_items(sync_conn: &Connection, local_conn: &Connection) -> R
                 r.get::<_, Option<i64>>(15)?,
                 r.get::<_, Option<i64>>(16)?,
                 schedule,
-                merged_src_cnt,
+                merged_sources,
                 media_format,
                 last_modified_at,
                 external_source,
                 external_id,
+                watch_start_date,
+                watch_finish_date,
             ))
         })?;
 
@@ -469,11 +495,13 @@ pub fn query_curator_items(sync_conn: &Connection, local_conn: &Connection) -> R
                 book_volumes,
                 book_chapters,
                 broadcast_schedule,
-                merged_source_count,
+                merged_sources,
                 media_format,
                 last_modified_at,
                 external_source,
                 external_id,
+                watch_start_date,
+                watch_finish_date,
             ) = row?;
 
             let (reading_chapter_title, reading_permille, legado_chapter_title) =
@@ -481,7 +509,7 @@ pub fn query_curator_items(sync_conn: &Connection, local_conn: &Connection) -> R
             let bookmark_count = bookmark_counts.get(&id).copied().unwrap_or(0);
             let local_file_count = bound_counts.get(&(kind.clone(), id)).copied().unwrap_or(0);
 
-            out.push(CuratorItem {
+            let mut item = CuratorItem {
                 sync_key: format!("{kind}:{id}"),
                 kind,
                 id,
@@ -509,16 +537,21 @@ pub fn query_curator_items(sync_conn: &Connection, local_conn: &Connection) -> R
                 local_file_count,
                 external_source,
                 external_id,
+                watch_start_date,
+                watch_finish_date,
                 secondary_bangumi_id: None,
+                film_groups: Vec::new(),
                 mobile_pass_through: MobilePassThroughInfo {
                     broadcast_schedule,
-                    merged_source_count,
+                    merged_source_count: merged_sources.len(),
                     reading_chapter_title,
                     reading_permille,
                     legado_chapter_title,
                     bookmark_count,
                 },
-            });
+            };
+            item.film_groups = film_groups::classify(&item, &merged_sources);
+            out.push(item);
         }
     }
 
@@ -595,6 +628,9 @@ pub fn query_curator_items(sync_conn: &Connection, local_conn: &Connection) -> R
                     .then_some(bangumi_id).flatten().filter(|id| *id > 0).map(|id| id.to_string()),
                 external_source,
                 external_id,
+                watch_start_date: None,
+                watch_finish_date: None,
+                film_groups: Vec::new(),
                 mobile_pass_through: MobilePassThroughInfo::default(),
             })
         })?;
@@ -669,7 +705,10 @@ pub fn query_curator_items(sync_conn: &Connection, local_conn: &Connection) -> R
                 local_file_count: bound_counts.get(&("audio".into(), id)).copied().unwrap_or(0),
                 external_source,
                 external_id,
+                watch_start_date: None,
+                watch_finish_date: None,
                 secondary_bangumi_id: None,
+                film_groups: Vec::new(),
                 mobile_pass_through: MobilePassThroughInfo::default(),
             })
         })?;
@@ -698,6 +737,23 @@ pub(crate) fn normalize_tag_list(raw: &[String]) -> Vec<String> {
     out
 }
 
+pub(crate) fn append_anime_tags(
+    conn: &Connection,
+    anime_id: i64,
+    raw_tags: &[String],
+    include_blocked: bool,
+) -> Result<()> {
+    for tag in normalize_tag_list(raw_tags) {
+        conn.execute("INSERT OR IGNORE INTO tags (name, blocked) VALUES (?1, 0)", [&tag])?;
+        conn.execute(
+            "INSERT OR IGNORE INTO anime_tags (animeId, tagId)
+             SELECT ?1, id FROM tags WHERE name = ?2 AND (?3 OR COALESCE(blocked, 0) = 0)",
+            params![anime_id, tag, include_blocked],
+        )?;
+    }
+    Ok(())
+}
+
 /// 策展工作表与详情编辑（支持修改标题、标签、总集数、制作方、日期、封面、系列、进度、评分、备注与感想，不动未知保真列）
 /// 判断状态文案是否属于「已完成 / 看完」态，用于在切到完结状态时自动对齐总集数。
 pub fn is_completed_status(status: &str) -> bool {
@@ -715,13 +771,91 @@ pub(crate) fn clamp_recorded_progress(progress: i64, total: i64) -> i64 {
 
 pub(crate) fn automatic_progress_status(kind: &str, current: &str, reached_end: bool) -> Option<&'static str> {
     match (kind, current, reached_end) {
-        ("anime" | "book", "想看" | "未看" | "在看", true) => Some("看完"),
-        ("anime" | "book", "想看" | "未看", false) => Some("在看"),
+        ("anime" | "book" | "live_action", "想看" | "未看" | "在看", true) => Some("看完"),
+        ("anime" | "book" | "live_action", "想看" | "未看", false) => Some("在看"),
         ("game", "想玩" | "未玩", _) => Some("在玩"),
         ("audio", "想听" | "未听" | "在听", true) => Some("已听"),
         ("audio", "想听" | "未听", false) => Some("在听"),
         _ => None,
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GuardedAnimeProgressResult {
+    pub updated: bool,
+    pub watch_record_id: Option<i64>,
+}
+
+fn parse_optional_ymd_date(raw: &str, label: &str) -> Result<Option<String>> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    if t.len() != 10 {
+        return Err(StudioError::InvalidInput(format!(
+            "{label}格式无效，请使用 YYYY-MM-DD"
+        )));
+    }
+    let date = NaiveDate::parse_from_str(t, "%Y-%m-%d").map_err(|_| {
+        StudioError::InvalidInput(format!("{label}格式无效，请使用 YYYY-MM-DD"))
+    })?;
+    Ok(Some(date.format("%Y-%m-%d").to_string()))
+}
+
+pub fn update_anime_progress_guarded_with_record(
+    sync_conn: &mut Connection,
+    patch: &CellPatch,
+    expected_progress: i64,
+    expected_status: &str,
+    expected_title: &str,
+) -> Result<GuardedAnimeProgressResult> {
+    apply_video_progress(sync_conn, patch, expected_progress, expected_status, expected_title, None)
+}
+
+pub fn apply_video_progress(
+    sync_conn: &mut Connection,
+    patch: &CellPatch,
+    expected_progress: i64,
+    expected_status: &str,
+    expected_title: &str,
+    remove_record: Option<i64>,
+) -> Result<GuardedAnimeProgressResult> {
+    if !matches!(patch.kind.as_str(), "anime" | "live_action") || patch.progress_primary.is_none() {
+        return Err(StudioError::InvalidInput("只能核对动画和真人影视进度".into()));
+    }
+    let tx = sync_conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let current = tx
+        .query_row(
+            "SELECT COALESCE(watchedEpisodes, 0), COALESCE(status, '') FROM animes
+         WHERE id = ?1 AND title = ?2 AND deletedAt IS NULL AND COALESCE(subjectType, 'anime') = ?3",
+            params![patch.id, expected_title, patch.kind],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    if current.as_ref().map(|(progress, status)| (*progress, status.as_str()))
+        != Some((expected_progress, expected_status))
+    {
+        return Ok(GuardedAnimeProgressResult {
+            updated: false,
+            watch_record_id: None,
+        });
+    }
+    if let Some(id) = remove_record {
+        let removed = tx.execute(
+            "DELETE FROM watch_records WHERE id=?1 AND animeId=?2 AND episode=?3 AND recordDateEditedAt IS NULL",
+            params![id, patch.id, expected_progress],
+        )?;
+        if removed != 1 {
+            return Ok(GuardedAnimeProgressResult { updated: false, watch_record_id: None });
+        }
+    }
+    let watch_record_id = update_curator_cell_returning_watch_record(&tx, patch)?;
+    tx.commit()?;
+    Ok(GuardedAnimeProgressResult {
+        updated: true,
+        watch_record_id,
+    })
 }
 
 pub fn update_anime_progress_guarded(
@@ -731,30 +865,39 @@ pub fn update_anime_progress_guarded(
     expected_status: &str,
     expected_title: &str,
 ) -> Result<bool> {
-    if patch.kind != "anime" || patch.progress_primary.is_none() {
-        return Err(StudioError::InvalidInput("只能核对动画进度".into()));
-    }
-    let tx = sync_conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let current = tx.query_row(
-        "SELECT COALESCE(watchedEpisodes, 0), COALESCE(status, '') FROM animes
-         WHERE id = ?1 AND title = ?2 AND deletedAt IS NULL AND COALESCE(subjectType, 'anime') = 'anime'",
-        params![patch.id, expected_title],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-    ).optional()?;
-    if current.as_ref().map(|(progress, status)| (*progress, status.as_str()))
-        != Some((expected_progress, expected_status))
-    {
-        return Ok(false);
-    }
-    update_curator_cell(&tx, patch)?;
-    tx.commit()?;
-    Ok(true)
+    update_anime_progress_guarded_with_record(
+        sync_conn,
+        patch,
+        expected_progress,
+        expected_status,
+        expected_title,
+    )
+    .map(|res| res.updated)
 }
 
 pub fn update_curator_cell(sync_conn: &Connection, patch: &CellPatch) -> Result<()> {
+    update_curator_cell_returning_watch_record(sync_conn, patch).map(|_| ())
+}
+
+pub fn update_curator_cell_returning_watch_record(
+    sync_conn: &Connection,
+    patch: &CellPatch,
+) -> Result<Option<i64>> {
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut inserted_watch_record_id: Option<i64> = None;
     match patch.kind.as_str() {
-        "anime" | "book" => {
+        "anime" | "book" | "live_action" => {
+            let parsed_watch_start = patch
+                .watch_start_date
+                .as_deref()
+                .map(|raw| parse_optional_ymd_date(raw, "开始日期"))
+                .transpose()?;
+            let parsed_watch_finish = patch
+                .watch_finish_date
+                .as_deref()
+                .map(|raw| parse_optional_ymd_date(raw, "完成日期"))
+                .transpose()?;
+            let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
             if let Some(title) = &patch.title {
                 let t = title.trim();
                 if !t.is_empty() {
@@ -819,29 +962,12 @@ pub fn update_curator_cell(sync_conn: &Connection, patch: &CellPatch) -> Result<
                 sync_conn.execute("UPDATE animes SET seriesRole = ?1 WHERE id = ?2", params![val, patch.id])?;
             }
             if let Some(raw_tags) = &patch.tags {
-                let tags = normalize_tag_list(raw_tags);
                 sync_conn.execute("DELETE FROM anime_tags WHERE animeId = ?1", params![patch.id])?;
-                for tag_name in tags {
-                    sync_conn.execute(
-                        "INSERT OR IGNORE INTO tags (name, blocked) VALUES (?1, 0)",
-                        params![tag_name],
-                    )?;
-                    if let Ok(tag_id) = sync_conn.query_row(
-                        "SELECT id FROM tags WHERE name = ?1",
-                        params![tag_name],
-                        |r| r.get::<_, i64>(0),
-                    ) {
-                        sync_conn.execute(
-                            "INSERT OR IGNORE INTO anime_tags (animeId, tagId) VALUES (?1, ?2)",
-                            params![patch.id, tag_id],
-                        )?;
-                    }
-                }
+                append_anime_tags(sync_conn, patch.id, raw_tags, true)?;
             }
             if let Some(st) = &patch.status {
                 let status_changed_at = Utc::now().timestamp_millis();
                 if is_completed_status(st) {
-                    let today = Utc::now().format("%Y-%m-%d").to_string();
                     if patch.progress_primary.is_none() {
                         sync_conn.execute(
                             "UPDATE animes
@@ -862,6 +988,15 @@ pub fn update_curator_cell(sync_conn: &Connection, patch: &CellPatch) -> Result<
                             params![st, status_changed_at, today, patch.id],
                         )?;
                     }
+                } else if st.trim() == "在看" {
+                    sync_conn.execute(
+                        "UPDATE animes
+                         SET status = ?1,
+                             statusChangedAt = ?2,
+                             watchStartDate = CASE WHEN COALESCE(watchedEpisodes, 0) = 0 AND COALESCE(watchStartDate, '') = '' THEN ?3 ELSE watchStartDate END
+                         WHERE id = ?4",
+                        params![st, status_changed_at, today, patch.id],
+                    )?;
                 } else {
                     sync_conn.execute(
                         "UPDATE animes SET status = ?1, statusChangedAt = ?2 WHERE id = ?3",
@@ -872,18 +1007,26 @@ pub fn update_curator_cell(sync_conn: &Connection, patch: &CellPatch) -> Result<
             let mut progress_advanced = false;
             let mut clamped_watched_and_total: Option<(i64, i64)> = None;
             if let Some(p) = patch.progress_primary {
-                let total: i64 = sync_conn
+                let (prev_watched, total): (i64, i64) = sync_conn
                     .query_row(
-                        "SELECT COALESCE(totalEpisodes, 0) FROM animes WHERE id = ?1",
+                        "SELECT COALESCE(watchedEpisodes, 0), COALESCE(totalEpisodes, 0) FROM animes WHERE id = ?1",
                         params![patch.id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
-                    .unwrap_or(0);
+                    .unwrap_or((0, 0));
                 let clamped = clamp_recorded_progress(p, total);
                 sync_conn.execute(
                     "UPDATE animes SET watchedEpisodes = ?1 WHERE id = ?2",
                     params![clamped, patch.id],
                 )?;
+                if matches!(patch.kind.as_str(), "anime" | "live_action") && patch.record_watch_history && clamped > prev_watched {
+                    inserted_watch_record_id = crate::watch_records::insert_anime_watch_record(
+                        sync_conn,
+                        patch.id,
+                        clamped,
+                        total,
+                    )?;
+                }
                 if clamped > 0 {
                     progress_advanced = true;
                 }
@@ -916,7 +1059,6 @@ pub fn update_curator_cell(sync_conn: &Connection, patch: &CellPatch) -> Result<
                     .unwrap_or(false);
                 let next_status = automatic_progress_status(&patch.kind, current_status.trim(), reached_end);
                 if let Some(ns) = next_status {
-                    let today = Utc::now().format("%Y-%m-%d").to_string();
                     let status_changed_at = Utc::now().timestamp_millis();
                     sync_conn.execute(
                         "UPDATE animes
@@ -949,6 +1091,18 @@ pub fn update_curator_cell(sync_conn: &Connection, patch: &CellPatch) -> Result<
             }
             if let Some(rev) = &patch.review {
                 sync_conn.execute("UPDATE animes SET review = ?1 WHERE id = ?2", params![rev, patch.id])?;
+            }
+            if let Some(val) = parsed_watch_start {
+                sync_conn.execute(
+                    "UPDATE animes SET watchStartDate = ?1 WHERE id = ?2",
+                    params![val, patch.id],
+                )?;
+            }
+            if let Some(val) = parsed_watch_finish {
+                sync_conn.execute(
+                    "UPDATE animes SET watchFinishDate = ?1 WHERE id = ?2",
+                    params![val, patch.id],
+                )?;
             }
             let updated_ms = Utc::now().timestamp_millis();
             sync_conn.execute(
@@ -1091,7 +1245,7 @@ pub fn update_curator_cell(sync_conn: &Connection, patch: &CellPatch) -> Result<
         }
         other => return Err(StudioError::InvalidInput(format!("不支持的藏品载体：{other}"))),
     }
-    Ok(())
+    Ok(inserted_watch_record_id)
 }
 
 pub fn batch_update_status(
@@ -1100,14 +1254,14 @@ pub fn batch_update_status(
     new_status: &str,
 ) -> Result<usize> {
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
     let status_changed_at = Utc::now().timestamp_millis();
     let completed = is_completed_status(new_status);
     let tx = sync_conn.transaction()?;
     let mut updated = 0usize;
     for (kind, id) in targets {
         updated += match kind.as_str() {
-            "anime" | "book" => {
+            "anime" | "book" | "live_action" => {
                 if completed {
                     tx.execute(
                         "UPDATE animes
@@ -1490,6 +1644,7 @@ mod tests {
             series_name: Some("测试企划".into()),
             series_role: Some("正传".into()),
             tags: Some(vec!["#治愈".into(), "日常".into(), "治愈".into()]),
+            ..Default::default()
         };
         update_curator_cell(&sync_conn, &patch).unwrap();
 
@@ -1529,6 +1684,7 @@ mod tests {
             series_name: Some("".into()),
             series_role: None,
             tags: Some(vec![]),
+            ..Default::default()
         };
         update_curator_cell(&sync_conn, &clear_patch).unwrap();
         let items2 = query_curator_items(&sync_conn, &local_conn).unwrap();

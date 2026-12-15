@@ -4,6 +4,7 @@ import com.animeow.app.data.local.AnimeEntity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import java.io.File
 
 class SpreadsheetTransferLogicTest {
     private val existing = AnimeEntity(
@@ -130,5 +131,26 @@ class SpreadsheetTransferLogicTest {
 
         assertEquals(12, result.watchedEpisodes)
         assertEquals(12, result.totalEpisodes)
+    }
+
+    @Test
+    fun personalRatingAndCoverUseMergePolicyIndependentlyFromPublicScore() {
+        val headers = listOf("标题", "BGM 评分", "我的评分", "封面")
+        val mapping = suggestSpreadsheetMapping(headers)
+        assertEquals(1, mapping[SpreadsheetField.BANGUMI_SCORE])
+        assertEquals(2, mapping[SpreadsheetField.RATING])
+        val row = parseSpreadsheetRow(
+            listOf(existing.title, "", "B", "https://example.com/new.jpg"),
+            mapping,
+            File("covers"),
+        )
+        val current = existing.copy(rating = 85)
+        val merged = mergeAnimeFromSpreadsheet(current, row.patch)
+        assertEquals(85, merged.rating)
+        assertEquals(current.coverUrl, merged.coverUrl)
+        val replaced = replaceAnimeFromSpreadsheet(current, row.title, row.patch)
+        assertNull(replaced.rating)
+        assertEquals("B", replaced.ratingGrade)
+        assertEquals("https://example.com/new.jpg", replaced.coverUrl)
     }
 }

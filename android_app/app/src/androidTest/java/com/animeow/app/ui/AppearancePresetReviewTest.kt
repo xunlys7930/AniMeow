@@ -12,6 +12,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import com.animeow.app.data.preferences.TrackerSettings
+import com.animeow.app.data.preferences.ConfigurationBundle
 import com.animeow.app.ui.preferences.*
 import com.animeow.app.ui.theme.*
 import java.io.File
@@ -23,6 +24,13 @@ class AppearancePresetReviewTest {
 
     @Test fun suiteAndPaletteChoicesRemainReadableInLightDarkAndLargeText() {
         val settings = mutableStateOf(AppearanceSuite.QUIET.apply(AppearanceSettings()))
+        val tracker = mutableStateOf(TrackerSettings())
+        fun select(suite: AppearanceSuite) {
+            val result = suite.preview(ConfigurationBundle(settings.value, tracker.value))
+            settings.value = result.appearance
+            tracker.value = requireNotNull(result.tracker)
+        }
+        select(AppearanceSuite.QUIET)
         val page = mutableStateOf("choices")
         compose.setContent { AniMeowTheme(settings.value) {
             Surface(Modifier.fillMaxSize()) {
@@ -31,11 +39,11 @@ class AppearancePresetReviewTest {
                         verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("主题与配色", style = MaterialTheme.typography.titleLarge)
                         if (page.value == "choices") {
-                            AppearanceSuitePicker(settings.value, { settings.value = it.apply(settings.value) })
+                            AppearanceSuitePicker(settings.value, tracker.value, ::select)
                             AccentPalettePresets(settings.value) { settings.value = it.apply(settings.value) }
                         } else {
                             Text(page.value, style = MaterialTheme.typography.titleMedium)
-                            HomePagePreview(settings.value, TrackerSettings())
+                            HomePagePreview(settings.value, tracker.value)
                             AccentGradientControls(settings.value.accentGradient,
                                 { settings.value = settings.value.copy(accentGradient = it) },
                                 { settings.value = settings.value.withAccentPalette(it) })
@@ -46,14 +54,16 @@ class AppearancePresetReviewTest {
         } }
         for (theme in listOf(ThemeMode.LIGHT, ThemeMode.DARK)) for (scale in listOf(1f, 1.4f)) {
             compose.runOnIdle { settings.value = settings.value.copy(themeMode = theme, fontScale = scale) }
-            compose.onNodeWithText("灵动聚合").assertIsDisplayed()
-            compose.onNodeWithText("流光网格").assertIsDisplayed()
+            AppearanceSuite.entries.forEach {
+                compose.onNodeWithText(it.label).performScrollTo().assertIsDisplayed()
+            }
+            compose.onNodeWithText("主题与配色").performScrollTo()
             screenshot("appearance-choices-${theme.storageKey}-${(scale * 100).toInt()}")
             compose.onNodeWithText("晴空蓝 · 纯色").performScrollTo().assertIsDisplayed()
         }
-        for (suite in listOf(AppearanceSuite.QUIET, AppearanceSuite.GLASS)) {
+        for (suite in AppearanceSuite.entries) {
             compose.runOnIdle {
-                settings.value = suite.apply(settings.value)
+                select(suite)
                 page.value = suite.label
             }
             screenshot("appearance-suite-${suite.name.lowercase()}")

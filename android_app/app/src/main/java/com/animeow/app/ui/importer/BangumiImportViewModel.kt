@@ -19,12 +19,13 @@ import kotlinx.coroutines.flow.StateFlow
 
 sealed interface BangumiImportUiState {
     data object Idle : BangumiImportUiState
-    data class Loading(val username: String) : BangumiImportUiState
+    data class Loading(val username: String, val ownCollection: Boolean = false) : BangumiImportUiState
     data class Ready(
         val preview: BangumiCollectionPreview,
         val strategy: BangumiImportConflictStrategy = BangumiImportConflictStrategy.MERGE,
         val selectedSubjectIds: Set<Long> = preview.candidates.mapTo(linkedSetOf()) { it.item.subjectId },
         val importTags: Boolean = true,
+        val importPersonalRating: Boolean = preview.viaToken,
         val message: String? = null,
         /** 非阻塞黄标（如 token 失败降级公开路径），导入照常可继续。 */
         val warning: String? = null,
@@ -62,6 +63,7 @@ class BangumiImportViewModel(application: Application) : AndroidViewModel(applic
     fun toggleSubject(subjectId: Long) = manager.toggleSubject(subjectId)
     fun toggleAll() = manager.toggleAll()
     fun setImportTags(enabled: Boolean) = manager.setImportTags(enabled)
+    fun setImportPersonalRating(enabled: Boolean) = manager.setImportPersonalRating(enabled)
     fun confirmImport() = manager.confirmImport()
     fun reset() = manager.reset()
 }

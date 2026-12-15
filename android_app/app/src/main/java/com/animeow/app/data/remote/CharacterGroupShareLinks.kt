@@ -58,15 +58,19 @@ fun normalizeCharacterGroupShareCode(value: String?): String? {
 
 fun extractCharacterGroupShareCode(value: CharSequence?): String? {
     val text = value?.toString()?.trim().orEmpty()
-    if (text.isEmpty()) return null
-    prefixedShareCodeRegex.find(text)?.groupValues?.getOrNull(1)?.let { candidate ->
-        return normalizeCharacterGroupShareCode(candidate)
-    }
+    if (text.isEmpty() || text.length > 8192) return null
+    val candidates = prefixedShareCodeRegex.findAll(text).map { it.groupValues[1].uppercase(Locale.ROOT) }.distinct().take(2).toList()
+    if (candidates.isNotEmpty()) return candidates.singleOrNull()?.let(::normalizeCharacterGroupShareCode)
     return normalizeCharacterGroupShareCode(text)
 }
 
 fun parseAniMeowDeepLink(value: String?): AniMeowDeepLink? {
-    val uri = runCatching { URI(value.orEmpty().trim()) }.getOrNull() ?: return null
+    if (value == null || value.length > 8192) return null
+    val uri = runCatching { URI(value.trim()) }.getOrNull() ?: return null
+    if (uri.rawUserInfo != null || uri.port != -1 || uri.rawFragment != null || uri.isOpaque ||
+        (uri.rawAuthority != null && uri.host == null)) return null
+    val names = uri.rawQuery.orEmpty().split('&').map { it.substringBefore('=').lowercase(Locale.ROOT) }
+    if (names.distinct().size != names.size) return null
     if (!uri.scheme.equals("animeow", ignoreCase = true)) return null
 
     val rawSegments = uri.path.orEmpty().split('/').filter(String::isNotBlank)
@@ -75,12 +79,13 @@ fun parseAniMeowDeepLink(value: String?): AniMeowDeepLink? {
     val segments = if (host == null) rawSegments.drop(1) else rawSegments
 
     if (route == "anime" || route == "work") {
-        val animeId = uri.queryParameter("id")?.toLongOrNull()
-            ?: segments.firstOrNull()?.toLongOrNull()
+        val queryId = uri.queryParameter("id")
+        if (segments.size > 1 || (segments.isNotEmpty() && queryId != null)) return null
+        val animeId = (queryId ?: segments.firstOrNull())?.toLongOrNull()
         return animeId?.takeIf { it > 0 }?.let { AniMeowDeepLink(animeId = it) }
     }
 
-    if (route == "oauth" && segments.firstOrNull().equals("bangumi", ignoreCase = true)) {
+    if (route == "oauth" && segments.size == 1 && segments.firstOrNull().equals("bangumi", ignoreCase = true)) {
         val error = uri.queryParameter("error")?.takeIf(String::isNotBlank)
         val ticket = uri.queryParameter("ticket")?.takeIf(String::isNotBlank)
         val code = uri.queryParameter("code")?.takeIf(String::isNotBlank)
@@ -92,6 +97,8 @@ fun parseAniMeowDeepLink(value: String?): AniMeowDeepLink? {
     }
 
     if (route !in setOf("community", "character-group", "character_group")) return null
+    if (segments.size > 2 || names.count { it in setOf("sharecode", "code", "communityid", "id") } > 1) return null
+    if (segments.size == 2 && segments.first().lowercase(Locale.ROOT) !in setOf("share", "group", "code", "detail")) return null
     val queryCode = uri.queryParameter("shareCode") ?: uri.queryParameter("code")
     normalizeCharacterGroupShareCode(queryCode)?.let { code ->
         return AniMeowDeepLink(community = CommunityLaunchRequest(shareCode = code))

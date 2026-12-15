@@ -128,7 +128,7 @@ internal class CommunityPeopleController(
                 }, message = if (result.following) "已关注" else "已取消关注") }
             } catch (error: CancellationException) { throw error }
             catch (_: CommunityFeatureUnavailableException) {
-                if (valid()) state.update { it.copy(selectedProfile = it.selectedProfile?.copy(isFollowing = null), message = "当前服务器暂不支持关注") }
+                if (valid()) state.update { it.copy(selectedProfile = it.selectedProfile?.copy(isFollowing = null), message = "暂时无法关注，请稍后再试") }
             } catch (error: Throwable) { if (valid()) report(session, error, "关注操作结果未确认，请刷新后核对")?.let { message -> state.update { it.copy(message = message) } } }
             finally { if (ticket == followVersion) state.update { it.copy(followBusyUserId = null) } }
         }

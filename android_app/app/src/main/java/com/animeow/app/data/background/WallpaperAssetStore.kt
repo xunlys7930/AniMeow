@@ -68,24 +68,18 @@ class WallpaperAssetStore(context: Context) {
         val path = relativePath?.takeIf(String::isNotBlank) ?: return null
         val root = appContext.filesDir.canonicalFile
         val candidate = runCatching { File(root, path).canonicalFile }.getOrNull() ?: return null
-        val prefix = root.path + File.separator
-        return candidate.takeIf { it.path.startsWith(prefix) && it.isFile }
+        return candidate.takeIf { it.parentFile == rootDirectory && it.isFile }
     }
 
-    fun discard(relativePath: String?) {
-        val file = resolve(relativePath) ?: return
-        if (file.parentFile == rootDirectory && file.name.startsWith("wallpaper_")) {
-            file.delete()
-        }
-    }
-
-    fun cleanupOldWallpapers(keepRelativePath: String?) {
-        val keepFile = resolve(keepRelativePath)
-        val files = rootDirectory.listFiles { candidate ->
-            candidate.isFile && candidate.name.startsWith("wallpaper_") && candidate != keepFile
-        } ?: return
-        for (file in files) {
-            file.delete()
+    // Only consider images explicitly replaced during this draft. Other profiles and
+    // simultaneous imports own their files independently.
+    internal suspend fun discardUnused(candidates: Set<String>, retained: Set<String>) = withContext(Dispatchers.IO) {
+        val protected = retained.mapNotNull(::resolve).toSet()
+        for (path in candidates) {
+            val file = resolve(path) ?: continue
+            if (file !in protected && file.name.startsWith("wallpaper_") && !file.name.endsWith(".tmp")) {
+                file.delete()
+            }
         }
     }
 

@@ -1,0 +1,152 @@
+.studio-sidebar {
+  position: relative;
+}
+.studio-panel-grip {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: 6px;
+  cursor: ew-resize;
+  touch-action: none;
+  z-index: 10;
+}
+.studio-inspector > .studio-panel-grip {
+  left: 0;
+  right: auto;
+}
+.studio-panel-grip:is(:hover, :focus-visible),
+.panel-resizing .studio-panel-grip {
+  background: var(--accent);
+  opacity: 0.68;
+}
+.studio-sidebar.panel-resizing {
+  transition: none;
+}
+.desk-monogram {
+  width: 38px;
+  height: 52px;
+  flex: none;
+  border-radius: var(--radius-sm);
+  display: grid;
+  place-items: center;
+  font:
+    700 20px Georgia,
+    serif;
+  color: white;
+  text-shadow: 0 1px 4px #0009;
+  box-shadow: inset 3px 0 #0002;
+}
+.desk-heading {
+  background: linear-gradient(110deg, var(--bg-elevated), var(--accent-soft));
+  padding: 20px 22px;
+  border-inline-start: 4px solid var(--accent);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+}
+.desk-heading small,
+.desk-group h2 small {
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.desk-summary,
+.desk-chips:not(:empty) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-block: 10px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.desk-chips:empty {
+  display: none;
+}
+.desk-chips:not(:empty) {
+  padding: 6px 16px;
+  max-height: 90px;
+  overflow: auto;
+  flex: none;
+}
+.desk-chips button {
+  background: var(--accent-soft);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 4px 8px;
+  color: var(--text-primary);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.desk-group {
+  background: var(--bg-elevated);
+  border-radius: var(--radius-card);
+  flex-basis: auto;
+  width: 315px;
+  max-width: 100%;
+}
+.desk-row {
+  padding-inline: 6px;
+  border-radius: var(--radius-sm);
+}
+.desk-row:hover,
+.desk-row:focus-within {
+  background: var(--bg-hover);
+}
+.desk-row > button:not(.btn) {
+  flex: 1;
+  min-width: 0;
+}
+.desk-row > button.btn {
+  flex: none;
+}
+.desk-group h2 {
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 10px;
+}
+.studio-shell :is(.tree-item, .btn, .workspace-tab, .kanban-card, .shelf-card):focus-visible,
+.layout-panel :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.studio-shell .sheet-toolbar {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+.studio-shell .kanban-lane-header {
+  border-block-end: 1px solid var(--border-subtle);
+}
+.studio-shell .shelf-card-title {
+  letter-spacing: 0.015em;
+}
+.studio-shell .curator-table tbody tr:hover {
+  background-color: var(--bg-hover);
+}
+.studio-shell .inspector-scroll {
+  scrollbar-gutter: stable;
+}
+.book-reader[open] > .layout-panel header strong {
+  flex: 0 0 auto;
+}
+.book-reader[open] > .layout-panel header {
+  gap: 4px;
+}
+@media (max-width: 1100px) {
+  .book-reader > header {
+    flex-wrap: wrap;
+  }
+  .desk-heading {
+    padding: 12px;
+  }
+  .desk-heading button {
+    margin: 2px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .desk-row,
+  .desk-chips button {
+    transition: background-color 0.16s ease;
+  }
+  .desk-chips button:hover {
+    background: var(--bg-hover);
+  }
+}

@@ -4,6 +4,7 @@ import com.animeow.app.util.runCatchingCancellable
 import com.animeow.app.data.remote.ServerCatalogService
 import com.animeow.app.data.diagnostics.OperationLogService
 import com.animeow.app.data.local.LibraryDao
+import com.animeow.app.data.local.sourceReferences
 
 internal class PublicCoverSync(
     private val dao: LibraryDao,
@@ -38,7 +39,9 @@ internal class PublicCoverSync(
         var failed = 0
         dao.getAnimes(animeIds.toList()).forEach { anime ->
             val coverUrl = anime.coverUrl?.trim().orEmpty()
-            if (!coverUrl.startsWith("http://") && !coverUrl.startsWith("https://")) {
+            if (anime.sourceReferences().any { it.source.equals("bilibili", true) } ||
+                (!coverUrl.startsWith("http://") && !coverUrl.startsWith("https://"))
+            ) {
                 skipped += 1
             } else {
                 runCatchingCancellable { serverCatalog.updateCover(anime.title, coverUrl) }

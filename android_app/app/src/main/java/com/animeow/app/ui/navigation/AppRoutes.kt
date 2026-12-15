@@ -2,6 +2,26 @@ package com.animeow.app.ui.navigation
 
 import android.net.Uri
 
+internal const val WORK_RECORDS_ROUTE = "library/watch-records"
+internal const val WORK_RECORDS_PATTERN = "$WORK_RECORDS_ROUTE?work={work}&episode={episode}&$WATCH_EVENT_ARG={$WATCH_EVENT_ARG}"
+internal val workRecordsArguments get() = listOf(
+    watchEventArgument,
+    androidx.navigation.navArgument("work") { type = androidx.navigation.NavType.LongType; defaultValue = 0L },
+    androidx.navigation.navArgument("episode") { type = androidx.navigation.NavType.IntType; defaultValue = 0 },
+)
+internal val watchEventArgument get() = androidx.navigation.navArgument(WATCH_EVENT_ARG) {
+    type = androidx.navigation.NavType.StringType
+    nullable = true
+    defaultValue = null
+}
+internal val calendarWatchArguments get() = listOf(
+    watchEventArgument,
+    androidx.navigation.navArgument(CALENDAR_WATCH_DATE_ARG) { type = androidx.navigation.NavType.StringType },
+)
+
+internal fun watchEventQuery(eventId: String?) = eventId?.let { "&$WATCH_EVENT_ARG=${Uri.encode(it)}" }.orEmpty()
+internal fun workRecordsRoute(id: Long, episode: Int = 0, eventId: String? = null) =
+    "$WORK_RECORDS_ROUTE?work=$id&episode=$episode" + watchEventQuery(eventId)
 internal const val DETAIL_ROUTE = "anime/{animeId}"
 internal const val EPISODES_ROUTE_PATTERN = "anime/{animeId}/episodes?episode={episode}"
 internal const val GLOBAL_SEARCH_ROUTE = "search/global"
@@ -11,6 +31,8 @@ internal const val SUPPORT_ROUTE = "maintenance/support"
 internal const val SETTINGS_ROUTE = "settings"
 internal const val EDITOR_ROUTE_PATTERN = "anime/edit?animeId={animeId}&subjectType={subjectType}"
 internal const val EDITOR_ROUTE = "anime/edit?animeId=-1&subjectType=anime"
+internal const val LIVE_EDITOR_ROUTE = "anime/edit?animeId=-1&subjectType=live_action"
+internal const val LIVE_SEARCH_ROUTE = "$GLOBAL_SEARCH_ROUTE?scope=live_action"
 internal const val BOOK_EDITOR_ROUTE = "anime/edit?animeId=-1&subjectType=book"
 internal const val LIBRARY_MANAGEMENT_ROUTE = "library/manage"
 internal const val REMINDER_MANAGEMENT_ROUTE = "settings/reminders"
@@ -19,6 +41,7 @@ internal const val DUPLICATES_ROUTE = "library/duplicates"
 internal const val SERIES_SHELF_ROUTE = "library/series"
 internal const val SERIES_DETAIL_ROUTE = "series/{seriesId}"
 internal const val IMAGE_SEARCH_ROUTE = "discovery/image-search"
+internal const val STATISTICS_LIBRARY_ROUTE = "statistics/library/{metricKey}"
 internal const val STATUS_COLLECTION_ROUTE = "statistics/status/{statusName}"
 internal const val TAG_INDEX_ROUTE = "tags"
 internal const val TAG_COLLECTION_ROUTE = "tags/{tagId}"
@@ -30,10 +53,13 @@ internal const val CHARACTER_GROUPS_ROUTE = "characters/groups"
 internal const val CHARACTER_GROUPS_ROUTE_PATTERN = "characters/groups?groupId={groupId}"
 internal const val CHARACTER_COMMUNITY_ROUTE = "characters/community"
 internal const val BANGUMI_IMPORT_ROUTE = "data/bangumi-import"
+internal const val BANGUMI_ADD_ROUTE = "data/bangumi-add"
 internal const val BANGUMI_UPLOAD_ROUTE = "data/bangumi-upload"
 internal const val LEGADO_SYNC_ROUTE = "data/legado-sync"
 internal const val NOVELIA_ROUTE = "reader/novelia"
-internal const val NOVELIA_ROUTE_PATTERN = "$NOVELIA_ROUTE?query={query}&bookId={bookId}"
+internal const val NOVELIA_ROUTE_PATTERN = "$NOVELIA_ROUTE?query={query}&bookId={bookId}&downloads={downloads}"
+internal const val NOVELIA_DOWNLOADS_ROUTE = "$NOVELIA_ROUTE?downloads=true"
+internal const val FOLLOW_LIST_ROUTE = "data/bilibili-list"
 internal const val SPREADSHEET_TRANSFER_ROUTE = "data/spreadsheet"
 internal const val CUSTOMIZATION_ROUTE = "settings/customization"
 internal const val CUSTOMIZATION_ROUTE_PATTERN = "settings/customization?query={query}&section={section}"

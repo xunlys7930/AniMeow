@@ -103,7 +103,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.animeow.app.data.local.ANIME_RATING_GRADES
 import com.animeow.app.data.local.isBookSubjectType
-import com.animeow.app.data.local.normalizeSubjectType
+import com.animeow.app.data.local.subjectTypeDisplayName
 import com.animeow.app.data.media.copyUriToCacheFile
 import com.animeow.app.data.preferences.AnimeEditorDensity
 import com.animeow.app.data.preferences.AnimeEditorModule
@@ -207,8 +207,7 @@ fun AnimeEditorScreen(
                     Text(
                         when {
                             state.isEditing -> "编辑作品"
-                            state.subjectType == "book" -> "添加书籍"
-                            else -> "添加动画"
+                            else -> "添加${subjectTypeDisplayName(state.subjectType)}"
                         },
                     )
                 },
@@ -297,6 +296,8 @@ fun AnimeEditorScreen(
                                 totalEpisodes = state.totalEpisodes,
                                 status = state.status,
                                 statuses = state.statuses.map { it.name },
+                                readingLabels = if (state.subjectType == "book")
+                                    com.animeow.app.data.local.readingStatusLabels(state.statuses) else emptyMap(),
                                 onWatchedChanged = viewModel::updateWatchedEpisodes,
                                 onTotalChanged = viewModel::updateTotalEpisodes,
                                 onStatusSelected = viewModel::updateStatus,
@@ -388,7 +389,48 @@ fun AnimeEditorScreen(
         )
     }
 
-    if (state.remoteResults.isNotEmpty()) {
+    var metadataPreview by remember { mutableStateOf<Pair<RemoteAnime, Boolean>?>(null) }
+    metadataPreview?.let { (remote, overwrite) ->
+        val after = remember(state, remote, overwrite) { state.withPublicMetadata(remote, overwrite) }
+        val changes = listOf(
+            Triple("标题", state.title, after.title),
+            Triple("原名", state.originalTitle, after.originalTitle),
+            Triple("总集数", state.totalEpisodes, after.totalEpisodes),
+            Triple("播出日期", state.airDate, after.airDate),
+            Triple("制作方", state.studio, after.studio),
+            Triple("形式", state.mediaFormat, after.mediaFormat),
+            Triple("公开简介", state.synopsis, after.synopsis),
+            Triple("封面", state.coverUrl, after.coverUrl),
+            Triple("来源", listOfNotNull(state.externalSource, state.externalId).joinToString(" #"),
+                listOfNotNull(after.externalSource, after.externalId).joinToString(" #")),
+        ).filter { it.second != it.third }
+        AlertDialog(
+            onDismissRequest = { metadataPreview = null },
+            title = { Text(if (overwrite) "核对覆盖的公开资料" else "核对补齐的空白资料") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("只修改草稿，点保存后生效。个人评分、感想、私密备注、标签、进度与封面方向保持原值。")
+                    for ((name, before, next) in changes) {
+                        Text(name, fontWeight = FontWeight.SemiBold)
+                        if (name == "封面") {
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                if (before.isNotBlank()) AsyncImage(before, "原封面", Modifier.size(72.dp, 96.dp))
+                                AsyncImage(next, "新封面", Modifier.size(72.dp, 96.dp))
+                            }
+                        } else Text("${before.ifBlank { "未填写" }} → $next")
+                    }
+                    if (state.sourceRatingJson != after.sourceRatingJson) Text("更新来源评分信息，仅作参考。")
+                    if (after == state) Text("没有可应用的变化，请核对作品类型和当前资料。")
+                }
+            },
+            confirmButton = { TextButton(enabled = state != after, onClick = {
+                viewModel.applyRemoteAnime(remote, overwrite)
+                metadataPreview = null
+            }) { Text("应用到草稿") } },
+            dismissButton = { TextButton(onClick = { metadataPreview = null }) { Text("取消") } },
+        )
+    }
+    if (state.remoteResults.isNotEmpty() && metadataPreview == null) {
         RemoteResultSheet(
             results = state.remoteResults,
             warnings = state.remoteWarnings,
@@ -397,8 +439,8 @@ fun AnimeEditorScreen(
             succeededKeys = state.remoteBatchSucceeded,
             failures = state.remoteBatchErrors,
             batchMessage = state.remoteBatchMessage,
-            onFillBlank = { viewModel.applyRemoteAnime(it, overwrite = false) },
-            onOverwrite = { viewModel.applyRemoteAnime(it, overwrite = true) },
+            onFillBlank = { metadataPreview = it to false },
+            onOverwrite = { metadataPreview = it to true },
             onBatchImport = { remotes, destination, mode ->
                 viewModel.batchImportAndGroup(remotes, destination, mode) { result ->
                     if (result.failures.isEmpty()) {
@@ -463,7 +505,7 @@ private fun BasicEditorCard(
             OutlinedTextField(
                 value = state.title,
                 onValueChange = viewModel::updateTitle,
-                label = { Text(if (isBook) "书籍标题 *" else "番剧标题 *") },
+                label = { Text(if (isBook) "书籍标题 *" else if (state.subjectType == "live_action") "片名 *" else "番剧标题 *") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -540,7 +582,7 @@ private fun BasicEditorCard(
             ChoiceField(
                 label = "作品类型",
                 value = state.subjectType,
-                options = listOf("anime", "book"),
+                options = listOf("anime", "book", "live_action"),
                 onSelected = viewModel::updateSubjectType,
                 optionLabel = ::subjectTypeDisplayName,
                 modifier = Modifier.fillMaxWidth(),
@@ -1228,11 +1270,6 @@ private fun ChoiceField(
             }
         }
     }
-}
-
-private fun subjectTypeDisplayName(value: String): String = when (normalizeSubjectType(value)) {
-    "book" -> "书籍"
-    else -> "动画"
 }
 
 private enum class CoverFocus(

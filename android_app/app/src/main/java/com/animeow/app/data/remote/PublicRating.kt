@@ -1,7 +1,7 @@
 package com.animeow.app.data.remote
 
 import com.animeow.app.data.local.AnimeEntity
-import com.animeow.app.data.local.sourceReferences
+import com.animeow.app.data.local.matchesExternalReference
 import org.json.JSONObject
 import java.time.Instant
 
@@ -18,8 +18,13 @@ internal fun AnimeEntity.publicRating(): JSONObject? = runCatching {
     val value = JSONObject(sourceRatingJson ?: return null)
     val source = value.getString("source")
     val id = value.getString("id")
-    value.takeIf { (externalSource == source && externalId == id) || sourceReferences().any { it.source == source && it.externalId == id } }
+    value.takeIf { matchesExternalReference(source, id) }
 }.getOrNull()
+
+internal fun AnimeEntity.bangumiPublicScore(): Double? = publicRating()
+    ?.takeIf { it.optString("source").equals(RemoteCatalogSource.BANGUMI.storageKey, ignoreCase = true) }
+    ?.optDouble("score")
+    ?.takeIf { it > 0.0 && it <= 10.0 }
 
 internal fun RemoteAnime.ratingCountLabel(): String = ratingCount?.let { "$it 人评分" } ?: "评分人数暂无"
 

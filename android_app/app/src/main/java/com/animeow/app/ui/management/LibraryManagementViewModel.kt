@@ -44,6 +44,7 @@ class LibraryManagementViewModel(
 ) : AndroidViewModel(application) {
     private val repository = (application as AniMeowApplication).libraryRepository
     private val trackerPreferences = com.animeow.app.data.preferences.TrackerPreferences(application)
+    val filterPlans = com.animeow.app.data.preferences.CollectionFilterPreferences(application).plans
     val displaySettings = trackerPreferences.settings.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), com.animeow.app.data.preferences.TrackerSettings())
 
     fun setStatusVisibility(id: Long, home: Boolean, visible: Boolean) = launchOperation(null, "栏目设置保存失败") {

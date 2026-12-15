@@ -46,7 +46,7 @@ pub fn merge_duplicate_group(
     let tx = sync_conn.savepoint()?;
     {
         let (sql, shared_table) = match kind {
-            "anime" | "book" => (
+            "anime" | "book" | "live_action" => (
                 "SELECT subjectType FROM animes WHERE id = ?1 AND deletedAt IS NULL",
                 true,
             ),

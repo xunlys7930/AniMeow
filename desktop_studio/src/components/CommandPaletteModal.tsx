@@ -21,7 +21,7 @@ import type {
   WatchStatusItem
 } from '../types'
 
-export type CommandPaletteTab = 'local' | 'online' | 'bangumi' | 'vndb' | 'dlsite' | 'manual'
+export type CommandPaletteTab = MediaCarrier | 'local' | 'online' | 'bangumi' | 'vndb' | 'dlsite' | 'manual'
 type PaletteMode = 'local' | 'online' | 'manual'
 type CarrierScope = 'all' | MediaCarrier
 type UnifiedIntent = 'want' | 'doing' | 'done'
@@ -32,6 +32,7 @@ interface CommandPaletteModalProps {
   items: CuratorItem[]
   onClose: () => void
   onSelectLocalItem: (item: CuratorItem) => void
+  onCommand?: (name:string)=>void
   onSwitchTheme: (theme: StudioThemeId) => void
   onOpenQuickCapture: () => void
   onItemCreated: () => Promise<void>
@@ -43,6 +44,7 @@ interface CommandPaletteModalProps {
 const CARRIER_SCOPE_TABS: Array<{ value: CarrierScope; label: string }> = [
   { value: 'all', label: '全部' },
   { value: 'anime', label: '动画' },
+  { value: 'live_action', label: '真人影视' },
   { value: 'book', label: '书籍' },
   { value: 'game', label: '游戏' },
   { value: 'audio', label: '音声' }
@@ -79,6 +81,7 @@ function normalizeInitialTab(initialTab: CommandPaletteTab): {
   mode: PaletteMode
   scope: CarrierScope
 } {
+  if(initialTab==='anime'||initialTab==='live_action'||initialTab==='game'||initialTab==='book'||initialTab==='audio')return {mode:'online',scope:initialTab}
   if (initialTab === 'local') return { mode: 'local', scope: 'all' }
   if (initialTab === 'manual') return { mode: 'manual', scope: 'all' }
   if (initialTab === 'vndb') return { mode: 'online', scope: 'game' }
@@ -92,6 +95,7 @@ export function CommandPaletteModal({
   items,
   onClose,
   onSelectLocalItem,
+  onCommand,
   onSwitchTheme,
   onOpenQuickCapture,
   onItemCreated,
@@ -149,6 +153,7 @@ export function CommandPaletteModal({
       const init = normalizeInitialTab(initialTab)
       setMode(init.mode)
       setCarrierScope(init.scope)
+      if(init.scope!=='all')setManualKind(init.scope)
       setLocalActiveIdx(0)
       setErrorMsg(null)
       setNotice(null)
@@ -188,6 +193,13 @@ export function CommandPaletteModal({
     setManualStatus(statusOptionsFor(manualKind, undefined, watchStatuses)[0])
   }, [manualKind, watchStatuses])
 
+  const commands=Object.entries({
+    home:'我的工作台 首页 继续观看 最近阅读',layout:'编辑布局 评分图标 星星 字体 卡片',
+    sync:'Bangumi 同步 上报真人影视 备份 恢复',settings:'偏好设置 字体太小 换壁纸 关闭动画',
+    shortcuts:'快捷键 键盘',update:'检查更新 版本',calendar:'今日放送 新番 发现',player:'放映厅 继续播放',
+    yearbook:'观看日历 统计 逐集打卡',curator:'我的收藏 画册',reader:'阅读书架 小说 漫画',
+    migrate:'清单迁入 B站追番 批量编辑',trash:'回收站 恢复作品',manual:'帮助 使用手册'
+  }).filter(([,text])=>text.toLowerCase().includes(query.trim().replace(/^>/,'').trim().toLowerCase()))
   const localMatches = useMemo(() => {
     const q = query.trim().toLowerCase()
     if (!q || q.startsWith('/')) return items.slice(0, 8)
@@ -254,7 +266,7 @@ export function CommandPaletteModal({
         (!it.externalSource || it.externalSource.toLowerCase() === hitSrc)
     )
     if (byId) return byId
-    if (hit.kind === 'anime' || hit.kind === 'book' || hit.kind === 'game') {
+    if (hit.kind !== 'audio') {
       const numId = /^\d+$/.test(hitId) ? Number(hitId) : 0
       const res = matchLocalWorkWithSuspicion(items, hit.kind, numId, hit.title, hit.originalTitle)
       return res.exact
@@ -287,6 +299,7 @@ export function CommandPaletteModal({
     if (targetScope === 'all') {
       tasks.push(studioApi.searchBangumi(kw, 'anime'))
       tasks.push(studioApi.searchBangumi(kw, 'book'))
+      tasks.push(studioApi.searchBangumi(kw, 'live_action'))
       tasks.push(studioApi.searchBangumi(kw, 'game'))
       tasks.push(studioApi.searchVndbGames(kw))
       tasks.push(studioApi.searchBangumi(kw, 'audio'))
@@ -297,6 +310,8 @@ export function CommandPaletteModal({
       tasks.push(studioApi.searchBangumi(kw, 'anime'))
     } else if (targetScope === 'book') {
       tasks.push(studioApi.searchBangumi(kw, 'book'))
+    } else if (targetScope === 'live_action') {
+      tasks.push(studioApi.searchBangumi(kw, 'live_action'))
     } else if (targetScope === 'game') {
       tasks.push(studioApi.searchBangumi(kw, 'game'))
       tasks.push(studioApi.searchVndbGames(kw))
@@ -385,6 +400,7 @@ export function CommandPaletteModal({
       void runOnlineSearch(kw, 'audio')
       return
     }
+    if(onCommand&&commands.length&&(!localMatches.length||trimmed.startsWith('>'))){onCommand(commands[0][0]);return}
     const targetItem = localMatches[localActiveIdx] ?? localMatches[0]
     if (targetItem) {
       skipFocusRestoreRef.current = true
@@ -422,6 +438,7 @@ export function CommandPaletteModal({
         externalId: hit.externalId,
         workCode: isRj ? hit.externalId.toUpperCase() : undefined,
         voiceActors: isRj && hit.originalTitle ? hit.originalTitle : undefined,
+        tags: hit.tags,
         synopsis: hit.synopsis
       })
       setIngestedMap((prev) => ({ ...prev, [hitKey]: chosenStatus }))
@@ -461,11 +478,11 @@ export function CommandPaletteModal({
 
   const hitCarrierSummary = useMemo(() => {
     if (onlineHits.length === 0) return ''
-    const counts: Record<MediaCarrier, number> = { anime: 0, book: 0, game: 0, audio: 0 }
+    const counts: Record<MediaCarrier, number> = { anime: 0, book: 0, live_action: 0, game: 0, audio: 0 }
     for (const h of onlineHits) {
       counts[h.kind] = (counts[h.kind] ?? 0) + 1
     }
-    const parts = (['anime', 'book', 'game', 'audio'] as MediaCarrier[])
+    const parts = (['anime', 'book', 'live_action', 'game', 'audio'] as MediaCarrier[])
       .filter((k) => counts[k] > 0)
       .map((k) => `${formatCarrierLabel(k)} ${counts[k]}`)
     return `共 ${onlineHits.length} 条（${parts.join(' · ')}）`
@@ -653,7 +670,7 @@ export function CommandPaletteModal({
               mode === 'local'
                 ? '输入本地作品名跳转，或输入 /bgm 、/vndb 、RJ01122334 按 Enter 直达在线检索...'
                 : carrierScope === 'all'
-                  ? '输入作品名或 RJ 编号，按 Enter 同时搜索动画、书籍、游戏与音声...'
+                  ? '输入作品名或 RJ 编号，按 Enter 同时搜索动画、书籍、真人影视、游戏与音声...'
                   : carrierScope === 'audio'
                     ? '输入 RJ 编号（如 RJ01122334）或音声标题，按 Enter 搜索...'
                     : `输入${formatCarrierLabel(carrierScope)}标题或原名，按 Enter 在线搜索...`
@@ -688,7 +705,7 @@ export function CommandPaletteModal({
                   maxMenuWidth={170}
                   options={statusOptionsFor(carrierScope, singleCarrierStatus, watchStatuses).map((st) => {
                     const ws =
-                      carrierScope === 'anime' || carrierScope === 'book'
+                      carrierScope === 'anime' || carrierScope === 'book' || carrierScope === 'live_action'
                         ? watchStatuses.find((w) => w.name === st)
                         : undefined
                     return {
@@ -738,6 +755,8 @@ export function CommandPaletteModal({
       >
         {mode === 'local' && (
           <div key="local" className="command-palette-pane" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {onCommand&&<div style={{display:'flex',gap:6,flexWrap:'wrap'}}>{commands.map(([key,label])=>
+              <button className="btn" key={key} title={label} onClick={()=>onCommand(key)}>{label.split(' ').slice(0,key==='sync'?2:1).join(' ')}</button>)}</div>}
             <div ref={localListRef} style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
               {localMatches.map((it, idx) => (
                 <div
@@ -820,7 +839,7 @@ export function CommandPaletteModal({
                   inline
                   label={
                     carrierScope === 'all'
-                      ? '正在同时检索动画、书籍、游戏与音声资料...'
+                      ? '正在同时检索动画、书籍、真人影视、游戏与音声资料...'
                       : `正在检索${formatCarrierLabel(carrierScope)}资料...`
                   }
                 />
@@ -829,7 +848,7 @@ export function CommandPaletteModal({
             ) : onlineHits.length === 0 ? (
               <div style={{ padding: 26, textAlign: 'center', color: 'var(--text-muted)', lineHeight: 1.7 }}>
                 {carrierScope === 'all'
-                  ? '输入作品关键词后按 Enter，将同时搜索动画、书籍、游戏与音声条目并汇总展示，一键即可入库。'
+                  ? '输入作品关键词后按 Enter，将同时搜索动画、书籍、真人影视、游戏与音声条目并汇总展示，一键即可入库。'
                   : carrierScope === 'audio'
                     ? '输入 RJ 编号（如 RJ01122334）或音声标题后按 Enter，自动拉取标题、社团、声优与封面。'
                     : `输入${formatCarrierLabel(carrierScope)}中文或外文标题后按 Enter，即可拉取封面、原名、日期与评分。`}
@@ -952,6 +971,7 @@ export function CommandPaletteModal({
                 maxMenuWidth={220}
                 options={[
                   { value: 'anime', label: '动画番剧' },
+                  { value: 'live_action', label: '真人影视' },
                   { value: 'book', label: '轻小说 / 漫画' },
                   { value: 'game', label: 'Galgame / 游戏' },
                   { value: 'audio', label: '音声 / ASMR' }
@@ -971,7 +991,7 @@ export function CommandPaletteModal({
                 maxMenuWidth={220}
                 options={statusOptionsFor(manualKind, manualStatus, watchStatuses).map((st) => {
                   const ws =
-                    manualKind === 'anime' || manualKind === 'book'
+                    manualKind === 'anime' || manualKind === 'book' || manualKind === 'live_action'
                       ? watchStatuses.find((w) => w.name === st)
                       : undefined
                   return {

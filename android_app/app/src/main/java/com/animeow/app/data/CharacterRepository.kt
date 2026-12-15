@@ -35,8 +35,17 @@ import com.animeow.app.data.cloud.CloudSession
 import com.animeow.app.util.runCatchingCancellable
 import java.time.Instant
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import org.json.JSONArray
 import org.json.JSONObject
+
+internal data class CharacterGroupSnapshot(
+    val groupId: Long,
+    val group: CharacterGroupEntity?,
+    val members: List<CharacterGroupMember>,
+    val works: List<CharacterGroupWork>,
+)
 
 data class CharacterGroupImportResult(
     val groupId: Long,
@@ -104,11 +113,29 @@ class CharacterRepository(
     fun observeWorksForCharacter(characterId: Long): Flow<List<CharacterWorkItem>> =
         dao.observeWorksForCharacter(characterId)
 
+    internal fun observeCharacterSearchCredits() = dao.observeCharacterSearchCredits().distinctUntilChanged()
+
     fun observeRelationsForCharacter(characterId: Long): Flow<List<CharacterRelationItem>> =
         dao.observeRelationsForCharacter(characterId)
 
     fun observeGroups(): Flow<List<CharacterGroupSummary>> =
         dao.observeCharacterGroupSummaries()
+
+    // Group editing replaces both link sets. Never enable it from three independent
+    // emissions that may still carry another group's members or a loading empty list.
+    internal fun observeGroupSnapshot(groupId: Long): Flow<CharacterGroupSnapshot> =
+        database.invalidationTracker.createFlow(
+            "character_groups", "character_group_characters", "character_group_works", "characters", "animes",
+        ).map {
+            database.withTransaction {
+                val group = dao.getCharacterGroup(groupId)
+                CharacterGroupSnapshot(
+                    groupId, group,
+                    if (group == null) emptyList() else dao.getCharacterGroupMembers(groupId),
+                    if (group == null) emptyList() else dao.getCharacterGroupWorks(groupId),
+                )
+            }
+        }.distinctUntilChanged()
 
     fun observeGroup(groupId: Long): Flow<CharacterGroupEntity?> = dao.observeCharacterGroup(groupId)
 
@@ -380,7 +407,8 @@ class CharacterRepository(
     }
 
     suspend fun setVoiceActor(characterId: Long, animeId: Long, value: String?) {
-        dao.updateCharacterVoiceActor(animeId, characterId, value?.trim()?.takeIf(String::isNotBlank))
+        val changed = dao.updateCharacterVoiceActor(animeId, characterId, value?.trim()?.takeIf(String::isNotBlank))
+        check(changed == 1) { "作品与角色的关联已变更，请重新选择" }
     }
 
     private suspend fun insertWorkLinks(characterId: Long, works: Collection<CharacterWorkLink>) {
@@ -570,19 +598,30 @@ class CharacterRepository(
             updatedAt = now,
             createdAt = group.createdAt ?: now,
         )
+        val selectedCharacters = characterIds.distinct()
+        val selectedWorks = animeIds.distinct()
+        require(selectedCharacters.chunked(400).all { dao.getCharactersByIds(it).size == it.size }) {
+            "部分角色已移除或合并，请重新打开角色组"
+        }
+        require(selectedWorks.chunked(400).all { dao.getAnimes(it).size == it.size }) {
+            "部分作品已移除，请重新打开角色组"
+        }
+        val existingRoles = if (normalized.id == 0L) emptyMap() else
+            dao.getCharacterGroupMembers(normalized.id).associate { it.character.id to it.roleName }
         val groupId = if (normalized.id == 0L) dao.insertCharacterGroup(normalized)
         else {
+            requireNotNull(dao.getCharacterGroup(normalized.id)) { "角色组已删除" }
             dao.updateCharacterGroup(normalized)
             normalized.id
         }
         dao.clearCharactersForGroup(groupId)
         dao.clearWorksForGroup(groupId)
-        characterIds.distinct().forEachIndexed { index, characterId ->
+        selectedCharacters.forEachIndexed { index, characterId ->
             dao.insertCharacterGroupCharacter(
-                CharacterGroupCharacterEntity(groupId, characterId, sortOrder = index),
+                CharacterGroupCharacterEntity(groupId, characterId, roleName = existingRoles[characterId], sortOrder = index),
             )
         }
-        animeIds.distinct().forEachIndexed { index, animeId ->
+        selectedWorks.forEachIndexed { index, animeId ->
             dao.insertCharacterGroupWork(
                 CharacterGroupWorkEntity(groupId, animeId, sortOrder = index),
             )

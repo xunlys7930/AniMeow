@@ -91,6 +91,18 @@ class CommunityFeedControllerTest {
         assertEquals("加载更多失败", state.value.message)
     }
 
+    @Test fun returningToLatestClearsOnlyFeedRestrictionsAndStaleCursors() {
+        val original = CommunityUiState(feedSort = "following", feedTag = "动画", feedFeaturedOnly = true,
+            feedFilterUnsupported = true, draftText = "保留草稿", commentDraft = "评论", nextOffset = 30)
+        val latest = original.latestFeed()
+        org.junit.Assert.assertEquals("newest", latest.feedSort)
+        org.junit.Assert.assertFalse(latest.feedFeaturedOnly || latest.feedFilterUnsupported)
+        org.junit.Assert.assertNull(latest.feedTag)
+        org.junit.Assert.assertNull(latest.nextOffset)
+        org.junit.Assert.assertEquals("保留草稿", latest.draftText)
+        org.junit.Assert.assertEquals("评论", latest.commentDraft)
+    }
+
     @Test fun legacyServersCannotShowAnUnfilteredFeedAsTheFollowingFeed() {
         state.value = state.value.copy(feedSort = "following")
         fetch = { page(listOf(3), offset = 20) }

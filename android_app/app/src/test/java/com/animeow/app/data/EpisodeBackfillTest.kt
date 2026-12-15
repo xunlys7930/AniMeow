@@ -1,6 +1,7 @@
 package com.animeow.app.data
 
 import android.app.Application
+import com.animeow.app.data.widget.widgetToken
 import androidx.room.Room
 import com.animeow.app.data.local.AniMeowDatabase
 import com.animeow.app.data.local.AnimeEntity
@@ -26,6 +27,41 @@ class EpisodeBackfillTest {
     }
 
     @After fun closeDatabase() = db.close()
+
+    @Test fun widgetRechecksIdentityAndStatusInTheWriteTransaction() = runBlocking {
+        val repo = LibraryRepository(db)
+        val dao = db.libraryDao()
+        val original = AnimeEntity(id = 7, title = "测试", status = "在看", totalEpisodes = 0)
+        dao.insertAnime(original)
+        val token = requireNotNull(original.widgetToken())
+        for (changed in listOf(original.copy(status = "弃坑"), original.copy(deletedAt = "now"),
+            original.copy(subjectType = "book"), original.copy(title = "另一个对象"), original.copy(totalEpisodes = 12, watchedEpisodes = 12))) {
+            dao.updateAnime(changed)
+            assertNull(repo.incrementProgress(7, expectedWidgetToken = token))
+        }
+        dao.updateAnime(original)
+        assertNotNull(repo.incrementProgress(7, expectedWidgetToken = token))
+        assertNull(repo.incrementProgress(7, expectedWidgetToken = token))
+        assertEquals(1, dao.getWatchRecords().size)
+    }
+
+    @Test fun staleUndoCannotEraseCorrectedDatesOrAReplayedProgressValue() = runBlocking {
+        val dao = db.libraryDao()
+        val repo = LibraryRepository(db)
+        val id = dao.insertAnime(AnimeEntity(title = "合成", status = "在看", totalEpisodes = 2))
+        val first = requireNotNull(repo.incrementProgress(id))
+        val record = dao.getWatchRecordsForAnime(id).single()
+        dao.updateWatchRecord(record.copy(recordDate = date.toString(), recordDateEditedAt = 100L))
+        assertFalse(repo.restoreProgress(first))
+        val final = requireNotNull(repo.incrementProgress(id, autoCompleteStatus = true))
+        val completed = requireNotNull(dao.getAnime(id))
+        dao.updateAnime(completed.copy(watchFinishDate = date.toString()))
+        assertFalse(repo.restoreProgress(final))
+        dao.updateAnime(completed.copy(updatedAt = requireNotNull(completed.updatedAt) + 1))
+        assertFalse(repo.restoreProgress(final))
+        assertEquals(2, dao.getWatchRecordsForAnime(id).size)
+        assertEquals(2, dao.getAnime(id)?.watchedEpisodes)
+    }
 
     @Test fun batchUpdatesProgressAndDatesAndCanBeUndone() = runBlocking {
         val dao = db.libraryDao()

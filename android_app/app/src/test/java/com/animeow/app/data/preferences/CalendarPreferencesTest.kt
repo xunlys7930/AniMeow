@@ -12,8 +12,21 @@ class CalendarPreferencesTest {
 
         assertEquals(CalendarMarkerStyle.DOTS, settings.markerStyle)
         assertEquals(CalendarContentDensity.COMPACT, settings.density)
-        assertFalse(settings.showCovers)
+        assertTrue(settings.showCovers)
+        assertFalse(settings.showDateCovers)
         assertTrue(CalendarModule.HISTORY in settings.hiddenModules)
+    }
+
+    @Test
+    fun calendarPresetsKeepBothCoverChoicesAndFilters() {
+        for (preset in CalendarPagePreset.entries) for (agenda in listOf(true, false)) for (dates in listOf(true, false)) {
+            val original = CalendarDisplaySettings(showCovers = agenda, showDateCovers = dates,
+                enabledEventTypes = DEFAULT_CALENDAR_EVENT_TYPES.take(1).toSet())
+            val result = calendarPresetSettings(preset, original)
+            assertEquals(agenda, result.showCovers)
+            assertEquals(dates, result.showDateCovers)
+            assertEquals(original.enabledEventTypes, result.enabledEventTypes)
+        }
     }
 
     @Test

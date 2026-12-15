@@ -3,11 +3,14 @@ package com.animeow.app.data.remote
 import android.content.Context
 import com.animeow.app.data.bangumi.EpisodeNumbering
 import com.animeow.app.data.bangumi.EpisodeNumberMetadata
+import com.animeow.app.data.local.SUBJECT_TYPE_LIVE_ACTION
 import com.animeow.app.data.local.normalizeSubjectType
 import com.animeow.app.data.preferences.BangumiApiMode
+import com.animeow.app.data.preferences.DEFAULT_BANGUMI_API_PROXY
 import com.animeow.app.data.preferences.DiscoveryNetworkSettings
 import com.animeow.app.data.preferences.DiscoveryPreferences
 import com.animeow.app.util.runCatchingCancellable
+import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -17,6 +20,7 @@ internal class BangumiService(
     private val client: JsonHttpClient = JsonHttpClient(),
     context: Context? = null,
     private val modeOverride: BangumiApiMode? = null,
+    private val officialBaseUrl: String = OFFICIAL_BASE_URL,
 ) {
     private val preferences = context?.applicationContext?.let(::DiscoveryPreferences)
 
@@ -26,7 +30,7 @@ internal class BangumiService(
         limit: Int = 24,
     ): List<RemoteAnime> {
         val normalizedSubjectType = normalizeSubjectType(subjectType)
-        val type = if (normalizedSubjectType == "book") 1 else 2
+        val type = bangumiSubjectType(normalizedSubjectType)
         val body = JSONObject()
             .put("keyword", query)
             .put("sort", "match")
@@ -50,7 +54,7 @@ internal class BangumiService(
     ): List<RemoteAnime> {
         val settings = networkSettings()
         val normalizedSubjectType = normalizeSubjectType(subjectType)
-        val type = if (normalizedSubjectType == "book") 1 else 2
+        val type = bangumiSubjectType(normalizedSubjectType)
         val sort = when (filters.sort) {
             DiscoverySort.SCORE -> "score"
             DiscoverySort.NEWEST -> "date"
@@ -70,9 +74,9 @@ internal class BangumiService(
     /** Search endpoint supports date/tag predicates before pagination; format remains a local predicate. */
     suspend fun discoverPaged(query: String?, subjectType: String, filters: DiscoveryFilters, page: Int, limit: Int = 24, forceServer: Boolean = false): RemoteFetchResult {
         val type = normalizeSubjectType(subjectType)
-        val size = limit.coerceIn(1, 50)
+        val size = limit.coerceIn(1, if (subjectType == SUBJECT_TYPE_LIVE_ACTION) 20 else 50)
         val safePage = page.coerceAtLeast(1)
-        val filter = JSONObject().put("type", JSONArray().put(if (type == "book") 1 else 2))
+        val filter = JSONObject().put("type", JSONArray().put(bangumiSubjectType(type)))
         if (query.isNullOrBlank()) when (filters.sort) {
             DiscoverySort.RANK -> filter.put("rank", JSONArray().put(">0"))
             DiscoverySort.SCORE, DiscoverySort.TRENDING -> filter.put("rating_count", JSONArray().put(">=100"))
@@ -111,12 +115,25 @@ internal class BangumiService(
                 "Bangumi ${if (filters.sort == DiscoverySort.RANK) "有效综合排名" else if (filters.sort == DiscoverySort.SCORE && query.isNullOrBlank()) "评分榜（至少 100 人评分）" else if (filters.sort == DiscoverySort.TRENDING && query.isNullOrBlank()) "趋势按来源热度（已放送、至少 100 人评分）" else "来源排序"}；格式、季度和最低评分进一步筛选当前批次${if (forceServer) "；经服务器缓存" else ""}")
     }
 
-    suspend fun seriesSubject(subjectId: Long, subjectType: String): RemoteAnime? {
+    suspend fun seriesSubject(subjectId: Long, subjectType: String? = null): RemoteAnime? {
         require(subjectId in 1..Int.MAX_VALUE.toLong()) { "请输入有效的 Bangumi 作品编号" }
-        val response = get(networkSettings(), "/v0/subjects/$subjectId")
+        return parseSeriesSubject(get(networkSettings(), "/v0/subjects/$subjectId"), subjectType)
+    }
+
+    internal fun parseSeriesSubject(response: String, expectedType: String?): RemoteAnime? {
         val row = JSONObject(response)
-        if (row.optInt("type") != if (subjectType == "book") 1 else 2) return null
-        return row.toRemoteAnime(subjectType)?.withNormalizedImageUrl()
+        val type = seriesSubjectTypes.firstOrNull { bangumiSubjectType(it) == row.optInt("type") } ?: return null
+        if (expectedType != null && expectedType != type) return null
+        return row.toRemoteAnime(type)?.withNormalizedImageUrl()
+    }
+
+    suspend fun searchSeriesWorks(query: String): List<SeriesSourceWork> {
+        val items = if (query.matches(Regex("[1-9][0-9]{0,9}"))) {
+            listOfNotNull(seriesSubject(query.toLong()))
+        } else {
+            seriesSubjectTypes.flatMap { search(query, it) }
+        }
+        return items.distinctBy { it.importId }.map { it.toSeriesSourceWork() }
     }
 
     suspend fun seriesRelations(subjectId: Long): List<SeriesSourceWork> {
@@ -127,7 +144,7 @@ internal class BangumiService(
 
     suspend fun relatedSubjects(subjectId: Long, subjectType: String): List<RemoteAnime> {
         require(subjectId > 0)
-        val expectedType = if (normalizeSubjectType(subjectType) == "book") 1 else 2
+        val expectedType = bangumiSubjectType(subjectType)
         val response = get(networkSettings(), "/v0/subjects/$subjectId/subjects")
         val rows = publicArray(response)
         return buildList {
@@ -143,7 +160,9 @@ internal class BangumiService(
         if (subjectId <= 0) return null
         val settings = networkSettings()
         val response = get(settings, "/v0/subjects/$subjectId")
-        return listOfNotNull(JSONObject(response).toRemoteAnime(normalizeSubjectType(subjectType))?.withNormalizedImageUrl()).withPublicCache(response).firstOrNull()
+        val row = JSONObject(response)
+        if (row.has("type") && row.optInt("type") != bangumiSubjectType(subjectType)) return null
+        return listOfNotNull(row.toRemoteAnime(normalizeSubjectType(subjectType))?.withNormalizedImageUrl()).withPublicCache(response).firstOrNull()
     }
 
     suspend fun searchCharacters(
@@ -197,60 +216,43 @@ internal class BangumiService(
         username: String,
         pageSize: Int = 50,
         maxItems: Int = 1_000,
+        subjectType: Int = 2,
     ): BangumiCollectionFetchResult {
         val cleanUsername = normalizeBangumiUsername(username)
         require(cleanUsername.isNotEmpty()) { "请输入 Bangumi 用户名或 UID" }
 
-        val safePageSize = pageSize.coerceIn(1, 50)
-        val safeMaxItems = maxItems.coerceIn(safePageSize, 1_000)
         val encodedUsername = URLEncoder.encode(cleanUsername, StandardCharsets.UTF_8.name())
             .replace("+", "%20")
-        val collected = linkedMapOf<Long, BangumiCollectionItem>()
-        var offset = 0
-        var reportedTotal = 0
-
-        while (collected.size < safeMaxItems) {
-            val settings = networkSettings()
-            val response = get(
-                settings,
+        return fetchCollectionPages(pageSize, maxItems, subjectType, includePrivate = false) { offset, limit ->
+            get(
+                networkSettings(),
                 "/v0/users/$encodedUsername/collections" +
-                    "?subject_type=2&limit=$safePageSize&offset=$offset",
+                    "?subject_type=$subjectType&limit=$limit&offset=$offset",
             )
-            val page = parseCollectionPage(response, fallbackLimit = safePageSize)
-            reportedTotal = maxOf(reportedTotal, page.total)
-            if (page.items.isEmpty()) break
-
-            page.items.map { it.copy(coverUrl = normalizeBangumiImageUrl(it.coverUrl)) }.forEach { item ->
-                if (collected.size < safeMaxItems) collected.putIfAbsent(item.subjectId, item)
-            }
-            if (collected.size >= reportedTotal || page.items.size < page.limit) break
-            offset += page.limit.coerceAtLeast(1)
         }
-
-        val items = collected.values.take(safeMaxItems)
-        return BangumiCollectionFetchResult(
-            items = items,
-            reportedTotal = maxOf(reportedTotal, items.size),
-            truncated = reportedTotal > items.size,
-        )
     }
 
     /**
-     * token 直连「我的收藏」（`/v0/users/-/collections`）。与 [fetchUserAnimeCollections]
-     * 同一解析与分页逻辑，但带 Authorization，可读取私密收藏。401 原样抛给上层做
-     * 「换新令牌重试一次 → 降级公开路径」处理。
+     * token 直连「我的收藏」（`/v0/users/{username}/collections`）。Bangumi GET 接口不解析 `-`，
+     * 因此必须传规范化用户名。401 原样抛给上层做「换新令牌重试一次 → 降级中转/公开路径」处理。
      */
     suspend fun fetchMyAnimeCollections(
         accessToken: String,
+        username: String,
         pageSize: Int = 50,
         maxItems: Int = 1_000,
+        subjectType: Int = 2,
     ): BangumiCollectionFetchResult {
         require(accessToken.isNotBlank()) { "Bangumi 授权已失效，请重新连接" }
-        return fetchCollectionPages(pageSize, maxItems) { offset, limit ->
+        val cleanUsername = normalizeBangumiUsername(username)
+        require(cleanUsername.isNotEmpty()) { "请输入 Bangumi 用户名或 UID" }
+        val encodedUsername = URLEncoder.encode(cleanUsername, StandardCharsets.UTF_8.name())
+            .replace("+", "%20")
+        return fetchCollectionPages(pageSize, maxItems, subjectType) { offset, limit ->
             getWithAuth(
                 networkSettings(),
-                "/v0/users/-/collections" +
-                    "?subject_type=2&limit=$limit&offset=$offset",
+                "/v0/users/$encodedUsername/collections" +
+                    "?subject_type=$subjectType&limit=$limit&offset=$offset",
                 accessToken,
             )
         }
@@ -263,32 +265,41 @@ internal class BangumiService(
     suspend fun fetchCollectionPages(
         pageSize: Int = 50,
         maxItems: Int = 1_000,
+        subjectType: Int? = null,
+        includePrivate: Boolean = true,
         pageLoader: suspend (offset: Int, limit: Int) -> String,
     ): BangumiCollectionFetchResult {
         val safePageSize = pageSize.coerceIn(1, 50)
-        val safeMaxItems = maxItems.coerceIn(safePageSize, 1_000)
+        val cap = maxItems.coerceIn(1, 1_000)
         val collected = linkedMapOf<Long, BangumiCollectionItem>()
         var offset = 0
         var reportedTotal = 0
+        var incomplete = false
 
-        while (collected.size < safeMaxItems) {
-            val response = pageLoader(offset, safePageSize)
-            val page = parseCollectionPage(response, fallbackLimit = safePageSize)
-            reportedTotal = maxOf(reportedTotal, page.total)
-            if (page.items.isEmpty()) break
-
-            page.items.map { it.copy(coverUrl = normalizeBangumiImageUrl(it.coverUrl)) }.forEach { item ->
-                if (collected.size < safeMaxItems) collected.putIfAbsent(item.subjectId, item)
+        // Bound work by remote rows, not unique IDs. A repeating page must terminate.
+        while (offset < cap) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val limit = minOf(safePageSize, cap - offset)
+            val page = parseCollectionPage(pageLoader(offset, limit), limit, subjectType, includePrivate)
+            if (page.offset != null && page.offset != offset) {
+                incomplete = true
+                break
             }
-            if (collected.size >= reportedTotal || page.items.size < page.limit) break
-            offset += page.limit.coerceAtLeast(1)
+            if (!page.totalKnown || (offset > 0 && reportedTotal != page.total)) incomplete = true
+            reportedTotal = maxOf(reportedTotal, page.total)
+            if (page.rawCount > limit || page.rawCount > page.limit || page.items.size != page.rawCount) incomplete = true
+            val before = collected.size
+            page.items.take(limit).forEach { item ->
+                if (collected.putIfAbsent(item.subjectId, item) != null) incomplete = true
+            }
+            offset += minOf(page.rawCount, limit)
+            if (offset > reportedTotal) incomplete = true
+            if (offset >= reportedTotal || page.rawCount == 0 || collected.size == before || !page.totalKnown) break
         }
-
-        val items = collected.values.take(safeMaxItems)
         return BangumiCollectionFetchResult(
-            items = items,
-            reportedTotal = maxOf(reportedTotal, items.size),
-            truncated = reportedTotal > items.size,
+            items = collected.values.toList(),
+            reportedTotal = maxOf(reportedTotal, collected.size),
+            truncated = incomplete || reportedTotal != collected.size,
         )
     }
 
@@ -373,7 +384,9 @@ internal class BangumiService(
         val data = JSONObject(json).optJSONArray("data") ?: JSONArray()
         return buildList {
             for (index in 0 until data.length()) {
-                data.optJSONObject(index)?.toRemoteAnime(subjectType)?.let(::add)
+                val row = data.optJSONObject(index) ?: continue
+                if (row.has("type") && row.optInt("type") != bangumiSubjectType(subjectType)) continue
+                row.toRemoteAnime(subjectType)?.let(::add)
             }
         }.withPublicCache(json)
     }
@@ -406,22 +419,33 @@ internal class BangumiService(
     internal fun parseCollectionPage(
         json: String,
         fallbackLimit: Int = 50,
+        expectedType: Int? = null,
+        includePrivate: Boolean = true,
     ): BangumiCollectionPage {
         val trimmed = json.trim()
         val rootObject = trimmed.takeIf { it.startsWith("{") }?.let(::JSONObject)
         val data = rootObject?.optJSONArray("data")
             ?: trimmed.takeIf { it.startsWith("[") }?.let(::JSONArray)
-            ?: JSONArray()
+            ?: throw IllegalArgumentException("收藏分页缺少数据，请重新预检")
         val items = buildList {
             for (index in 0 until data.length()) {
-                data.optJSONObject(index)?.toBangumiCollectionItem()?.let(::add)
+                val row = data.optJSONObject(index) ?: continue
+                if (!includePrivate && row.optString("private", "false").lowercase() !in listOf("false", "0")) continue
+                val subject = row.optJSONObject("subject")
+                val id = row.optLong("subject_id", -1)
+                if (id > 0 && subject != null && subject.optLong("id", id) != id) continue
+                if (expectedType != null && (row.optInt("subject_type", expectedType) != expectedType ||
+                        (subject != null && subject.optInt("type", expectedType) != expectedType))) continue
+                row.toBangumiCollectionItem(expectedType)?.let(::add)
             }
         }
-        val total = rootObject?.optInt("total", items.size)?.coerceAtLeast(items.size) ?: items.size
+        val total = rootObject?.optString("total")?.toIntOrNull()?.takeIf { it >= 0 }
         val limit = rootObject?.optInt("limit", fallbackLimit)
             ?.takeIf { it > 0 }
             ?: fallbackLimit.coerceAtLeast(1)
-        return BangumiCollectionPage(items = items, total = total, limit = limit)
+        val offset = if (rootObject != null && rootObject.has("offset"))
+            rootObject.optString("offset").toIntOrNull() ?: -1 else null
+        return BangumiCollectionPage(items, total ?: data.length(), limit, data.length(), offset, total != null)
     }
 
     private fun JSONObject.toRemoteAnime(subjectType: String): RemoteAnime? {
@@ -433,6 +457,11 @@ internal class BangumiService(
         val rating = optJSONObject("rating")
         val tagsJson = optJSONArray("tags")
         val tags = buildList {
+            if (subjectType == SUBJECT_TYPE_LIVE_ACTION) {
+                optJSONArray("meta_tags")?.let { meta ->
+                    for (i in 0 until meta.length()) meta.optString(i).takeIf(String::isNotBlank)?.let(::add)
+                }
+            }
             if (tagsJson != null) {
                 for (index in 0 until tagsJson.length()) {
                     tagsJson.optJSONObject(index)?.optString("name")
@@ -462,9 +491,9 @@ internal class BangumiService(
             episodes = episodeCount,
             airDate = optString("date").takeIf { it.isNotBlank() && it != "null" }
                 ?: optString("air_date").takeIf { it.isNotBlank() && it != "null" },
-            tags = tags.take(12),
+            tags = if (subjectType == SUBJECT_TYPE_LIVE_ACTION) tags.distinct().take(32) else tags.take(12),
             format = optString("platform").takeIf(String::isNotBlank),
-            subjectType = normalizeSubjectType(subjectType),
+            subjectType = if (optInt("type") == 6) SUBJECT_TYPE_LIVE_ACTION else normalizeSubjectType(subjectType),
             siteUrl = "https://bgm.tv/subject/$id",
             localizedTitles = buildMap {
                 original?.let { put(if (Regex("[\\u3040-\\u30ff]").containsMatchIn(it)) "ja" else "und", it) }
@@ -485,18 +514,29 @@ internal class BangumiService(
         )
     }
 
-    private fun JSONObject.toBangumiCollectionItem(): BangumiCollectionItem? {
+    private fun JSONObject.toBangumiCollectionItem(expectedType: Int?): BangumiCollectionItem? {
         val subject = optJSONObject("subject") ?: JSONObject()
         val subjectId = subject.optLong("id", -1).takeIf { it > 0 }
             ?: optLong("subject_id", -1).takeIf { it > 0 }
             ?: return null
-        val originalTitle = subject.optString("name").trim()
-        val localizedTitle = subject.optString("name_cn").trim()
+        fun text(key: String): String = if (subject.isNull(key)) "" else subject.optString(key).trim()
+        val originalTitle = text("name")
+        val localizedTitle = text("name_cn")
         val title = localizedTitle.ifEmpty { originalTitle }.ifEmpty { return null }
         val images = subject.optJSONObject("images")
         val rating = subject.optJSONObject("rating")
         val rawTags = optJSONArray("tags")
         val tags = buildList {
+            if (optInt("subject_type", subject.optInt("type", expectedType ?: 2)) == 6) {
+                for (key in listOf("meta_tags", "tags")) {
+                    val subjectTags = subject.optJSONArray(key) ?: continue
+                    for (index in 0 until subjectTags.length()) {
+                        val tag = subjectTags.opt(index)
+                        val name = if (tag is JSONObject) tag.optString("name") else tag as? String
+                        if (name?.trim() in setOf("特摄", "特撮", "特攝")) add("特摄")
+                    }
+                }
+            }
             if (rawTags != null) {
                 for (index in 0 until rawTags.length()) {
                     rawTags.optString(index).trim().takeIf(String::isNotEmpty)?.let(::add)
@@ -509,24 +549,26 @@ internal class BangumiService(
         return BangumiCollectionItem(
             subjectId = subjectId,
             collectionType = optInt("type", 1),
+            subjectType = if (optInt("subject_type", subject.optInt("type", expectedType ?: 2)) == 6) SUBJECT_TYPE_LIVE_ACTION else "anime",
             title = title,
             originalTitle = originalTitle.ifEmpty { title },
-            coverUrl = normalizeBangumiImageUrl(
-                images?.optString("large")?.takeIf(String::isNotBlank)
-                    ?: images?.optString("medium")?.takeIf(String::isNotBlank)
-                    ?: images?.optString("common")?.takeIf(String::isNotBlank),
-            ),
-            airDate = subject.optString("date").trim().takeIf(String::isNotEmpty),
+            coverUrl = listOf("large", "medium", "common", "small", "grid").firstNotNullOfOrNull { key ->
+                if (images == null || images.isNull(key)) null else normalizeBangumiImageUrl(images.optString(key))
+            },
+            airDate = text("date").takeIf(String::isNotEmpty),
             watchedEpisodes = optInt("ep_status", 0).coerceAtLeast(0),
             totalEpisodes = totalEpisodes,
-            subjectScore = rating?.optDouble("score", 0.0)?.takeIf { it > 0.0 },
+            subjectScore = subject.optDouble("score").takeIf { it > 0.0 && it <= 10.0 }
+                ?: rating?.optDouble("score")?.takeIf { it > 0.0 && it <= 10.0 },
+            subjectRatingCount = rating?.optInt("total", -1)?.takeIf { it >= 0 },
+            subjectRank = subject.optInt("rank").takeIf { it > 0 }
+                ?: rating?.optInt("rank")?.takeIf { it > 0 },
             userRate = optInt("rate", 0).takeIf { it > 0 },
             comment = optString("comment").trim().takeIf(String::isNotEmpty),
             tags = tags,
             updatedAt = optString("updated_at").trim().takeIf(String::isNotEmpty),
-            summary = subject.optString("short_summary").trim().takeIf(String::isNotEmpty)
-                ?: subject.optString("summary").trim().takeIf(String::isNotEmpty),
-            format = subject.optString("platform").trim().takeIf(String::isNotEmpty),
+            summary = text("summary").ifEmpty { text("short_summary") }.takeIf(String::isNotEmpty),
+            format = text("platform").takeIf(String::isNotEmpty),
         )
     }
 
@@ -614,10 +656,17 @@ internal class BangumiService(
         accessToken: String,
     ): String {
         val headers = mapOf("Authorization" to "Bearer $accessToken")
+        // 默认公开镜像对 /v0/users/{name}/collections 无密钥会剥离 Authorization 并返回不含私密收藏的 200，
+        // 必须仅直连官方，失败后交由上层走服务器中转。
+        val isDefaultPublicMirror = settings.bangumiApiProxyBase.trimEnd('/')
+            .equals(DEFAULT_BANGUMI_API_PROXY.trimEnd('/'), ignoreCase = true)
+        if (isDefaultPublicMirror) {
+            return client.get(officialBaseUrl.trimEnd('/') + path, headers)
+        }
         return executeByMode(
             settings = settings,
             label = path,
-            official = { client.get(OFFICIAL_BASE_URL + path, headers) },
+            official = { client.get(officialBaseUrl.trimEnd('/') + path, headers) },
             proxy = { client.get(settings.bangumiApiProxyBase.trimEnd('/') + path, headers) },
         )
     }
@@ -708,4 +757,15 @@ internal class BangumiService(
         const val OFFICIAL_BASE_URL = "https://api.bgm.tv"
         const val EPISODE_INDEX_MAX = 2_000
     }
+}
+
+private val seriesSubjectTypes = listOf("anime", "book", SUBJECT_TYPE_LIVE_ACTION)
+
+internal fun RemoteAnime.toSeriesSourceWork() =
+    SeriesSourceWork(importId, title, bangumiSubjectType(subjectType), "", cacheStale)
+
+private fun bangumiSubjectType(subjectType: String): Int = when (normalizeSubjectType(subjectType)) {
+    "book" -> 1
+    SUBJECT_TYPE_LIVE_ACTION -> 6
+    else -> 2
 }

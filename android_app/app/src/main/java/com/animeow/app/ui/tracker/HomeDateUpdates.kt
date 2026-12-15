@@ -1,13 +1,15 @@
 package com.animeow.app.ui.tracker
 
-import java.time.LocalDate
-import kotlinx.coroutines.delay
+import com.animeow.app.ui.calendar.LocalCalendarDay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 
-internal fun homeDateUpdates(refresh: Flow<Unit>, currentDate: () -> LocalDate = { LocalDate.now() }): Flow<LocalDate> =
-    merge(refresh, flow { while (true) { emit(Unit); delay(60_000) } })
-        .map { currentDate() }.distinctUntilChanged()
+// The clock flow emits at registration and on date, time or zone changes. A foreground
+// refresh covers transitions while the system had suspended the application.
+internal fun homeDateUpdates(
+    refresh: Flow<Unit>,
+    changes: Flow<LocalCalendarDay>,
+    read: () -> LocalCalendarDay = { LocalCalendarDay() },
+): Flow<LocalCalendarDay> = merge(changes, refresh.map { read() }).distinctUntilChanged()

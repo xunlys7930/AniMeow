@@ -15,6 +15,25 @@ import com.animeow.app.data.remote.RemoteAnime
 import com.animeow.app.data.remote.sourceRatingSnapshot
 import com.animeow.app.data.diagnostics.OperationLogService
 
+internal class MetadataSelectionChanged : IllegalStateException("作品已移除或本地资料已修改，请核对后重试")
+
+// A concurrent edit of e.g. the review or watched count is safe: we merge into
+// the latest row. Reject a stale match or an edit this write would replace.
+private fun AnimeEntity.conflictsWith(expected: AnimeEntity, next: AnimeEntity): Boolean {
+    fun changed(before: Any?, current: Any?, proposed: Any?) = before != current && current != proposed
+    return id != expected.id || title != expected.title || originalTitle != expected.originalTitle ||
+        subjectType != expected.subjectType || airDate != expected.airDate ||
+        externalSource != expected.externalSource || externalId != expected.externalId ||
+        changed(expected.coverUrl, coverUrl, next.coverUrl) ||
+        changed(expected.rating to expected.ratingGrade, rating to ratingGrade, next.rating to next.ratingGrade) ||
+        changed(expected.sourceRatingJson, sourceRatingJson, next.sourceRatingJson) ||
+        changed(expected.totalEpisodes, totalEpisodes, next.totalEpisodes) ||
+        changed(expected.studio, studio, next.studio) || changed(expected.synopsis, synopsis, next.synopsis) ||
+        changed(expected.externalUrl, externalUrl, next.externalUrl) ||
+        changed(expected.mergedSourcesJson, mergedSourcesJson, next.mergedSourcesJson) ||
+        changed(expected.mediaFormat, mediaFormat, next.mediaFormat)
+}
+
 internal class LibraryMetadataOperations(
     private val database: AniMeowDatabase,
     private val operationLog: OperationLogService?,
@@ -22,21 +41,37 @@ internal class LibraryMetadataOperations(
 ) {
     private val dao = database.libraryDao()
 
+    suspend fun snapshot(ids: List<Long>): Map<Long, AnimeEntity> = database.withTransaction {
+        val active = mutableMapOf<Long, AnimeEntity>()
+        for (chunk in ids.chunked(500)) {
+            for (anime in dao.getAnimes(chunk)) if (anime.deletedAt == null) active[anime.id] = anime
+        }
+        active
+    }
+
     suspend fun applyRemoteMetadata(
         animeId: Long,
         remote: RemoteAnime,
         fields: RemoteMetadataFields,
         overwriteExisting: Boolean,
         preservePersonalProgress: Boolean = false,
+        expected: AnimeEntity? = null,
     ): Boolean {
         if (!fields.hasSelection) return false
         runCatching { onPublicMetadata(remote) }
         return database.withTransaction {
-            val current = requireNotNull(dao.getAnime(animeId)?.takeIf { it.deletedAt == null }) { "作品已被移除，请重新选择" }
+            val active = dao.getAnime(animeId)?.takeIf { it.deletedAt == null }
+            if (expected != null && active == null) throw MetadataSelectionChanged()
+            val current = requireNotNull(active) { "作品已被移除，请重新选择" }
             val remoteOwner = if (fields.externalLink) dao.getAnimeByExternalIdIncludingDeleted(remote.importSource, remote.importId) else null
             val canSetRemoteIdentity = remoteOwner == null || remoteOwner.id == current.id
             val replaceRemoteIdentity = fields.externalLink && canSetRemoteIdentity &&
                 (overwriteExisting || !current.hasCompleteExternalIdentity())
+            val sameIdentity = current.externalSource == remote.importSource && current.externalId == remote.importId
+            // Batch writes respect the rating checkbox. An unchanged source alone must not
+            // mark tag-only requests as updated by refreshing the rating timestamp.
+            val refreshRating = fields.rating || (replaceRemoteIdentity && !sameIdentity) ||
+                (expected == null && sameIdentity)
             val remoteRating = remote.score
                 ?.let { score -> if (score <= 10.0) score * 10 else score }
                 ?.toInt()
@@ -48,8 +83,7 @@ internal class LibraryMetadataOperations(
                 overwriteExisting = overwriteExisting,
             )
             val next = current.copy(
-                sourceRatingJson = if (fields.rating || replaceRemoteIdentity ||
-                    (current.externalSource == remote.importSource && current.externalId == remote.importId)) remote.sourceRatingSnapshot() ?: current.sourceRatingJson else current.sourceRatingJson,
+                sourceRatingJson = if (refreshRating) remote.sourceRatingSnapshot() ?: current.sourceRatingJson else current.sourceRatingJson,
                 coverUrl = if (fields.cover && !com.animeow.app.data.media.isLocalCustomCoverUrl(current.coverUrl)) {
                     mergeRemoteText(current.coverUrl, remote.coverUrl, overwriteExisting)
                 } else {
@@ -79,10 +113,9 @@ internal class LibraryMetadataOperations(
                 } else {
                     current.externalId
                 },
-                externalUrl = if (replaceRemoteIdentity && (current.externalSource != remote.importSource || current.externalId != remote.importId)) {
+                externalUrl = if (replaceRemoteIdentity && !sameIdentity) {
                     remote.siteUrl
-                } else if (replaceRemoteIdentity ||
-                    (fields.externalLink && current.externalSource == remote.importSource && current.externalId == remote.importId)) {
+                } else if (fields.externalLink && sameIdentity) {
                     mergeRemoteText(current.externalUrl, remote.siteUrl, overwriteExisting)
                 } else {
                     current.externalUrl
@@ -103,6 +136,7 @@ internal class LibraryMetadataOperations(
                     current.mediaFormat
                 },
             ).withNormalizedSubjectType().let { if (preservePersonalProgress) it else normalizeCompletionProgress(it) }
+            if (expected != null && current.conflictsWith(expected, next)) throw MetadataSelectionChanged()
             if (next == current && !fields.tags) return@withTransaction false
             if (next != current) {
                 dao.updateAnime(next)
@@ -110,8 +144,9 @@ internal class LibraryMetadataOperations(
             // 标签同步：从云端匹配结果中同步标签到本地
             var tagsChanged = false
             if (fields.tags && remote.tags.isNotEmpty()) {
-                val existingTags = dao.getAllTags().associateBy { normalizeTagKey(it.name) }.toMutableMap()
-                val blockedKeys = dao.getAllTags().filter { it.blocked }.map { normalizeTagKey(it.name) }.toSet()
+                val tags = dao.getAllTags()
+                val existingTags = tags.associateBy { normalizeTagKey(it.name) }.toMutableMap()
+                val blockedKeys = tags.filter { it.blocked }.map { normalizeTagKey(it.name) }.toSet()
                 val remoteTagIds = remote.tags.mapNotNull { rawName ->
                     val name = simplifyTagName(rawName)
                     if (name.isEmpty()) return@mapNotNull null

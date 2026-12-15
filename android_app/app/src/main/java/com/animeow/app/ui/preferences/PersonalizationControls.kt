@@ -15,11 +15,15 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
@@ -27,18 +31,24 @@ import com.animeow.app.data.preferences.*
 import com.animeow.app.ui.theme.*
 
 @Composable
-internal fun AppearanceSuitePicker(settings: AppearanceSettings, onSelect: (AppearanceSuite) -> Unit, enabled: Boolean = true) {
-    Text("整套外观预设", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-    Text("先试试聚合与网格：圆润的悬浮导航配合完整动效。也可选择安静的清单方案，之后继续微调。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    AppearanceSuite.entries.chunked(2).forEach { pair ->
+internal fun AppearanceSuitePicker(settings: AppearanceSettings, tracker: TrackerSettings, onSelect: (AppearanceSuite) -> Unit, enabled: Boolean = true) {
+    Text("整套预览会重设收藏卡片的排版、分类样式和偏移，可撤销。保留字体、全局字号、对比度和动效。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val largeText = androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.3f
+    AppearanceSuite.entries.chunked(if (largeText) 1 else 2).forEach { pair ->
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             pair.forEach { suite ->
-                val preview = suite.apply(settings)
-                OutlinedCard(onClick = { onSelect(suite) }, enabled = enabled, modifier = Modifier.weight(1f)) {
+                val current = remember(settings, tracker) { ConfigurationBundle(settings, tracker) }
+                val bundle = remember(suite, current) { suite.preview(current) }
+                val preview = bundle.appearance
+                val selected = current == bundle
+                OutlinedCard(onClick = { onSelect(suite) }, enabled = enabled,
+                    border = androidx.compose.foundation.BorderStroke(if (selected) 2.dp else 1.dp,
+                        if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.weight(1f).semantics { this.selected = selected }) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        AppearanceSuiteMiniature(preview)
+                        AppearanceSuiteMiniature(preview, suite)
                         Text(suite.label, fontWeight = FontWeight.SemiBold)
-                        Text(suite.description, style = MaterialTheme.typography.labelSmall)
+                        Text(suite.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -47,36 +57,47 @@ internal fun AppearanceSuitePicker(settings: AppearanceSettings, onSelect: (Appe
 }
 
 @Composable
-private fun AppearanceSuiteMiniature(settings: AppearanceSettings) {
+private fun AppearanceSuiteMiniature(settings: AppearanceSettings, suite: AppearanceSuite) {
     val customBg = settings.backgroundColor?.let { Color(it.toInt()) }
     val dark = customBg?.let { it.red * 0.299f + it.green * 0.587f + it.blue * 0.114f < 0.5f } ?: (settings.themeMode == ThemeMode.DARK)
     val paper = customBg ?: if (dark) Color(0xFF182334) else Color(0xFFF5F4EF)
     val foreground = if (dark) Color.White else Color(0xFF31453F)
-    val palette = listOf(Color(settings.accentColor!!)) + settings.accentGradient.colors.map { Color(it) }
-    val brush = if (settings.accentGradient.mode == AccentMode.SOLID) SolidColor(palette.first()) else Brush.linearGradient(palette)
-    Box(Modifier.fillMaxWidth().height(78.dp).background(paper, MaterialTheme.shapes.medium).padding(8.dp)) {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                when (settings.homeLayout) {
-                    HomeLayout.BENTO -> {
-                        Box(Modifier.weight(1.4f).height(34.dp).background(brush, MaterialTheme.shapes.small))
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            repeat(2) { Box(Modifier.fillMaxWidth().height(15.dp).background(foreground.copy(alpha = 0.13f), MaterialTheme.shapes.small)) }
+    val accent = settings.accentColor?.let { Color(it) } ?: MaterialTheme.colorScheme.primary
+    val shape = androidx.compose.foundation.shape.RoundedCornerShape(4.dp)
+    val cover = Brush.linearGradient(listOf(accent, androidx.compose.ui.graphics.lerp(accent, foreground, 0.42f)))
+    Column(Modifier.fillMaxWidth().background(paper, MaterialTheme.shapes.medium).padding(9.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        if (suite == AppearanceSuite.QUIET || suite == AppearanceSuite.GLASS) {
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                repeat(settings.gridColumns) { index ->
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box(Modifier.fillMaxWidth().height(if (suite == AppearanceSuite.GLASS) 64.dp else 48.dp)
+                            .background(cover, shape).padding(4.dp)) {
+                            Box(Modifier.align(Alignment.TopEnd).size(9.dp, 5.dp).background(Color.Black.copy(alpha = 0.46f), shape))
+                            if (suite == AppearanceSuite.GLASS) Box(Modifier.align(Alignment.BottomStart)
+                                .fillMaxWidth(0.85f).height(4.dp).background(Color.White, shape))
+                        }
+                        if (suite == AppearanceSuite.QUIET) {
+                            Box(Modifier.fillMaxWidth(if (index == 0) 0.9f else 0.64f).height(4.dp).background(foreground.copy(alpha = 0.8f), shape))
+                            Box(Modifier.fillMaxWidth(0.4f).height(3.dp).background(accent, shape))
                         }
                     }
-                    HomeLayout.COMPACT_INDEX -> Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        repeat(3) { Box(Modifier.fillMaxWidth().height(8.dp).background(palette.first().copy(alpha = 0.24f), MaterialTheme.shapes.small)) }
-                    }
-                    else -> repeat(3) { Box(Modifier.weight(1f).height(34.dp).background(brush, MaterialTheme.shapes.small)) }
                 }
             }
-            Text(settings.accentGradient.mode.label, style = MaterialTheme.typography.labelSmall, color = foreground)
-        }
-        Row(Modifier.align(Alignment.BottomEnd).background(foreground.copy(alpha = 0.12f),
-            if (settings.activeNavigationBarStyle.isFloating) androidx.compose.foundation.shape.CircleShape else MaterialTheme.shapes.extraSmall)
-            .padding(horizontal = 8.dp, vertical = 5.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            repeat(3) { index -> Box(Modifier.size(if (index == 0) 8.dp else 5.dp)
-                .background(if (index == 0) palette.first() else foreground.copy(alpha = 0.35f), androidx.compose.foundation.shape.CircleShape)) }
+        } else {
+            val compact = suite == AppearanceSuite.BUNKOBON
+            repeat(if (compact) 3 else 2) { index ->
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(if (compact) 14.dp else 22.dp, if (compact) 18.dp else 29.dp).background(cover, shape))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box(Modifier.fillMaxWidth(if (index % 2 == 0) 0.95f else 0.7f).height(4.dp).background(foreground.copy(alpha = 0.76f), shape))
+                        Box(Modifier.fillMaxWidth(if (compact) 0.4f else 1f).height(3.dp).background(foreground.copy(alpha = 0.15f), shape)) {
+                            if (!compact) Box(Modifier.fillMaxWidth(if (index == 0) 0.7f else 0.38f).height(3.dp).background(accent, shape))
+                        }
+                    }
+                    Box(Modifier.size(10.dp).background(accent.copy(alpha = 0.6f), androidx.compose.foundation.shape.CircleShape))
+                }
+            }
         }
     }
 }
@@ -114,15 +135,17 @@ internal fun ChangedSettingsPanel(changes: List<AppearanceChange>, category: Str
 internal fun PageDensityControls(settings: AppearanceSettings, viewModel: CustomizationViewModel) {
     Text("各页独立密度", style = MaterialTheme.typography.titleSmall)
     DENSITY_PAGES.forEach { (page, label) ->
+        val ownDensity = page == "community" || page == "statistics"
+        val selected = if (ownDensity) settings.densityFor(page) else settings.pageDensities[page]
         Text(label, style = MaterialTheme.typography.labelLarge)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            FilterChip(settings.pageDensities[page] == null, { viewModel.setPageDensity(page, null) }, label = { Text("跟随默认") })
+            if (!ownDensity) FilterChip(selected == null, { viewModel.setPageDensity(page, null) }, label = { Text("跟随默认") })
             ContentDensity.entries.forEach { density ->
-                FilterChip(settings.pageDensities[page] == density, { viewModel.setPageDensity(page, density) }, label = { Text(density.displayName) },
+                FilterChip(selected == density, { viewModel.setPageDensity(page, density) }, label = { Text(density.displayName) },
                     modifier = Modifier.semantics { contentDescription = "$label · ${density.displayName}" })
             }
         }
-        val density = settings.pageDensities[page] ?: settings.contentDensity
+        val density = settings.densityFor(page)
         Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium) {
             Column(Modifier.fillMaxWidth().padding((12 * density.scale).dp), verticalArrangement = Arrangement.spacedBy((8 * density.scale).dp)) {
                 Text("$label · ${density.displayName}预览", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -138,7 +161,7 @@ internal fun PageDensityControls(settings: AppearanceSettings, viewModel: Custom
             }
         }
     }
-    Text("发现、日历、社区和统计也保留各自页面里的密度设置。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Text("发现调整结果间距，日历调整格高和日程间距，书源调整列表留白。社区和统计与各自页面共用同一档位。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable
@@ -166,24 +189,36 @@ internal fun SearchableSetting(
 ) {
     val requester = remember { BringIntoViewRequester() }
     val highlighted = key == focusedControl
-    LaunchedEffect(highlighted) {
+    val highlight = remember(key) { androidx.compose.animation.core.Animatable(if (highlighted) 1f else 0f) }
+    val fade = com.animeow.app.ui.components.motionAnimationSpec<Float>(240)
+    val accent = MaterialTheme.colorScheme.primaryContainer
+    LaunchedEffect(key, highlighted) {
         if (highlighted) {
+            highlight.snapTo(1f)
             // Wait for the existing section/page expansion before moving the target into view.
             delay(350)
             requester.bringIntoView()
             delay(2500)
             onHighlightFinished()
+        } else if (highlight.value > 0f) {
+            highlight.animateTo(0f, fade)
         }
     }
     Surface(
-        modifier = Modifier.fillMaxWidth().bringIntoViewRequester(requester).testTag("setting-control-$key"),
-        color = if (highlighted) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+        modifier = Modifier.fillMaxWidth().bringIntoViewRequester(requester).testTag("setting-control-$key")
+            .semantics {
+                if (highlighted) {
+                    liveRegion = LiveRegionMode.Polite
+                    stateDescription = "已定位到$title"
+                }
+            },
+        color = Color.Transparent,
         shape = MaterialTheme.shapes.medium,
     ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (highlighted) Text("请在下方操作 · $title", style = MaterialTheme.typography.labelLarge)
-            content()
-        }
+        // Removing a temporary heading used to move the slider under the user's finger.
+        Column(Modifier.drawBehind {
+            if (highlight.value > 0f) drawRect(accent, alpha = highlight.value)
+        }.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
     }
 }
 

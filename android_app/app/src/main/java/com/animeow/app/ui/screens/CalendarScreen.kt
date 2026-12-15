@@ -1,5 +1,6 @@
 package com.animeow.app.ui.screens
 
+import com.animeow.app.ui.theme.LocalContentDensity
 import com.animeow.app.ui.navigation.PageAction
 import com.animeow.app.ui.navigation.PageActionRequests
 import com.animeow.app.ui.navigation.HandlePageAction
@@ -14,10 +15,12 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,11 +39,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import com.animeow.app.ui.visual.LocalVisual
+import com.animeow.app.ui.visual.Part
+import com.animeow.app.ui.visual.VisualScroll
+import com.animeow.app.ui.visual.visual
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AssistChip
@@ -77,8 +81,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -92,7 +96,10 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import coil.compose.AsyncImage
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.semantics.contentDescription
+import com.animeow.app.ui.components.AniMeowCoverImage
 import com.animeow.app.data.local.isBookSubjectType
 import com.animeow.app.data.preferences.CalendarContentDensity
 import com.animeow.app.data.preferences.CalendarDisplaySettings
@@ -112,8 +119,14 @@ import com.animeow.app.ui.calendar.MissingDateItem
 import com.animeow.app.ui.calendar.MissingDateKind
 import com.animeow.app.ui.components.StableModalBottomSheet
 import com.animeow.app.ui.components.WatchDatePicker
-import com.animeow.app.ui.components.motionAnimateContentSize
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.unit.sp
+import com.animeow.app.ui.components.motionAnimationSpec
 import com.animeow.app.ui.components.motionFadeIn
+import com.animeow.app.ui.theme.LocalMotionLevel
+import com.animeow.app.ui.theme.MotionLevel
 import com.animeow.app.ui.components.motionFadeOut
 import com.animeow.app.ui.components.motionFadeThroughSpec
 import com.animeow.app.ui.theme.AppearanceSettings
@@ -136,9 +149,15 @@ fun CalendarScreen(
     onEditAnime: (Long) -> Unit = {},
     onCalendarLayoutPresetSelected: (CalendarLayoutPreset) -> Unit = {},
     initialWatchDate: LocalDate? = null,
+    initialEventId: String? = null,
+    onOpenWatchRecord: (CalendarEvent) -> Unit = {},
     viewModel: CalendarViewModel = viewModel(),
 ) {
+    val visual = LocalVisual.current
+    val settings = visual?.draft?.appearance ?: settings
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val clock = com.animeow.app.ui.calendar.rememberLocalCalendarDay()
+    LaunchedEffect(clock, viewModel) { viewModel.syncClock(clock) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -176,9 +195,10 @@ fun CalendarScreen(
             },
         )
     }
-    LaunchedEffect(initialWatchDate) {
-        initialWatchDate?.let(viewModel::selectDate)
+    LaunchedEffect(initialWatchDate, initialEventId) {
+        initialWatchDate?.let { viewModel.openWatchDate(it, initialEventId) }
     }
+    if (state.focusRequested) CalendarWatchFocus(state, viewModel::dismissWatchTarget)
     LaunchedEffect(state.repairState.message) {
         state.repairState.message?.let { message ->
             snackbarHostState.showSnackbar(message)
@@ -238,16 +258,16 @@ fun CalendarScreen(
             )
             AnimatedContent(
                 targetState = state.mode,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).visual(Part.CALENDAR_VIEW),
                 transitionSpec = {
                     motionFadeThroughSpec(settings.motionLevel, enterMillis = 220, exitMillis = 154)
                 },
                 label = "calendar_mode",
             ) { mode ->
                 when (mode) {
-                    CalendarMode.MONTH -> MonthContent(state, viewModel::selectDate, onAnimeClick, onDeleteRecord, onEditRecord)
-                    CalendarMode.WEEK -> WeekContent(state, viewModel::selectDate, onAnimeClick, onDeleteRecord, onEditRecord)
-                    CalendarMode.AGENDA -> AgendaContent(state, onAnimeClick, onDeleteRecord, onEditRecord)
+                    CalendarMode.MONTH -> MonthContent(state, viewModel::selectDate, onAnimeClick, onDeleteRecord, onEditRecord, onOpenWatchRecord)
+                    CalendarMode.WEEK -> WeekContent(state, viewModel::selectDate, onAnimeClick, onDeleteRecord, onEditRecord, onOpenWatchRecord)
+                    CalendarMode.AGENDA -> AgendaContent(state, onAnimeClick, onDeleteRecord, onEditRecord, onOpenWatchRecord)
                 }
             }
         }
@@ -318,7 +338,9 @@ fun CalendarScreen(
             onPresetSelected = viewModel::applyPreset,
             onMarkerSelected = viewModel::setMarkerStyle,
             onDensitySelected = viewModel::setDensity,
+            onVisualEdit = if (visual != null) ({ showCustomization = false; visual.open() }) else null,
             onShowCoversChanged = viewModel::setShowCovers,
+            onShowDateCoversChanged = viewModel::setShowDateCovers,
             onShowLegendChanged = viewModel::setShowLegend,
             onModuleVisibilityChanged = viewModel::setModuleVisible,
             onMoveModule = viewModel::moveModule,
@@ -377,6 +399,34 @@ private fun CalendarControls(
     }
 }
 
+// One animation per selector, not one coroutine per day. A new selection interrupts
+// the last animation. The first frame and system-disabled animations are fully painted.
+@Composable
+internal fun <T> rememberCalendarHighlight(selection: T): androidx.compose.runtime.State<Float> {
+    val motion = LocalMotionLevel.current
+    val spec = motionAnimationSpec<Float>(185)
+    var previous by remember(motion) { mutableStateOf(selection) }
+    val strength = remember(selection, motion) {
+        Animatable(when {
+            previous == selection || motion == MotionLevel.NONE -> 1f
+            motion == MotionLevel.FULL -> 0.28f
+            else -> 0.68f
+        })
+    }
+    LaunchedEffect(strength) {
+        previous = selection
+        if (strength.value < 1f) strength.animateTo(1f, spec)
+    }
+    return strength.asState()
+}
+
+@Composable
+private fun Modifier.calendarHighlight(selected: Boolean, strength: androidx.compose.runtime.State<Float>, idle: Color): Modifier {
+    if (!selected) return if (idle == Color.Transparent) this else background(idle)
+    val color = MaterialTheme.colorScheme.primaryContainer
+    return drawBehind { drawRect(color, alpha = strength.value) }
+}
+
 @Composable
 private fun CalendarActionRow(
     state: CalendarUiState,
@@ -399,6 +449,7 @@ private fun CalendarActionRow(
                 .padding(3.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            val highlight = rememberCalendarHighlight(state.mode)
             CalendarMode.entries.forEach { mode ->
                 val selected = state.mode == mode
                 Box(
@@ -406,7 +457,7 @@ private fun CalendarActionRow(
                         .weight(1f)
                         .heightIn(min = 40.dp)
                         .clip(MaterialTheme.shapes.medium)
-                        .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                        .calendarHighlight(selected, highlight, Color.Transparent)
                         .semantics { this.selected = selected }
                         .clickable(role = Role.Tab, onClick = { onModeSelected(mode) })
                         .padding(vertical = 6.dp),
@@ -492,11 +543,15 @@ private fun MonthContent(
     onAnimeClick: (Long) -> Unit,
     onDeleteRecord: (Long) -> Unit,
     onEditRecord: (CalendarEvent) -> Unit,
+    onOpenWatchRecord: (CalendarEvent) -> Unit = {},
 ) {
     val settings = state.displaySettings
+    val listState = rememberLazyListState()
+    VisualScroll(listState)
     LazyColumn(
-        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = maxOf(104.dp, LocalFloatingNavigationInset.current + 16.dp)),
-        verticalArrangement = Arrangement.spacedBy(densitySpacing(settings.density)),
+        state = listState,
+        contentPadding = PaddingValues(start = 12.dp * LocalContentDensity.current.scale, end = 12.dp * LocalContentDensity.current.scale, bottom = maxOf(104.dp, LocalFloatingNavigationInset.current + 16.dp)),
+        verticalArrangement = Arrangement.spacedBy(densitySpacing(settings.density) * LocalContentDensity.current.scale),
     ) {
         settings.moduleOrder.filterNot(settings.hiddenModules::contains).forEach { module ->
             when (module) {
@@ -514,7 +569,7 @@ private fun MonthContent(
                         item("calendar-schedule-empty") { EmptyModuleMessage("当天没有记录") }
                     } else {
                         items(state.selectedEvents, key = { "selected-${it.id}" }) { event ->
-                            CalendarEventCard(event, settings, onAnimeClick = onAnimeClick, onDeleteRecord = onDeleteRecord, onEditRecord = onEditRecord)
+                            CalendarEventCard(event, settings, onAnimeClick = onAnimeClick, onDeleteRecord = onDeleteRecord, onEditRecord = onEditRecord, onOpenWatchRecord = onOpenWatchRecord)
                         }
                     }
                 }
@@ -533,6 +588,7 @@ private fun MonthContent(
                                 onAnimeClick = onAnimeClick,
                                 onDeleteRecord = onDeleteRecord,
                                 onEditRecord = onEditRecord,
+                                onOpenWatchRecord = onOpenWatchRecord,
                             )
                         }
                     }
@@ -562,41 +618,80 @@ private fun CalendarMonthModule(state: CalendarUiState, onDateSelected: (LocalDa
 }
 
 @Composable
-private fun MonthGrid(state: CalendarUiState, onDateSelected: (LocalDate) -> Unit) {
-    val first = state.visibleMonth.atDay(1)
-    val leading = first.dayOfWeek.value - 1
-    val cells = buildList<LocalDate?> {
-        repeat(leading) { add(null) }
-        for (day in 1..state.visibleMonth.lengthOfMonth()) add(state.visibleMonth.atDay(day))
-        while (size % 7 != 0) add(null)
+internal fun MonthGrid(state: CalendarUiState, onDateSelected: (LocalDate) -> Unit) {
+    val month = state.visibleMonth
+    val weeks = remember(month) {
+        buildList<LocalDate?> {
+            repeat(month.atDay(1).dayOfWeek.value - 1) { add(null) }
+            for (day in 1..month.lengthOfMonth()) add(month.atDay(day))
+            while (size % 7 != 0) add(null)
+        }.chunked(7)
     }
-    val fontSizeFactor = LocalDensity.current.fontScale.coerceIn(1f, 1.75f)
-    val cellHeight = when (state.displaySettings.density) {
+    val highlight = rememberCalendarHighlight(state.selectedDate)
+    val marker = state.displaySettings.markerStyle
+    val minimum = (when (state.displaySettings.density) {
         CalendarContentDensity.COMPACT -> 48.dp
         CalendarContentDensity.COMFORTABLE -> 58.dp
         CalendarContentDensity.RELAXED -> 66.dp
-    } * fontSizeFactor
-    val rows = cells.size / 7
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(7),
-        modifier = Modifier.fillMaxWidth().height(cellHeight * rows),
-        userScrollEnabled = false,
-    ) {
-        items(cells) { date ->
-            if (date == null) {
-                Box(Modifier.height(cellHeight))
-            } else {
-                val events = state.eventsByDate[date].orEmpty()
-                CalendarDayCell(
-                    date = date,
-                    events = events,
-                    selected = date == state.selectedDate,
-                    markerStyle = state.displaySettings.markerStyle,
-                    height = cellHeight,
-                    onClick = { onDateSelected(date) },
-                )
+    } * LocalContentDensity.current.itemScale).coerceAtLeast(48.dp)
+    val dateLine = with(LocalDensity.current) { MaterialTheme.typography.bodyMedium.lineHeight.toDp() }
+    val markerHeight = when (marker) {
+        CalendarMarkerStyle.DOTS -> 5.dp
+        else -> with(LocalDensity.current) { MaterialTheme.typography.labelSmall.lineHeight.toDp() } + 4.dp
+    }
+    val minimumDayHeight = maxOf(minimum, dateLine + markerHeight + 12.dp)
+    val today = state.today
+    // The parent list scrolls. A second fixed-height viewport can clip the sixth week at fractional densities.
+    Column(Modifier.fillMaxWidth()) {
+        weeks.forEach { week ->
+            val showThumbnails = state.displaySettings.showDateCovers && week.any { day ->
+                day != null && state.eventsByDate[day].orEmpty().any { !it.coverUrl.isNullOrBlank() }
+            }
+            val dayHeight = minimumDayHeight + if (showThumbnails) 34.dp else 0.dp
+            Row(Modifier.fillMaxWidth()) {
+                week.forEach { date ->
+                    Box(Modifier.weight(1f)) {
+                        if (date != null) CalendarDayCell(
+                            date = date,
+                            events = state.eventsByDate[date].orEmpty(),
+                            selected = date == state.selectedDate,
+                            today = date == today,
+                            highlight = highlight,
+                            markerStyle = marker,
+                            height = dayHeight,
+                            showThumbnail = showThumbnails,
+                            onClick = { onDateSelected(date) },
+                        )
+                    }
+                }
             }
         }
+    }
+}
+
+private fun calendarCount(count: Int) = if (count > 99) "99+" else count.toString()
+
+@Composable
+private fun CalendarNumber(text: String, color: Color, date: Boolean = false, bold: Boolean = false) {
+    val style = if (date) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.labelSmall
+    BasicText(
+        text, maxLines = 1, softWrap = false,
+        style = style.copy(color = color, fontWeight = if (bold) FontWeight.Bold else style.fontWeight),
+        autoSize = TextAutoSize.StepBased(minFontSize = 8.sp, maxFontSize = style.fontSize),
+    )
+}
+
+@Composable
+private fun CalendarDateCover(events: List<CalendarEvent>) {
+    val event = events.firstOrNull { !it.coverUrl.isNullOrBlank() }
+    if (event == null) {
+        Spacer(Modifier.height(32.dp))
+    } else {
+        AniMeowCoverImage(
+            model = event.coverUrl, contentDescription = null, showPlaceholderLabel = false,
+            modifier = Modifier.size(25.dp, 32.dp).clip(RoundedCornerShape(5.dp))
+                .semantics { contentDescription = "日期封面 · ${event.title}" },
+        )
     }
 }
 
@@ -605,41 +700,43 @@ private fun CalendarDayCell(
     date: LocalDate,
     events: List<CalendarEvent>,
     selected: Boolean,
+    today: Boolean,
+    highlight: androidx.compose.runtime.State<Float>,
     markerStyle: CalendarMarkerStyle,
+    showThumbnail: Boolean,
     height: Dp,
     onClick: () -> Unit,
 ) {
     val primaryType = events.firstOrNull()?.type
     val background = when {
-        selected -> MaterialTheme.colorScheme.primaryContainer
         markerStyle == CalendarMarkerStyle.TINT && primaryType != null -> eventColor(primaryType).copy(alpha = 0.14f)
         else -> Color.Transparent
     }
     Column(
         modifier = Modifier
-            .height(height)
-            .padding(2.dp)
+            .fillMaxWidth().height(height)
+            .padding(1.dp)
             .clip(MaterialTheme.shapes.medium)
-            .background(background)
+            .calendarHighlight(selected, highlight, background)
             .semantics { this.selected = selected }
             .clickable(
                 role = Role.Button,
                 onClickLabel = "选择 $date，共 ${events.size} 个事件",
                 onClick = onClick,
             )
-            .padding(horizontal = 4.dp, vertical = 5.dp)
-            .motionAnimateContentSize(),
+            .padding(horizontal = 1.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text(
+        CalendarNumber(
             date.dayOfMonth.toString(),
-            fontWeight = if (date == LocalDate.now() || selected) FontWeight.Bold else FontWeight.Normal,
             color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+            date = true, bold = today || selected,
         )
+        if (showThumbnail) CalendarDateCover(events)
         when (markerStyle) {
             CalendarMarkerStyle.TINT -> if (events.isNotEmpty()) {
-                Text(events.size.toString(), style = MaterialTheme.typography.labelSmall, color = eventColor(primaryType!!))
+                CalendarNumber(calendarCount(events.size), MaterialTheme.colorScheme.onSurface)
             } else Unit
             CalendarMarkerStyle.DOTS -> Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 events.map(CalendarEvent::type).distinct().take(3).forEach { type ->
@@ -647,15 +744,13 @@ private fun CalendarDayCell(
                 }
             }
             CalendarMarkerStyle.COUNT -> if (events.isNotEmpty()) {
+                val tint = eventColor(primaryType!!)
                 Box(
-                    modifier = Modifier.size(19.dp).clip(CircleShape).background(eventColor(primaryType!!)),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 19.dp).clip(CircleShape)
+                        .background(tint).padding(horizontal = 2.dp, vertical = 1.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        events.size.coerceAtMost(99).toString(),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.surface,
-                    )
+                    CalendarNumber(calendarCount(events.size), if (tint.luminance() > 0.179f) Color.Black else Color.White)
                 }
             } else Unit
         }
@@ -669,13 +764,21 @@ internal fun WeekContent(
     onAnimeClick: (Long) -> Unit,
     onDeleteRecord: (Long) -> Unit,
     onEditRecord: (CalendarEvent) -> Unit,
+    onOpenWatchRecord: (CalendarEvent) -> Unit = {},
 ) {
     val start = state.selectedDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
     val days = (0L..6L).map(start::plusDays)
+    val showThumbnails = state.displaySettings.showDateCovers && days.any { date ->
+        state.eventsByDate[date].orEmpty().any { !it.coverUrl.isNullOrBlank() }
+    }
+    val highlight = rememberCalendarHighlight(state.selectedDate)
     val weekHasEvents = days.any { state.eventsByDate[it].orEmpty().isNotEmpty() }
+    val listState = rememberLazyListState()
+    VisualScroll(listState)
     LazyColumn(
-        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = maxOf(104.dp, LocalFloatingNavigationInset.current + 16.dp)),
-        verticalArrangement = Arrangement.spacedBy(densitySpacing(state.displaySettings.density)),
+        state = listState,
+        contentPadding = PaddingValues(start = 12.dp * LocalContentDensity.current.scale, end = 12.dp * LocalContentDensity.current.scale, bottom = maxOf(104.dp, LocalFloatingNavigationInset.current + 16.dp)),
+        verticalArrangement = Arrangement.spacedBy(densitySpacing(state.displaySettings.density) * LocalContentDensity.current.scale),
     ) {
         item {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -686,10 +789,7 @@ internal fun WeekContent(
                         modifier = Modifier
                             .weight(1f)
                             .clip(MaterialTheme.shapes.medium)
-                            .background(
-                                if (selected) MaterialTheme.colorScheme.primaryContainer
-                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-                            )
+                            .calendarHighlight(selected, highlight, MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f))
                             .semantics { this.selected = selected }
                             .clickable(
                                 role = Role.Button,
@@ -699,13 +799,14 @@ internal fun WeekContent(
                             .padding(vertical = 9.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Text(WEEKDAY_LABELS[date.dayOfWeek.value - 1], style = MaterialTheme.typography.labelSmall)
-                        Text(date.dayOfMonth.toString(), fontWeight = FontWeight.Bold)
+                        val ink = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                        CalendarNumber(WEEKDAY_LABELS[date.dayOfWeek.value - 1], ink)
+                        CalendarNumber(date.dayOfMonth.toString(), ink, date = true, bold = true)
+                        if (showThumbnails) CalendarDateCover(state.eventsByDate[date].orEmpty())
                         if (weekHasEvents) {
-                            Text(
-                                if (eventCount > 0) eventCount.toString() else "",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
+                            CalendarNumber(
+                                if (eventCount > 0) calendarCount(eventCount) else "",
+                                if (selected) ink else MaterialTheme.colorScheme.primary,
                             )
                         }
                     }
@@ -728,10 +829,17 @@ internal fun WeekContent(
                     onAnimeClick = onAnimeClick,
                     onDeleteRecord = onDeleteRecord,
                     onEditRecord = onEditRecord,
+                    onOpenWatchRecord = onOpenWatchRecord,
                 )
             }
         }
     }
+}
+
+// The agenda only shows days with events. Prefer the next date, or the last available one.
+internal fun calendarAgendaPosition(groups: Map<LocalDate, List<CalendarEvent>>, day: LocalDate): Int? {
+    val target = groups.keys.firstOrNull { it >= day } ?: groups.keys.lastOrNull() ?: return null
+    return groups.entries.takeWhile { it.key < target }.sumOf { 1 + it.value.size }
 }
 
 @Composable
@@ -740,17 +848,19 @@ private fun AgendaContent(
     onAnimeClick: (Long) -> Unit,
     onDeleteRecord: (Long) -> Unit,
     onEditRecord: (CalendarEvent) -> Unit,
+    onOpenWatchRecord: (CalendarEvent) -> Unit = {},
 ) {
-    val groups = state.monthEvents.groupBy(CalendarEvent::date).toSortedMap()
+    val groups = remember(state.index, state.visibleMonth) { state.index.agenda(state.visibleMonth) }
     val listState = rememberLazyListState()
-    val selectedIndex = groups.entries.takeWhile { it.key < state.selectedDate }.sumOf { 1 + it.value.size }
-    LaunchedEffect(state.selectedDate, selectedIndex, state.selectedDate in groups) {
-        if (state.selectedDate in groups) listState.scrollToItem(selectedIndex)
+    VisualScroll(listState)
+    val selectedIndex = calendarAgendaPosition(groups, state.selectedDate)
+    LaunchedEffect(state.selectedDate, selectedIndex) {
+        if (selectedIndex != null) listState.scrollToItem(selectedIndex)
     }
     LazyColumn(
         state = listState,
-        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = maxOf(104.dp, LocalFloatingNavigationInset.current + 16.dp)),
-        verticalArrangement = Arrangement.spacedBy(densitySpacing(state.displaySettings.density)),
+        contentPadding = PaddingValues(start = 12.dp * LocalContentDensity.current.scale, end = 12.dp * LocalContentDensity.current.scale, bottom = maxOf(104.dp, LocalFloatingNavigationInset.current + 16.dp)),
+        verticalArrangement = Arrangement.spacedBy(densitySpacing(state.displaySettings.density) * LocalContentDensity.current.scale),
     ) {
         if (groups.isEmpty()) {
             item { EmptyModuleMessage("本月没有日历事件") }
@@ -769,11 +879,40 @@ private fun AgendaContent(
                         onAnimeClick = onAnimeClick,
                         onDeleteRecord = onDeleteRecord,
                         onEditRecord = onEditRecord,
+                        onOpenWatchRecord = onOpenWatchRecord,
                     )
                 }
             }
         }
     }
+}
+
+@Composable
+internal fun CalendarWatchFocus(state: CalendarUiState, onDismiss: () -> Unit) {
+    val event = state.focusedRecord
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("定位到的观看记录") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (event == null) {
+                    Text("这条记录已移动或删除，请返回观看记录刷新。")
+                } else {
+                    Text(event.title, style = MaterialTheme.typography.titleMedium)
+                    Text(listOfNotNull(event.date.toString(), event.time).joinToString(" · "))
+                    val episode = if (event.watchRecordId != null && event.type == CalendarEventType.WATCH_FINISH)
+                        "第 ${event.watchEpisode} 集 · " else ""
+                    Text(episode + event.subtitle)
+                    if (event.type.storageKey !in state.displaySettings.enabledEventTypes ||
+                        (state.mode == CalendarMode.MONTH && CalendarModule.SCHEDULE in state.displaySettings.hiddenModules)) {
+                        Text("这条记录仅在这里临时显示，日历筛选和布局保持不变。",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("查看日历") } },
+    )
 }
 
 @Composable
@@ -784,6 +923,7 @@ private fun CalendarEventCard(
     onAnimeClick: (Long) -> Unit,
     onDeleteRecord: (Long) -> Unit,
     onEditRecord: (CalendarEvent) -> Unit,
+    onOpenWatchRecord: (CalendarEvent) -> Unit = {},
 ) {
     val density = settings.density
     val compact = density == CalendarContentDensity.COMPACT
@@ -800,11 +940,12 @@ private fun CalendarEventCard(
             horizontalArrangement = Arrangement.spacedBy((12 * density.spacingScale).dp),
         ) {
             if (settings.showCovers && !event.coverUrl.isNullOrBlank()) {
-                AsyncImage(
+                AniMeowCoverImage(
                     model = event.coverUrl,
-                    contentDescription = event.title,
-                    modifier = Modifier.size(coverWidth, coverHeight).clip(MaterialTheme.shapes.small),
-                    contentScale = ContentScale.Crop,
+                    contentDescription = null,
+                    modifier = Modifier.size(coverWidth, coverHeight).clip(MaterialTheme.shapes.small)
+                        .semantics { contentDescription = "日程封面 · ${event.title}" },
+                    showPlaceholderLabel = false,
                 )
             } else {
                 Box(
@@ -829,7 +970,7 @@ private fun CalendarEventCard(
                 )
             }
             Box(Modifier.size(8.dp).clip(CircleShape).background(eventColor(event.type)))
-            if (event.watchRecordId != null) {
+            if (event.watchRecordId != null || event.watchEpisode != null) {
                 Box {
                     IconButton(onClick = { showRecordMenu = true }) {
                         Icon(AppIcons.MoreVertical, contentDescription = "记录操作")
@@ -838,6 +979,15 @@ private fun CalendarEventCard(
                         expanded = showRecordMenu,
                         onDismissRequest = { showRecordMenu = false },
                     ) {
+                        if (event.watchEpisode != null) {
+                            DropdownMenuItem(
+                                text = { Text("查看本集记录") },
+                                onClick = {
+                                    showRecordMenu = false
+                                    onOpenWatchRecord(event)
+                                },
+                            )
+                        }
                         if (event.editableRecord != null) {
                             DropdownMenuItem(
                                 text = { Text("修改观看日期") },
@@ -847,7 +997,7 @@ private fun CalendarEventCard(
                                 },
                             )
                         }
-                        DropdownMenuItem(
+                        if (event.watchRecordId != null) DropdownMenuItem(
                             text = { Text("删除这条记录", color = MaterialTheme.colorScheme.error) },
                             leadingIcon = {
                                 Icon(
@@ -973,7 +1123,9 @@ private fun CalendarCustomizationSheet(
     onPresetSelected: (CalendarPagePreset) -> Unit,
     onMarkerSelected: (CalendarMarkerStyle) -> Unit,
     onDensitySelected: (CalendarContentDensity) -> Unit,
+    onVisualEdit: (() -> Unit)? = null,
     onShowCoversChanged: (Boolean) -> Unit,
+    onShowDateCoversChanged: (Boolean) -> Unit,
     onShowLegendChanged: (Boolean) -> Unit,
     onModuleVisibilityChanged: (CalendarModule, Boolean) -> Unit,
     onMoveModule: (CalendarModule, Int) -> Unit,
@@ -992,13 +1144,19 @@ private fun CalendarCustomizationSheet(
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("定制追随日历", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                        Text("定制日历", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                         Text("设置自动保存，只改变日历页面", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     IconButton(onClick = onReset) {
                         Icon(AppIcons.Refresh, contentDescription = "恢复日历默认设置")
                     }
+                    if (onVisualEdit != null) {
+                        TextButton(onClick = onVisualEdit) { Text("实景编辑") }
+                    }
                 }
+            }
+            item {
+                CalendarCoverControls(settings, onShowCoversChanged, onShowDateCoversChanged)
             }
             item {
                 CalendarSettingsSection("默认打开视图", AppIcons.Calendar) {
@@ -1073,7 +1231,6 @@ private fun CalendarCustomizationSheet(
             }
             item {
                 CalendarSettingsSection("内容显示", AppIcons.Image) {
-                    CalendarSwitchRow("显示作品封面", "关闭后日程更紧凑", settings.showCovers, onShowCoversChanged)
                     CalendarSwitchRow("显示事件颜色图例", "在日历上方解释各类颜色", settings.showLegend, onShowLegendChanged)
                 }
             }
@@ -1126,18 +1283,27 @@ private fun CalendarSettingsSection(
 }
 
 @Composable
+internal fun CalendarCoverControls(settings: CalendarDisplaySettings, onAgenda: (Boolean) -> Unit, onDates: (Boolean) -> Unit) {
+    CalendarSettingsSection("作品封面", AppIcons.Image) {
+        CalendarSwitchRow("显示日程封面", "日程、历史回顾、追番排期与补全日期", settings.showCovers, onAgenda)
+        CalendarSwitchRow("显示日期格封面", "月历和周历每天展示一张封面，保留事件标记", settings.showDateCovers, onDates)
+    }
+}
+
+@Composable
 private fun CalendarSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
 ) {
-    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(modifier = Modifier.weight(1f)) {
+    Row(modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
+        .toggleable(checked, role = Role.Switch, onValueChange = onCheckedChange), verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
             Text(title, fontWeight = FontWeight.Medium)
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 
@@ -1234,11 +1400,11 @@ private fun MissingDateCard(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (showCover && !item.anime.coverUrl.isNullOrBlank()) {
-                AsyncImage(
+                AniMeowCoverImage(
                     model = item.anime.coverUrl,
                     contentDescription = item.anime.title,
                     modifier = Modifier.size(44.dp, 62.dp).clip(MaterialTheme.shapes.small),
-                    contentScale = ContentScale.Crop,
+                    showPlaceholderLabel = false,
                 )
             }
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {

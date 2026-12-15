@@ -1,6 +1,8 @@
 package com.animeow.app.data.cloud
 
 import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
@@ -54,6 +56,7 @@ data class CloudSyncSettings(
     val bangumiShowHomeStatus: Boolean = true,
     /** Bangumi 直连最近一次失败的时间戳（毫秒），用于冷启动时优先走中转避免反复超时。 */
     val bangumiDirectFailedAtMs: Long? = null,
+    val backgroundAccountConfirmed: Boolean = false,
 )
 
 /**
@@ -70,8 +73,20 @@ data class CloudSyncConfiguration(
     val conflictPolicy: CloudConflictPolicy = CloudConflictPolicy.ASK,
 )
 
-class CloudSyncPreferences(context: Context) {
-    private val dataStore = context.applicationContext.cloudSyncDataStore
+class CloudSyncPreferences internal constructor(
+    private val dataStore: DataStore<Preferences>,
+    private val accountId: Long?,
+) {
+    constructor(context: Context) : this(context.applicationContext.cloudSyncDataStore, null)
+
+    internal fun forAccount(userId: Long): CloudSyncPreferences {
+        require(userId > 0)
+        return CloudSyncPreferences(dataStore, userId)
+    }
+
+    // Device options are shared. Never attribute an unowned pre-upgrade baseline
+    // to the next person who signs in, even when the backup IDs happen to match.
+    private val history = accountId?.let(::AccountKeys)
 
     val settings: Flow<CloudSyncSettings> = dataStore.data
         .catch { error ->
@@ -79,16 +94,17 @@ class CloudSyncPreferences(context: Context) {
         }
         .map { values ->
             CloudSyncSettings(
+                backgroundAccountConfirmed = accountId != null && values[Keys.BACKGROUND_ACCOUNT] == accountId,
                 autoSyncEnabled = values[Keys.AUTO_SYNC_ENABLED] ?: false,
                 intervalHours = normalizeInterval(values[Keys.INTERVAL_HOURS] ?: 24),
                 unmeteredOnly = values[Keys.UNMETERED_ONLY] ?: false,
                 conflictPolicy = CloudConflictPolicy.fromStorage(values[Keys.CONFLICT_POLICY]),
                 deviceId = values[Keys.DEVICE_ID].orEmpty(),
-                lastSyncedFingerprint = values[Keys.LAST_SYNCED_FINGERPRINT],
-                lastRemoteBackupId = values[Keys.LAST_REMOTE_BACKUP_ID],
-                lastSyncAt = values[Keys.LAST_SYNC_AT],
-                lastSyncMessage = values[Keys.LAST_SYNC_MESSAGE],
-                pendingConflictBackupId = values[Keys.PENDING_CONFLICT_BACKUP_ID],
+                lastSyncedFingerprint = history?.let { values[it.LAST_SYNCED_FINGERPRINT] },
+                lastRemoteBackupId = history?.let { values[it.LAST_REMOTE_BACKUP_ID] },
+                lastSyncAt = history?.let { values[it.LAST_SYNC_AT] },
+                lastSyncMessage = history?.let { values[it.LAST_SYNC_MESSAGE] },
+                pendingConflictBackupId = history?.let { values[it.PENDING_CONFLICT_BACKUP_ID] },
                 bangumiProgressSync = values[Keys.BANGUMI_PROGRESS_SYNC] ?: false,
                 bangumiRatingSync = values[Keys.BANGUMI_RATING_SYNC] ?: false,
                 bangumiSyncWifiOnly = values[Keys.BANGUMI_SYNC_WIFI_ONLY] ?: false,
@@ -171,42 +187,48 @@ class CloudSyncPreferences(context: Context) {
     }
 
     suspend fun markSynced(fingerprint: String, remoteBackupId: Long?, message: String, syncedAt: String) {
+        val keys = requireNotNull(history)
         dataStore.edit { values ->
-            values[Keys.LAST_SYNCED_FINGERPRINT] = fingerprint
-            remoteBackupId?.let { values[Keys.LAST_REMOTE_BACKUP_ID] = it }
-                ?: values.remove(Keys.LAST_REMOTE_BACKUP_ID)
-            values[Keys.LAST_SYNC_AT] = syncedAt
-            values[Keys.LAST_SYNC_MESSAGE] = message
-            values.remove(Keys.PENDING_CONFLICT_BACKUP_ID)
+            values[Keys.BACKGROUND_ACCOUNT] = requireNotNull(accountId)
+            values[keys.LAST_SYNCED_FINGERPRINT] = fingerprint
+            remoteBackupId?.let { values[keys.LAST_REMOTE_BACKUP_ID] = it }
+                ?: values.remove(keys.LAST_REMOTE_BACKUP_ID)
+            values[keys.LAST_SYNC_AT] = syncedAt
+            values[keys.LAST_SYNC_MESSAGE] = message
+            values.remove(keys.PENDING_CONFLICT_BACKUP_ID)
         }
     }
 
     suspend fun markConflict(remoteBackupId: Long, message: String, detectedAt: String) {
+        val keys = requireNotNull(history)
         dataStore.edit { values ->
-            values[Keys.PENDING_CONFLICT_BACKUP_ID] = remoteBackupId
-            values[Keys.LAST_SYNC_AT] = detectedAt
-            values[Keys.LAST_SYNC_MESSAGE] = message
+            values[keys.PENDING_CONFLICT_BACKUP_ID] = remoteBackupId
+            values[keys.LAST_SYNC_AT] = detectedAt
+            values[keys.LAST_SYNC_MESSAGE] = message
         }
     }
 
     suspend fun markResult(message: String, at: String) {
+        val keys = requireNotNull(history)
         dataStore.edit { values ->
-            values[Keys.LAST_SYNC_AT] = at
-            values[Keys.LAST_SYNC_MESSAGE] = message
+            values[keys.LAST_SYNC_AT] = at
+            values[keys.LAST_SYNC_MESSAGE] = message
         }
     }
 
     suspend fun clearPendingConflict() {
-        dataStore.edit { it.remove(Keys.PENDING_CONFLICT_BACKUP_ID) }
+        val keys = requireNotNull(history)
+        dataStore.edit { it.remove(keys.PENDING_CONFLICT_BACKUP_ID) }
     }
 
     suspend fun resetBaseline(message: String, at: String) {
+        val keys = requireNotNull(history)
         dataStore.edit { values ->
-            values.remove(Keys.LAST_SYNCED_FINGERPRINT)
-            values.remove(Keys.LAST_REMOTE_BACKUP_ID)
-            values.remove(Keys.PENDING_CONFLICT_BACKUP_ID)
-            values[Keys.LAST_SYNC_AT] = at
-            values[Keys.LAST_SYNC_MESSAGE] = message
+            values.remove(keys.LAST_SYNCED_FINGERPRINT)
+            values.remove(keys.LAST_REMOTE_BACKUP_ID)
+            values.remove(keys.PENDING_CONFLICT_BACKUP_ID)
+            values[keys.LAST_SYNC_AT] = at
+            values[keys.LAST_SYNC_MESSAGE] = message
         }
     }
 
@@ -216,17 +238,21 @@ class CloudSyncPreferences(context: Context) {
         }
     }
 
+    private class AccountKeys(id: Long) {
+        val LAST_SYNCED_FINGERPRINT = stringPreferencesKey("account_${id}_last_synced_fingerprint")
+        val LAST_REMOTE_BACKUP_ID = longPreferencesKey("account_${id}_last_remote_backup_id")
+        val LAST_SYNC_AT = stringPreferencesKey("account_${id}_last_sync_at")
+        val LAST_SYNC_MESSAGE = stringPreferencesKey("account_${id}_last_sync_message")
+        val PENDING_CONFLICT_BACKUP_ID = longPreferencesKey("account_${id}_pending_conflict_backup_id")
+    }
+
     private object Keys {
+        val BACKGROUND_ACCOUNT = longPreferencesKey("background_cloud_account")
         val AUTO_SYNC_ENABLED = booleanPreferencesKey("auto_sync_enabled")
         val INTERVAL_HOURS = intPreferencesKey("interval_hours")
         val UNMETERED_ONLY = booleanPreferencesKey("unmetered_only")
         val CONFLICT_POLICY = stringPreferencesKey("conflict_policy")
         val DEVICE_ID = stringPreferencesKey("device_id")
-        val LAST_SYNCED_FINGERPRINT = stringPreferencesKey("last_synced_fingerprint")
-        val LAST_REMOTE_BACKUP_ID = longPreferencesKey("last_remote_backup_id")
-        val LAST_SYNC_AT = stringPreferencesKey("last_sync_at")
-        val LAST_SYNC_MESSAGE = stringPreferencesKey("last_sync_message")
-        val PENDING_CONFLICT_BACKUP_ID = longPreferencesKey("pending_conflict_backup_id")
         val BANGUMI_PROGRESS_SYNC = booleanPreferencesKey("bangumi_progress_sync")
         val BANGUMI_RATING_SYNC = booleanPreferencesKey("bangumi_rating_sync")
         val BANGUMI_SYNC_WIFI_ONLY = booleanPreferencesKey("bangumi_sync_wifi_only")

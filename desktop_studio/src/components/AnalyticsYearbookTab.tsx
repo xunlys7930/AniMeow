@@ -23,6 +23,7 @@ import type {
 interface AnalyticsYearbookTabProps {
   items: CuratorItem[]
   mediaBaseUrl: string
+  watchRecordsRevision?: number
   onSelectWork: (kind: MediaCarrier, id: number) => void
   onDataChanged?: () => void | Promise<void>
 }
@@ -76,6 +77,7 @@ function heatCellLevel(seconds: number): number {
 export const AnalyticsYearbookTab = memo(function AnalyticsYearbookTab({
   items,
   mediaBaseUrl,
+  watchRecordsRevision,
   onSelectWork,
   onDataChanged
 }: AnalyticsYearbookTabProps) {
@@ -150,11 +152,29 @@ export const AnalyticsYearbookTab = memo(function AnalyticsYearbookTab({
     }
   }, [])
 
+  const [repeatIds,updateRepeatIds]=useState<number[]|null>(null)
+  useEffect(()=>{
+    let sequence=0
+    const refresh=()=>{
+      const ticket=++sequence
+      studioApi.listWatchRecords().then(rows=>{
+        if(sequence===ticket)updateRepeatIds(rows.filter(row=>row.id<0).map(row=>row.animeId))
+      }).catch(()=>{if(sequence===ticket)updateRepeatIds(null)})
+    }
+    refresh()
+    window.addEventListener('studio:rewatch',refresh)
+    return ()=>{sequence++;window.removeEventListener('studio:rewatch',refresh)}
+  },[watchRecordsRevision,items])
   const scopedItems = useMemo(
     () => (carrierFilter === 'all' ? items : items.filter((it) => it.kind === carrierFilter)),
     [items, carrierFilter]
   )
 
+  const consumption=useMemo(()=>{
+    const ids=new Set(scopedItems.filter(it=>it.kind==='anime'||it.kind==='live_action').map(it=>it.id))
+    const books=scopedItems.filter(it=>it.kind==='book')
+    return {repeat:repeatIds?.filter(id=>ids.has(id)).length??'—',volumes:books.reduce((n,it)=>n+(it.bookVolumes??0),0),chapters:books.reduce((n,it)=>n+(it.bookChapters??0),0)}
+  },[scopedItems,repeatIds])
   const itemMap = useMemo(() => {
     const map = new Map<string, CuratorItem>()
     for (const it of items) {
@@ -186,7 +206,7 @@ export const AnalyticsYearbookTab = memo(function AnalyticsYearbookTab({
       }
       if (it.kind === 'game') totalGameMinutes += it.progressPrimary
       else if (it.kind === 'audio') totalAudioMinutes += Math.floor(it.progressPrimary / 60)
-      else if (it.kind === 'anime') totalWatchedEpisodes += it.progressPrimary
+      else if (it.kind === 'anime'||it.kind === 'live_action') totalWatchedEpisodes += it.progressPrimary
     }
 
     const sessionSeconds = sessions.reduce((acc, s) => acc + Math.max(0, s.durationSeconds), 0)
@@ -928,6 +948,7 @@ export const AnalyticsYearbookTab = memo(function AnalyticsYearbookTab({
               [
                 ['all', '全载体'],
                 ['anime', '动画'],
+                ['live_action','真人影视'],
                 ['book', '书籍'],
                 ['game', '游戏'],
                 ['audio', '音声']
@@ -1026,10 +1047,10 @@ export const AnalyticsYearbookTab = memo(function AnalyticsYearbookTab({
             <div className="card-box yearbook-kpi-card" style={{ padding: 12, '--item-delay': '66ms' } as CSSProperties}>
               <div style={{ fontSize: '0.8846rem', color: 'var(--text-muted)' }}>累计消耗进度</div>
               <div className="mono" style={{ fontSize: '1.3846rem', fontWeight: 700, marginTop: 6 }}>
-                {metrics.totalWatchedEpisodes} 集 · {Math.round(metrics.totalGameMinutes / 60)}h 游戏
+                首刷 {metrics.totalWatchedEpisodes} 集 · {Math.round(metrics.totalGameMinutes / 60)}h 游戏
               </div>
               <div style={{ fontSize: '0.8846rem', color: 'var(--text-secondary)', marginTop: 4 }}>
-                音声 {metrics.totalAudioMinutes}m · 伴侣计时 {formatDurationMinutes(metrics.sessionSeconds)}
+                重看 {consumption.repeat} 集 · 书籍 {consumption.volumes} 卷 / {consumption.chapters} 章<br/>音声 {metrics.totalAudioMinutes}m · 伴侣计时 {formatDurationMinutes(metrics.sessionSeconds)}
               </div>
             </div>
           </section>
@@ -1320,10 +1341,11 @@ export const AnalyticsYearbookTab = memo(function AnalyticsYearbookTab({
           </section>
 
           {/* 2.5 个人追番足迹日历（单集观看日期查看、改期与按日期补录） */}
-          {(carrierFilter === 'all' || carrierFilter === 'anime') && (
-            <WatchFootprintCalendar
-              items={items}
+          {(carrierFilter === 'all' || carrierFilter === 'anime'||carrierFilter === 'live_action') && (
+            <WatchFootprintCalendar key={carrierFilter}
+              items={scopedItems}
               mediaBaseUrl={mediaBaseUrl}
+              watchRecordsRevision={watchRecordsRevision}
               onSelectWork={onSelectWork}
               onDataChanged={onDataChanged}
             />

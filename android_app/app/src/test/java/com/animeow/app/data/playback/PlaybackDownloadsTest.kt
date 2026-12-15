@@ -25,6 +25,18 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
+// A process-wide Media3 store retains its Application and storage path across
+// Robolectric sandboxes. Release the manager before closing either cache.
+internal fun releaseTestDownloads(store: PlaybackDownloads) {
+    fun field(name: String) = PlaybackDownloads::class.java.getDeclaredField(name)
+        .apply { isAccessible = true }.get(store)
+    store.manager.release()
+    store.cache.release()
+    (field("buffer") as androidx.media3.datasource.cache.SimpleCache).release()
+    (field("executor") as java.util.concurrent.ExecutorService).shutdownNow()
+    (field("database") as androidx.media3.database.StandaloneDatabaseProvider).close()
+}
+
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, application = Application::class, sdk = [36])
 class PlaybackDownloadsTest {
@@ -49,12 +61,6 @@ class PlaybackDownloadsTest {
         }
         fun create(): PlaybackDownloads = PlaybackDownloads::class.java.getDeclaredConstructor(Context::class.java).apply { isAccessible = true }.newInstance(context)
         var store = create()
-        fun close() {
-            store.manager.release(); store.cache.release()
-            PlaybackDownloads::class.java.getDeclaredField("buffer").apply { isAccessible = true }.get(store).let { (it as androidx.media3.datasource.cache.SimpleCache).release() }
-            PlaybackDownloads::class.java.getDeclaredField("executor").apply { isAccessible = true }.get(store).let { (it as java.util.concurrent.ExecutorService).shutdownNow() }
-            PlaybackDownloads::class.java.getDeclaredField("database").apply { isAccessible = true }.get(store).let { (it as androidx.media3.database.StandaloneDatabaseProvider).close() }
-        }
         val base = "http://127.0.0.1:${server.localPort}"
         val info = PlaybackDownloadInfo(7, "stable-work-key", "合成测试", "source", PlaybackWork("work", "季度", ""), PlaybackEpisode("1", "第 1 集", 1), "line", "线路 1", mapOf("Referer" to "https://example.test/"))
         try {
@@ -84,7 +90,7 @@ class PlaybackDownloadsTest {
             waitUntil { runBlocking { store.find("live")?.state == Download.STATE_FAILED } && store.failure("live").contains("暂不支持") }
             store.manager.removeDownload("live")
             waitUntil { runBlocking { store.find("live") == null } }
-            close()
+            releaseTestDownloads(store)
             server.close(); worker.join(2000)
             store = create()
             waitUntil { store.manager.isInitialized }
@@ -103,8 +109,14 @@ class PlaybackDownloadsTest {
             store.manager.removeDownload("mp4")
             waitUntil { runBlocking { store.find("mp4") == null } }
             assertArrayEquals(segment, read(store.playbackFactory(emptyMap(), true, "hls"), "$base/segment.ts"))
+            val uri = android.net.Uri.parse("$base/segment.ts")
+            assertTrue(store.coversSegment("hls", uri, 0, -1))
+            assertFalse(store.coversSegment("hls", uri, 0, segment.size.toLong() + 1))
+            store.cache.removeResource("hls:$uri")
+            assertFalse(store.coversSegment("hls", uri, 0, -1))
+            assertEquals(before, count.get())
         } finally {
-            server.close(); worker.join(2000); close()
+            server.close(); worker.join(2000); releaseTestDownloads(store)
         }
     }
     @Test fun downloadIdentitySeparatesWorksSourcesAndEpisodesAndAssociationPreservesSpecials() {
@@ -112,7 +124,7 @@ class PlaybackDownloadsTest {
         assertNotEquals(playbackDownloadId("a", "s", "w", "1"), playbackDownloadId("a", "s", "w", "2"))
         val context = RuntimeEnvironment.getApplication()
         val store = PlaybackAssociations(context)
-        val association = PlaybackAssociation("giri", PlaybackWork("3", "标题", "https://ani.girigirilove.com/cover.webp"), "second",
+        val association = PlaybackAssociation("source-a", PlaybackWork("3", "标题", "https://source-a.example/cover.webp"), "second",
             listOf(PlaybackLine("second", "线路", listOf(PlaybackEpisode("sp", "SP01", null), PlaybackEpisode("1", "第 1 集", 1)))))
         store.save("key", association)
         assertEquals(association, PlaybackAssociations(context).read("key"))

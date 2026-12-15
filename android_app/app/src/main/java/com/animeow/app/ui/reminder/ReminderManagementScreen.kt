@@ -70,13 +70,10 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.animeow.app.data.local.AnimeEntity
 import com.animeow.app.data.reminder.AnimeReminderNotifier
-import com.animeow.app.data.reminder.nextReminderDelay
 import com.animeow.app.util.runCatchingCancellable
 import com.animeow.app.ui.components.motionFadeIn
 import com.animeow.app.ui.components.motionFadeOut
 import java.time.LocalDate
-import java.time.LocalDateTime
-import java.time.LocalTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -305,7 +302,9 @@ fun ReminderManagementScreen(
                     ReminderAnimeCard(
                         anime = anime,
                         paused = reminderSettings.paused,
-                        leadMinutes = reminderSettings.leadMinutes,
+                        due = viewModel.pendingOccurrence(anime, reminderSettings.leadMinutes),
+                        notificationsGranted = notificationsGranted,
+                        autoStop = reminderSettings.autoStopWhenCompleted,
                         limit = viewModel.getReminderLimit(anime.id),
                         onEdit = { onEditReminder(anime.id) },
                         onCancel = { cancelTarget = anime },
@@ -493,7 +492,9 @@ private fun ReminderInfoPill(icon: com.animeow.app.ui.icons.IconGlyph, text: Str
 internal fun ReminderAnimeCard(
     anime: AnimeEntity,
     paused: Boolean,
-    leadMinutes: Int,
+    due: Long?,
+    notificationsGranted: Boolean,
+    autoStop: Boolean,
     limit: Pair<Int?, String?> = Pair(null, null),
     onEdit: () -> Unit,
     onCancel: () -> Unit,
@@ -544,7 +545,9 @@ internal fun ReminderAnimeCard(
                     "${weekdayLabel(anime.reminderDay)} ${anime.reminderTime.orEmpty()}$limitSuffix",
                     color = MaterialTheme.colorScheme.primary,
                 )
-                (if (paused) "提醒已暂停" else nextOccurrenceLabel(anime, leadMinutes))?.let {
+                reminderPlanLabel(paused, limit.first == 0 || isReminderDateExpired(limit.second) ||
+                    (autoStop && anime.status.trim() in com.animeow.app.data.REMINDER_STOP_STATUSES),
+                    notificationsGranted, due).let {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(AppIcons.Clock, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(4.dp))
@@ -598,12 +601,16 @@ private fun isReminderDateExpired(untilDate: String?): Boolean {
     return date.isBefore(LocalDate.now())
 }
 
-private fun nextOccurrenceLabel(anime: AnimeEntity, leadMinutes: Int): String? {
-    val day = anime.reminderDay ?: return null
-    val time = anime.reminderTime?.let { runCatching { LocalTime.parse(it) }.getOrNull() } ?: return null
-    val now = LocalDateTime.now(ZoneId.systemDefault())
-    val next = now.plus(nextReminderDelay(day, time, now, leadMinutes))
-    return "下次 ${next.format(DateTimeFormatter.ofPattern("MM-dd E HH:mm", Locale.CHINA))}"
+internal fun reminderPlanLabel(
+    paused: Boolean, stopped: Boolean, notificationsGranted: Boolean, due: Long?, now: Long = System.currentTimeMillis(),
+): String = when {
+    paused -> "提醒已暂停"
+    stopped -> "已停止提醒"
+    !notificationsGranted -> "已配置，系统通知关闭。可在日历查看排期"
+    due == null -> "已配置，尚无匹配计划，请重新同步提醒"
+    due <= now -> "计划时间已到，等待系统处理"
+    else -> "下次计划 " + java.time.Instant.ofEpochMilli(due).atZone(ZoneId.systemDefault())
+        .format(DateTimeFormatter.ofPattern("MM-dd E HH:mm", Locale.CHINA))
 }
 
 @Composable

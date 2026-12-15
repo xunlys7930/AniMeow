@@ -44,6 +44,9 @@ internal class BangumiSyncRunner(private val application: AniMeowApplication) {
         if (rows.isEmpty()) return null
 
         val pusher = RowPusher(settings.bangumiDirectFailedAtMs)
+        suspend fun discard(row: BangumiPendingSyncEntity) {
+            dao.deleteBangumiPendingSyncIfPayload(row.animeId, row.kind, row.payloadJson, row.subjectId, row.createdAt)
+        }
         var uploaded = 0
         var dropped = 0
         val droppedItems = mutableListOf<String>()
@@ -57,20 +60,29 @@ internal class BangumiSyncRunner(private val application: AniMeowApplication) {
                 val subjectId = anime?.let { bangumiSubjectIdOf(it) }
                 if (anime == null || subjectId == null) {
                     // 作品已删除或不再关联 Bangumi：只撤回未上报的本地意图，Bangumi 侧保持原样
-                    animeRows.forEach { dao.deleteBangumiPendingSync(animeId, it.kind) }
+                    animeRows.forEach { discard(it) }
                     return@forEach
                 }
                 val (activeRows, gated) = animeRows.partition { row ->
                     if (row.kind == BangumiSyncKind.RATING) settings.bangumiRatingSync else settings.bangumiProgressSync
                 }
                 // 开关已关闭的类别撤回本地意图：开关重开只上报之后的新变更
-                gated.forEach { dao.deleteBangumiPendingSync(animeId, it.kind) }
+                gated.forEach { discard(it) }
                 // 单集接口要求条目已在收藏中：先写收藏状态，再写单集与评分
                 val active = activeRows.sortedBy { if (it.kind == BangumiSyncKind.STATUS) 0 else 1 }
                 for (row in active) {
-                    val failure = pusher.push(subjectId, row)
+                    if (dao.getBangumiPendingSync(animeId, row.kind) != row) continue
+                    if (!row.matchesBinding(dao.getAnime(animeId))) {
+                        discard(row)
+                        dropped++
+                        if (droppedItems.size < BangumiSyncReport.MAX_DROPPED_ITEMS) {
+                            droppedItems += "《${anime.title}》${kindLabel(row.kind)}：绑定或类型已变化，未上报"
+                        }
+                        continue
+                    }
+                    val failure = pusher.push(row.subjectId, row)
                     if (failure == null) {
-                        dao.deleteBangumiPendingSyncIfPayload(animeId, row.kind, row.payloadJson)
+                        discard(row)
                         uploaded += 1
                         continue
                     }
@@ -84,7 +96,7 @@ internal class BangumiSyncRunner(private val application: AniMeowApplication) {
                         application.operationLog.recordError(failure, "Bangumi 同步")
                     }
                     if (classified.kind == BangumiSyncFailureKind.PERMANENT) {
-                        dao.deleteBangumiPendingSyncIfPayload(animeId, row.kind, row.payloadJson)
+                        discard(row)
                         dropped += 1
                         if (droppedItems.size < BangumiSyncReport.MAX_DROPPED_ITEMS) {
                             droppedItems += "《${anime.title}》${kindLabel(row.kind)}：${classified.reason}"
@@ -92,7 +104,7 @@ internal class BangumiSyncRunner(private val application: AniMeowApplication) {
                         continue
                     }
                     // 保留：attempts 只作诊断计数，不再据此丢弃改动
-                    dao.setBangumiPendingSyncAttempts(animeId, row.kind, row.attempts + 1)
+                    dao.setBangumiPendingSyncAttempts(animeId, row.kind, row.attempts + 1, row.payloadJson, row.subjectId, row.createdAt)
                     lastReason = classified.reason
                     retryable = retryable || classified.retryable
                     if (classified.stopsRun) {

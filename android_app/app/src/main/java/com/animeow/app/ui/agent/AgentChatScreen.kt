@@ -441,12 +441,13 @@ private fun AgentChatContent(
         )
     }
 
-    if (showMemorySkillSheet) {
+    val memoryOwner = state.activeCustomPersona?.id?.takeIf { isPureRoleplay }
+    if (showMemorySkillSheet) androidx.compose.runtime.key(memoryOwner) {
         AgentMemorySkillSheet(
-            memories = state.memories,
+            memories = state.memories.filter { it.personaId == memoryOwner },
             customSkills = state.customSkills,
             onGenerateTasteDraft = configViewModel::generateLocalTasteDraft,
-            onSaveMemory = { id, tier, cat, content -> configViewModel.saveMemory(id, tier, cat, content) },
+            onSaveMemory = { id, tier, cat, content -> configViewModel.saveMemory(id, tier, cat, content, memoryOwner) },
             onToggleMemoryTier = configViewModel::toggleMemoryTier,
             onDeleteMemory = configViewModel::deleteMemory,
             onInsertSlashCommand = { prefix -> viewModel.updateInputDraft(prefix + input) },
@@ -469,7 +470,7 @@ private fun AgentChatContent(
     }
 
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = agentPageColors().background,
         snackbarHost = { SnackbarHost(snackbarHost) },
         contentWindowInsets = if (isMainTab) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
         topBar = {

@@ -1,7 +1,7 @@
 {
   "name": "animeow-desktop-studio",
   "private": true,
-  "version": "2.3.24",
+  "version": "2.4.0",
   "description": "追番喵桌面工坊 (AniMeow Studio) - Rust + Tauri 2",
   "type": "module",
   "scripts": {
@@ -10,6 +10,7 @@
     "test": "vitest run",
     "build": "tsc --noEmit && vite build",
     "build:exe": "tauri build --no-bundle",
+    "postbuild:exe": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ensure_studio_integrity.ps1",
     "build:nsis": "tauri build --bundles nsis",
     "tauri": "tauri"
   },

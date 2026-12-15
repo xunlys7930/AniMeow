@@ -147,6 +147,10 @@ internal fun AgentProposalCard(
                             }
                         }
 
+                        val hiddenSelected = items.drop(visibleCount).count { it.index in selectedIndices }
+                        if (hiddenSelected > 0) {
+                            Text("确认时也会写入折叠的 $hiddenSelected 项，可展开核对或取消全选。", style = MaterialTheme.typography.bodySmall)
+                        }
                         items.take(visibleCount).forEach { item ->
                             val checked = item.index in selectedIndices
                             val toggle: (Boolean) -> Unit = { next ->

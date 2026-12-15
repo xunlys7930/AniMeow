@@ -1,9 +1,13 @@
 package com.animeow.app.ui.anime
 
+import com.animeow.app.data.local.supportsPlayback
+
 import com.animeow.app.data.remote.publicRating
 import com.animeow.app.data.remote.bangumiSubjectId
 
+import com.animeow.app.ui.components.displayStatus
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.runtime.DisposableEffect
 
 import com.animeow.app.ui.icons.AppIcons
 
@@ -15,15 +19,15 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -44,6 +48,12 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.animeow.app.ui.visual.LocalVisual
+import com.animeow.app.ui.visual.Part
+import com.animeow.app.ui.visual.VisualScroll
+import com.animeow.app.ui.visual.visual
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
@@ -54,6 +64,8 @@ import androidx.compose.material3.BottomAppBar
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -172,9 +184,17 @@ fun AnimeDetailScreen(
     onOpenLegadoSync: (() -> Unit)? = null,
     onOpenNovelia: ((String) -> Unit)? = null,
     onOpenWatchDate: ((java.time.LocalDate) -> Unit)? = null,
+    onManageStatuses: (() -> Unit)? = null,
+    onRecords: (() -> Unit)? = null,
     onAskAgent: (String, Long) -> Unit = { _, _ -> },
     viewModel: AnimeDetailViewModel = viewModel(),
 ) {
+    val visual = LocalVisual.current
+    val settings = visual?.draft?.appearance ?: settings
+    val contextForTracker = androidx.compose.ui.platform.LocalContext.current
+    val trackerPrefs = remember(contextForTracker) { com.animeow.app.data.preferences.TrackerPreferences(contextForTracker) }
+    val persistedTracker by trackerPrefs.settings.collectAsStateWithLifecycle(initialValue = com.animeow.app.data.preferences.TrackerSettings())
+    val trackerSettings = visual?.draft?.tracker ?: persistedTracker
     val detailState by viewModel.detailState.collectAsStateWithLifecycle()
     val anime = (detailState as? AnimeDetailState.Loaded)?.anime
     if (anime == null) {
@@ -188,6 +208,7 @@ fun AnimeDetailScreen(
     }?.second
     val allTags by viewModel.allTags.collectAsStateWithLifecycle()
     val tagIds by viewModel.tagIds.collectAsStateWithLifecycle()
+    val readingLabels by viewModel.readingLabels.collectAsStateWithLifecycle()
     val statuses by viewModel.statuses.collectAsStateWithLifecycle()
     val characters by viewModel.characters.collectAsStateWithLifecycle()
     val allCharacters by viewModel.allCharacters.collectAsStateWithLifecycle()
@@ -211,24 +232,10 @@ fun AnimeDetailScreen(
 
     val currentAnime = anime
     val sections = remember(
-        settings.detailModuleOrder,
-        settings.hiddenDetailModules,
-        tagIds,
-        currentAnime.review,
-        currentAnime.synopsis,
-        currentAnime.reminderDay,
-        currentAnime.reminderTime,
-        series,
+        settings.detailModuleOrder, settings.hiddenDetailModules, tagIds.isNotEmpty(), series != null,
+        currentAnime.synopsis, currentAnime.reminderDay, currentAnime.reminderTime,
     ) {
-        settings.detailModuleOrder.filterNot { section ->
-            section in settings.hiddenDetailModules ||
-                (section == DetailModule.TAGS && tagIds.isEmpty()) ||
-                (section == DetailModule.SYNOPSIS && currentAnime.synopsis.isNullOrBlank()) ||
-                (section == DetailModule.REMINDER &&
-                    (currentAnime.reminderDay == null || currentAnime.reminderTime.isNullOrBlank())) ||
-                (section == DetailModule.SERIES && series == null) ||
-                (section == DetailModule.REVIEW && false)
-        }
+        settings.visibleDetailModules(currentAnime, hasTags = tagIds.isNotEmpty(), hasSeries = series != null)
     }
     fun checkIn() {
         coroutineScope.launch {
@@ -240,12 +247,14 @@ fun AnimeDetailScreen(
                 snackbarHostState.showSnackbar("已经达到总集数")
             } else {
                 val result = snackbarHostState.showSnackbar(
-                    message = numbering?.numberForWatchedCount(change.current)?.let { "已记录第 $it 集（本季第 ${change.current} 集）" }
-                        ?: "已记录第 ${change.current} 集",
+                    message = "《${currentAnime.title}》${change.previous} → ${change.current} 集" +
+                        numbering?.numberForWatchedCount(change.current)?.let { "（连续第 $it 集）" }.orEmpty(),
                     actionLabel = "撤销",
                     withDismissAction = true,
                 )
-                if (result == SnackbarResult.ActionPerformed) viewModel.restoreProgress(change)
+                if (result == SnackbarResult.ActionPerformed && !viewModel.restoreProgress(change)) {
+                    snackbarHostState.showSnackbar("记录已变化，未覆盖后续修改")
+                }
             }
         }
     }
@@ -277,7 +286,7 @@ fun AnimeDetailScreen(
                         }
                     },
                     actions = {
-                        if (normalizeSubjectType(currentAnime.subjectType) == "anime") {
+                        if (currentAnime.subjectType.supportsPlayback()) {
                             val context = androidx.compose.ui.platform.LocalContext.current
                             AnimatedVisibility(
                                 visible = showTopBarHeader,
@@ -290,6 +299,9 @@ fun AnimeDetailScreen(
                                     Icon(AppIcons.Play, contentDescription = "观看")
                                 }
                             }
+                        }
+                        if (normalizeSubjectType(currentAnime.subjectType) == "anime") {
+                            val context = androidx.compose.ui.platform.LocalContext.current
                             IconButton(
                                 onClick = { context.startActivity(com.animeow.app.ui.playback.WatchDiscussionActivity.library(context, currentAnime.id)) },
                             ) {
@@ -328,7 +340,25 @@ fun AnimeDetailScreen(
             },
         ) { padding ->
             Box(Modifier.fillMaxSize()) {
-                CompositionLocalProvider(LocalDetailCardStyle provides settings.detailCardStyle, LocalEpisodeNumbering provides numbering) {
+                val detailStyles = remember(trackerSettings.visualStyles) {
+                    com.animeow.app.data.preferences.CardStyles.decode(trackerSettings.visualStyles)
+                }
+                val detailPositions = remember(trackerSettings.visualOffsets) {
+                    com.animeow.app.ui.visual.Positions("detail", trackerSettings.visualOffsets)
+                }
+                CompositionLocalProvider(
+                    com.animeow.app.ui.components.LocalReadingLabels provides readingLabels,
+                    LocalDetailCardStyle provides settings.detailCardStyle,
+                    LocalDetailLayout provides settings.detailLayout,
+                    LocalDetailProgressMode provides settings.detailProgressMode,
+                    LocalDetailVisualTrackerSettings provides trackerSettings,
+                    LocalWorkRecords provides onRecords,
+                    LocalEpisodeNumbering provides numbering,
+                    com.animeow.app.ui.visual.LocalFieldStyles provides detailStyles,
+                    com.animeow.app.ui.visual.LocalPositions provides detailPositions,
+                    com.animeow.app.ui.visual.LocalCardSubject provides "detail",
+                    com.animeow.app.ui.visual.LocalVisualItemKey provides "anime:${currentAnime.id}",
+                ) {
                     DetailModulesLayout(
                         modifier = Modifier.fillMaxSize().padding(padding),
                         layout = settings.detailLayout,
@@ -356,6 +386,7 @@ fun AnimeDetailScreen(
                         linkedCrossMedia = linkedCrossMedia,
                         onOpenLegadoSync = onOpenLegadoSync,
                         onOpenNovelia = onOpenNovelia,
+                        onAdjustModules = { showModuleSheet = true },
                     )
                 }
                 SnackbarHost(
@@ -456,10 +487,12 @@ fun AnimeDetailScreen(
             onOrderChanged = onDetailModuleOrderChanged,
             onHiddenChanged = onHiddenDetailModulesChanged,
             onCardStyleChanged = onDetailCardStyleSelected,
+            onVisualEdit = if (visual != null) ({ showModuleSheet = false; visual.open() }) else null,
             onDismissRequest = { showModuleSheet = false },
         )
     }
     if (showStatusSheet) {
+        val labels = if (currentAnime.subjectType == "book") readingLabels else emptyMap()
         StableModalBottomSheet(onDismissRequest = { showStatusSheet = false }, sheetGesturesEnabled = false) {
             Column(
                 modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp),
@@ -468,7 +501,7 @@ fun AnimeDetailScreen(
                 Text("修改观看状态", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 if (statuses.isEmpty()) TextButton(onClick = { showStatusSheet = false; onEdit(currentAnime.id) }) { Text("状态菜单已隐藏，前往编辑页") }
                 Text(
-                    "当前：${currentAnime.status}",
+                    "当前：${labels[currentAnime.status] ?: currentAnime.status}",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 LazyColumn(
@@ -477,7 +510,7 @@ fun AnimeDetailScreen(
                 ) {
                     items(statuses, key = { it.id }) { status ->
                         ListItem(
-                            headlineContent = { Text(status.name) },
+                            headlineContent = { Text(labels[status.name] ?: status.name) },
                             supportingContent = if (status.name == currentAnime.status) {
                                 { Text("当前状态") }
                             } else {
@@ -497,10 +530,13 @@ fun AnimeDetailScreen(
                                 showStatusSheet = false
                                 coroutineScope.launch {
                                     viewModel.setStatus(status.name)
-                                    snackbarHostState.showSnackbar("状态已更新：${status.name}")
+                                    snackbarHostState.showSnackbar("状态已更新：${labels[status.name] ?: status.name}")
                                 }
                             },
                         )
+                    }
+                    if (onManageStatuses != null) item {
+                        TextButton(onClick = { showStatusSheet = false; onManageStatuses() }) { Text("管理或新增状态") }
                     }
                 }
             }
@@ -517,6 +553,9 @@ fun AnimeDetailScreen(
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                 )
+                if (onRecords != null && !currentAnime.subjectType.isBookSubjectType()) {
+                    TextButton(onClick = { showMoreSheet = false; onRecords() }) { Text("观看记录") }
+                }
                 com.animeow.app.ui.overlay.ProgressOverlayEntry(currentAnime.id) { showMoreSheet = false }
                 if (normalizeSubjectType(currentAnime.subjectType) == "anime") {
                     val watchContext = androidx.compose.ui.platform.LocalContext.current
@@ -769,6 +808,18 @@ internal fun DetailSurface(
     }
 }
 
+internal fun AppearanceSettings.visibleDetailModules(
+    anime: AnimeEntity,
+    hasTags: Boolean,
+    hasSeries: Boolean,
+): List<DetailModule> = detailModuleOrder.filterNot { section ->
+    section in hiddenDetailModules ||
+        (section == DetailModule.TAGS && !hasTags) ||
+        (section == DetailModule.SYNOPSIS && anime.synopsis.isNullOrBlank()) ||
+        (section == DetailModule.REMINDER && (anime.reminderDay == null || anime.reminderTime.isNullOrBlank())) ||
+        (section == DetailModule.SERIES && !hasSeries)
+}
+
 @Composable
 internal fun DetailModulesLayout(
     modifier: Modifier,
@@ -797,19 +848,71 @@ internal fun DetailModulesLayout(
     linkedCrossMedia: List<com.animeow.app.data.local.SeriesLinkedCrossMediaEntry> = emptyList(),
     onOpenLegadoSync: (() -> Unit)? = null,
     onOpenNovelia: ((String) -> Unit)? = null,
+    onAdjustModules: (() -> Unit)? = null,
 ) {
-    val density = LocalContentDensity.current
-    val densityScale = density.scale
+    if (sections.isEmpty()) {
+        Column(
+            modifier.testTag("detail-modules").verticalScroll(rememberScrollState()).padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+        ) {
+            Text(if (onAdjustModules == null) "当前示例没有可显示的模块" else "当前作品没有可显示的模块",
+                textAlign = TextAlign.Center, style = MaterialTheme.typography.titleMedium)
+            if (onAdjustModules != null) {
+                Button(onClick = onAdjustModules) { Text("调整模块") }
+            }
+        }
+        return
+    }
+    val densityScale = LocalContentDensity.current.scale
     if (layout == DetailLayout.DASHBOARD) {
       BoxWithConstraints(modifier) {
-        val columns = if (maxWidth >= 340.dp && LocalDensity.current.fontScale <= 1.2f) 2 else 1
+        // Only adjacent, visible modules may share a row. Never move a module to fill a gap.
+        val progress = sections.indexOf(DetailModule.PROGRESS)
+        val dates = sections.indexOf(DetailModule.WATCH_DATES)
+        val paired = progress >= 0 && dates >= 0 && kotlin.math.abs(progress - dates) == 1
+        // A settings preview can change its virtual density while its pixel bounds stay fixed.
+        val density = LocalDensity.current
+        val availableWidth = with(density) { constraints.maxWidth.toDp() }
+        val columns = if (paired && availableWidth >= 340.dp && density.fontScale <= 1.2f) 2 else 1
+        val gridState = rememberLazyGridState()
+        VisualScroll(gridState)
+        val visualForScroll = LocalVisual.current
+        DisposableEffect(visualForScroll, sections, gridState) {
+            val callback: suspend (Part) -> Boolean = { part ->
+                val targetIndex = when (part) {
+                    Part.DETAIL_HEADER, Part.DETAIL_TITLE, Part.DETAIL_COVER, Part.DETAIL_STATUS ->
+                        sections.indexOf(DetailModule.HEADER)
+                    Part.DETAIL_PROGRESS, Part.DETAIL_PROGRESS_TEXT, Part.DETAIL_PROGRESS_BAR ->
+                        sections.indexOf(DetailModule.PROGRESS)
+                    Part.DETAIL_MODULES ->
+                        sections.indexOfFirst { it != DetailModule.HEADER && it != DetailModule.PROGRESS }
+                    else -> -1
+                }
+                if (targetIndex >= 0) {
+                    gridState.animateScrollToItem(targetIndex)
+                    true
+                } else {
+                    false
+                }
+            }
+            if (visualForScroll != null) {
+                visualForScroll.onScrollToPart = callback
+            }
+            onDispose {
+                if (visualForScroll?.onScrollToPart === callback) {
+                    visualForScroll.onScrollToPart = null
+                }
+            }
+        }
         LazyVerticalGrid(
+            state = gridState,
             columns = GridCells.Fixed(columns),
             modifier = Modifier.fillMaxSize().testTag("detail-modules"),
             contentPadding = PaddingValues(
                 start = (16 * densityScale).dp,
                 end = (16 * densityScale).dp,
-                bottom = 32.dp,
+                bottom = 32.dp + com.animeow.app.ui.visual.LocalVisualExtraBottomPadding.current,
             ),
             horizontalArrangement = Arrangement.spacedBy((12 * densityScale).dp),
             verticalArrangement = Arrangement.spacedBy((12 * densityScale).dp),
@@ -818,10 +921,16 @@ internal fun DetailModulesLayout(
                 items = sections,
                 key = DetailModule::storageKey,
                 span = { module ->
-                    if (module in DASHBOARD_FULL_WIDTH_MODULES) GridItemSpan(maxLineSpan) else GridItemSpan(1)
+                    if (module == DetailModule.PROGRESS || module == DetailModule.WATCH_DATES) GridItemSpan(1)
+                    else GridItemSpan(maxLineSpan)
                 },
             ) { module ->
-              Box(Modifier.testTag("detail-module-${module.storageKey}")) {
+              val part = when (module) {
+                  DetailModule.HEADER -> Part.DETAIL_HEADER
+                  DetailModule.PROGRESS -> Part.DETAIL_PROGRESS
+                  else -> Part.DETAIL_MODULES
+              }
+              DetailModuleLongPressHost(anime.id, module, part) {
                 DetailModuleContent(
                     module,
                     layout,
@@ -862,17 +971,53 @@ internal fun DetailModulesLayout(
     }
     val spacing = baseSpacing * densityScale
     val horizontalPadding = (if (layout == DetailLayout.MAGAZINE) 10 else 16) * densityScale
+    val listState = rememberLazyListState()
+    VisualScroll(listState)
+    val visualForScroll = LocalVisual.current
+    DisposableEffect(visualForScroll, sections, listState) {
+        val callback: suspend (Part) -> Boolean = { part ->
+            val targetIndex = when (part) {
+                Part.DETAIL_HEADER, Part.DETAIL_TITLE, Part.DETAIL_COVER, Part.DETAIL_STATUS ->
+                    sections.indexOf(DetailModule.HEADER)
+                Part.DETAIL_PROGRESS, Part.DETAIL_PROGRESS_TEXT, Part.DETAIL_PROGRESS_BAR ->
+                    sections.indexOf(DetailModule.PROGRESS)
+                Part.DETAIL_MODULES ->
+                    sections.indexOfFirst { it != DetailModule.HEADER && it != DetailModule.PROGRESS }
+                else -> -1
+            }
+            if (targetIndex >= 0) {
+                listState.animateScrollToItem(targetIndex)
+                true
+            } else {
+                false
+            }
+        }
+        if (visualForScroll != null) {
+            visualForScroll.onScrollToPart = callback
+        }
+        onDispose {
+            if (visualForScroll?.onScrollToPart === callback) {
+                visualForScroll.onScrollToPart = null
+            }
+        }
+    }
     LazyColumn(
+        state = listState,
         modifier = modifier.testTag("detail-modules"),
         contentPadding = PaddingValues(
             start = horizontalPadding.dp,
             end = horizontalPadding.dp,
-            bottom = 32.dp,
+            bottom = 32.dp + com.animeow.app.ui.visual.LocalVisualExtraBottomPadding.current,
         ),
         verticalArrangement = Arrangement.spacedBy(spacing),
     ) {
         items(sections, key = DetailModule::storageKey) { module ->
-          Box(Modifier.testTag("detail-module-${module.storageKey}")) {
+          val part = when (module) {
+              DetailModule.HEADER -> Part.DETAIL_HEADER
+              DetailModule.PROGRESS -> Part.DETAIL_PROGRESS
+              else -> Part.DETAIL_MODULES
+          }
+          DetailModuleLongPressHost(anime.id, module, part) {
             DetailModuleContent(
                 module,
                 layout,
@@ -901,6 +1046,78 @@ internal fun DetailModulesLayout(
                 onOpenNovelia,
             )
           }
+        }
+    }
+}
+
+@Composable
+private fun DetailModuleLongPressHost(
+    animeId: Long,
+    module: DetailModule,
+    part: Part,
+    content: @Composable () -> Unit,
+) {
+    val visual = LocalVisual.current
+    var showMenu by remember { mutableStateOf(false) }
+    Box(
+        modifier = Modifier
+            .testTag("detail-module-${module.storageKey}")
+            .visual(part)
+            .then(
+                if (visual?.history == null && visual != null) {
+                    Modifier.combinedClickable(
+                        onClick = {},
+                        onLongClick = { showMenu = true },
+                        onLongClickLabel = "编辑此处",
+                    )
+                } else Modifier,
+            ),
+    ) {
+        content()
+        if (visual != null) {
+            DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                DropdownMenuItem(
+                    text = { Text("编辑此处（${module.displayName}）") },
+                    onClick = {
+                        showMenu = false
+                        visual.open(
+                            com.animeow.app.ui.visual.VisualOpenRequest(
+                                targetPage = com.animeow.app.ui.visual.VisualPage.DETAIL,
+                                targetItemKey = "anime:$animeId",
+                                initialPart = part,
+                            ),
+                        )
+                    },
+                )
+                if (module == DetailModule.PROGRESS) {
+                    DropdownMenuItem(
+                        text = { Text("精修进度条样式") },
+                        onClick = {
+                            showMenu = false
+                            visual.open(
+                                com.animeow.app.ui.visual.VisualOpenRequest(
+                                    targetPage = com.animeow.app.ui.visual.VisualPage.DETAIL,
+                                    targetItemKey = "anime:$animeId",
+                                    initialPart = Part.DETAIL_PROGRESS_BAR,
+                                ),
+                            )
+                        },
+                    )
+                }
+                DropdownMenuItem(
+                    text = { Text("调整模块布局") },
+                    onClick = {
+                        showMenu = false
+                        visual.open(
+                            com.animeow.app.ui.visual.VisualOpenRequest(
+                                targetPage = com.animeow.app.ui.visual.VisualPage.DETAIL,
+                                targetItemKey = "anime:$animeId",
+                                initialPart = Part.PAGE,
+                            ),
+                        )
+                    },
+                )
+            }
         }
     }
 }
@@ -956,7 +1173,15 @@ private fun DetailModuleContent(
         } }
         DetailModule.PROGRESS -> {
             val progressFooter: @Composable () -> Unit = {
-                onBackfill?.let { OutlinedButton(onClick = it) { Text("按日期补录") } }
+                if (anime.totalEpisodes > 0 && anime.watchedEpisodes >= anime.totalEpisodes &&
+                    !anime.subjectType.isBookSubjectType()) {
+                    Text("已到末集，原进度不再增加。再次观看可开启独立轮次。", style = MaterialTheme.typography.bodySmall)
+                }
+                DetailRewatchPanel(anime)
+                ProgressHistoryActions(
+                    onRecords = if (anime.subjectType.isBookSubjectType()) null else LocalWorkRecords.current,
+                    onBackfill = onBackfill,
+                )
                 onOpenEpisodes?.let { open ->
                     EpisodeOverviewCard(episodeDetails, open, com.animeow.app.data.local.episodeUnitLabel(anime.subjectType))
                 }
@@ -970,7 +1195,7 @@ private fun DetailModuleContent(
                 WatchTimelineContent(anime, onEditAnime, Modifier.padding(18.dp))
             }
         DetailModule.METADATA -> MetadataCard(anime)
-        DetailModule.SYNOPSIS -> SynopsisCard(anime.synopsis.orEmpty())
+        DetailModule.SYNOPSIS -> SynopsisCard(anime.id, anime.synopsis.orEmpty())
         DetailModule.TAGS -> TagsCard(anime.id, tags, onTagOpen, onEditAnime)
         DetailModule.REMINDER -> ReminderCard(anime, onEditReminder)
         DetailModule.SERIES -> series?.let {
@@ -989,17 +1214,6 @@ private fun DetailModuleContent(
         }
     }
 }
-
-private val DASHBOARD_FULL_WIDTH_MODULES = setOf(
-    DetailModule.HEADER,
-    DetailModule.METADATA,
-    DetailModule.TAGS,
-    DetailModule.REMINDER,
-    DetailModule.SYNOPSIS,
-    DetailModule.SERIES,
-    DetailModule.CHARACTERS,
-    DetailModule.REVIEW,
-)
 
 @Composable
 internal fun EpisodeOverviewCard(details: List<EpisodeDetailEntity>, onOpen: () -> Unit, unit: String = "集") {
@@ -1366,14 +1580,22 @@ private fun CharactersCard(
 }
 
 @Composable
-internal fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: () -> Unit) {
-    if (com.animeow.app.ui.legacy.LocalFrontendMode.current == com.animeow.app.ui.theme.FrontendMode.LEGACY) {
-        com.animeow.app.ui.legacy.LegacyAnimeHeader(anime, onCoverClick)
-        return
+private fun DetailStatusLine(anime: AnimeEntity) {
+    Box(Modifier.visual(Part.DETAIL_STATUS)) {
+        if (anime.subjectType == com.animeow.app.data.local.SUBJECT_TYPE_LIVE_ACTION) {
+            com.animeow.app.ui.components.FilmDetailStatus(anime)
+        } else {
+            Text(anime.displayStatus(), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+        }
     }
+}
+
+@Composable
+internal fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: () -> Unit) {
     val density = LocalContentDensity.current
     val densityScale = density.scale
     val sharedOrigin = LocalAnimeSharedTransitionState.current?.originFor(anime.id)
+    val tracker = LocalDetailVisualTrackerSettings.current
     when (layout) {
         DetailLayout.MINIMAL -> { MinimalDetailHeader(anime, onCoverClick); return }
         DetailLayout.DASHBOARD -> { DashboardDetailHeader(anime, onCoverClick); return }
@@ -1381,14 +1603,19 @@ internal fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: 
         else -> Unit
     }
     if (layout == DetailLayout.MAGAZINE) {
+        val magazineShape = detailCoverCornerShape(MaterialTheme.shapes.extraLarge, tracker)
         DetailSurface(
             modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.extraLarge,
+            shape = magazineShape,
             tonalContainerColor = MaterialTheme.colorScheme.primaryContainer,
         ) {
             Column {
                 Box(
-                    Modifier.fillMaxWidth().then(if (anime.coverOrientation in listOf("portrait", "landscape")) Modifier.aspectRatio(com.animeow.app.data.local.coverAspectRatio(anime.coverOrientation, 2f / 3f)) else Modifier.height((270 * density.itemScale).dp)).background(MaterialTheme.colorScheme.primaryContainer),
+                    Modifier.fillMaxWidth().then(
+                        if (tracker.detailCoverAspectRatio.isNotEmpty() || anime.coverOrientation in listOf("portrait", "landscape")) {
+                            Modifier.aspectRatio(detailCoverAspectRatio(com.animeow.app.data.local.coverAspectRatio(anime.coverOrientation, 2f / 3f), tracker))
+                        } else Modifier.height((270 * density.itemScale).dp)
+                    ).visual(Part.DETAIL_COVER).background(MaterialTheme.colorScheme.primaryContainer),
                     contentAlignment = Alignment.BottomStart,
                 ) {
                     AniMeowCoverImage(
@@ -1396,7 +1623,7 @@ internal fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: 
                         contentDescription = anime.title,
                         modifier = Modifier
                             .fillMaxSize()
-                            .animeSharedCover(anime.id, sharedOrigin, MaterialTheme.shapes.extraLarge)
+                            .animeSharedCover(anime.id, sharedOrigin, magazineShape)
                             .clickable(
                                 enabled = !anime.coverUrl.isNullOrBlank(),
                                 role = Role.Button,
@@ -1413,17 +1640,15 @@ internal fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: 
                         Modifier.padding((22 * densityScale).dp),
                         verticalArrangement = Arrangement.spacedBy((6 * densityScale).dp),
                     ) {
-                        Text(
-                            anime.title,
-                            modifier = Modifier.animeSharedTitle(anime.id, sharedOrigin),
-                            style = MaterialTheme.typography.headlineMedium,
-                            fontWeight = FontWeight.Bold,
+                        DetailLongPressTitle(
+                            anime = anime,
+                            textStyle = MaterialTheme.typography.headlineMedium,
                             color = Color.White,
                         )
                         anime.originalTitle?.takeIf(String::isNotBlank)?.let {
                             Text(it, color = Color.White.copy(alpha = 0.82f), maxLines = 2)
                         }
-                        Text(anime.status, color = Color.White, fontWeight = FontWeight.SemiBold)
+                        Text(anime.displayStatus(), modifier = Modifier.visual(Part.DETAIL_STATUS), color = Color.White, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -1433,7 +1658,8 @@ internal fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: 
     val minimal = layout == DetailLayout.MINIMAL
     val usePrimaryContainer = !minimal && LocalDetailCardStyle.current == DetailCardStyle.TONAL
     val isLandscape = anime.coverOrientation == "landscape"
-    val coverShape = if (LocalDetailCardStyle.current == DetailCardStyle.GLASS) androidx.compose.foundation.shape.RoundedCornerShape(12.dp) else MaterialTheme.shapes.large
+    val defaultCoverShape = if (LocalDetailCardStyle.current == DetailCardStyle.GLASS) androidx.compose.foundation.shape.RoundedCornerShape(12.dp) else MaterialTheme.shapes.large
+    val coverShape = detailCoverCornerShape(defaultCoverShape, tracker)
     DetailSurface(
         modifier = Modifier.fillMaxWidth(),
         tonalContainerColor = if (minimal) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.primaryContainer,
@@ -1469,7 +1695,8 @@ internal fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: 
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .aspectRatio(16f / 9f)
+                        .aspectRatio(detailCoverAspectRatio(16f / 9f, tracker))
+                        .visual(Part.DETAIL_COVER)
                         .animeSharedCover(anime.id, sharedOrigin, coverShape)
                         .clip(coverShape)
                         .background(MaterialTheme.colorScheme.secondaryContainer)
@@ -1490,18 +1717,12 @@ internal fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: 
                     )
                 }
                 Column(verticalArrangement = Arrangement.spacedBy((8 * densityScale).dp)) {
-                    Text(
-                        text = anime.title,
-                        modifier = Modifier.animeSharedTitle(anime.id, sharedOrigin),
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
+                    DetailLongPressTitle(
+                        anime = anime,
+                        textStyle = MaterialTheme.typography.headlineSmall,
                         color = if (usePrimaryContainer) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
                     )
-                    Text(
-                        text = anime.status,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+                    DetailStatusLine(anime)
                     anime.originalTitle?.takeIf(String::isNotBlank)?.let { originalTitle ->
                         Text(
                             text = originalTitle,
@@ -1530,8 +1751,9 @@ internal fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: 
                     modifier = Modifier
                         .size(
                             width = ((if (minimal) 76 else 104) * density.itemScale).dp,
-                            height = (((if (minimal) 76 else 104) * density.itemScale) / com.animeow.app.data.local.coverAspectRatio(anime.coverOrientation, if (minimal) 76f / 108f else 104f / 148f)).dp,
+                            height = (((if (minimal) 76 else 104) * density.itemScale) / detailCoverAspectRatio(com.animeow.app.data.local.coverAspectRatio(anime.coverOrientation, if (minimal) 76f / 108f else 104f / 148f), tracker)).dp,
                         )
+                        .visual(Part.DETAIL_COVER)
                         .animeSharedCover(anime.id, sharedOrigin, coverShape)
                         .clip(coverShape)
                         .background(MaterialTheme.colorScheme.secondaryContainer)
@@ -1555,18 +1777,12 @@ internal fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: 
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy((8 * densityScale).dp),
                 ) {
-                    Text(
-                        text = anime.title,
-                        modifier = Modifier.animeSharedTitle(anime.id, sharedOrigin),
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
+                    DetailLongPressTitle(
+                        anime = anime,
+                        textStyle = MaterialTheme.typography.headlineSmall,
                         color = if (usePrimaryContainer) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
                     )
-                    Text(
-                        text = anime.status,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+                    DetailStatusLine(anime)
                     anime.originalTitle?.takeIf(String::isNotBlank)?.let { originalTitle ->
                         Text(
                             text = originalTitle,
@@ -1588,7 +1804,34 @@ internal fun HeaderCard(anime: AnimeEntity, layout: DetailLayout, onCoverClick: 
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ProgressHistoryActions(onRecords: (() -> Unit)?, onBackfill: (() -> Unit)?) {
+    if (onRecords == null && onBackfill == null) return
+    ProgressActionRow(single = onRecords == null || onBackfill == null) { slot, padding ->
+        onRecords?.let { OutlinedButton(onClick = it, modifier = slot, contentPadding = padding) { Text("观看记录") } }
+        onBackfill?.let { OutlinedButton(onClick = it, modifier = slot, contentPadding = padding) { Text("按日期补录") } }
+    }
+}
+
+@Composable
+private fun ProgressActionRow(
+    single: Boolean = false,
+    actions: @Composable (Modifier, PaddingValues) -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val gap = 8.dp
+        val half = (maxWidth - gap) / 2
+        // Keep both action rows aligned, stacking only when the longest label needs the width.
+        val stack = single || half < (5 * 14 * LocalDensity.current.fontScale + 32).dp
+        val padding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+        if (stack) {
+            Column { actions(Modifier.fillMaxWidth(), padding) }
+        } else {
+            Row(horizontalArrangement = Arrangement.spacedBy(gap)) { actions(Modifier.weight(1f), padding) }
+        }
+    }
+}
+
 @Composable
 private fun ProgressCard(
     anime: AnimeEntity,
@@ -1616,8 +1859,8 @@ private fun ProgressCard(
         shape = MaterialTheme.shapes.large,
     ) {
         Column(
-            modifier = Modifier.padding((18 * densityScale).dp),
-            verticalArrangement = Arrangement.spacedBy((12 * densityScale).dp),
+            modifier = Modifier.padding(horizontal = (16 * densityScale).dp, vertical = (12 * densityScale).dp),
+            verticalArrangement = Arrangement.spacedBy((6 * densityScale).dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1629,25 +1872,29 @@ private fun ProgressCard(
             }
             if (!combined) {
                 Text(detailProgressLabel(anime.watchedEpisodes, anime.totalEpisodes, LocalEpisodeNumbering.current),
+                    modifier = Modifier.visual(Part.DETAIL_PROGRESS_TEXT),
                     style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
             }
             EpisodeNumberingSummary(anime)
             if (hasTotal) {
+                val barHeight = detailProgressBarHeight(4.dp, LocalDetailVisualTrackerSettings.current)
                 LinearProgressIndicator(
                     progress = { animatedProgress },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().height(barHeight).visual(Part.DETAIL_PROGRESS_BAR),
                 )
             }
             if (combined) {
-                CombinedProgressButton(anime, onCheckIn, onEditProgress, Modifier.fillMaxWidth())
-            } else FlowRow(horizontalArrangement = Arrangement.spacedBy((10 * densityScale).dp)) {
+                CombinedProgressButton(anime, onCheckIn, onEditProgress, Modifier.fillMaxWidth().visual(Part.DETAIL_PROGRESS_TEXT))
+            } else ProgressActionRow { slot, padding ->
                 Button(
+                    modifier = slot,
+                    contentPadding = padding,
                     onClick = onCheckIn,
                     enabled = !hasTotal || anime.watchedEpisodes < anime.totalEpisodes,
                 ) {
                     Text("+1 集")
                 }
-                OutlinedButton(onClick = onEditProgress) { Text("修改进度") }
+                OutlinedButton(onClick = onEditProgress, modifier = slot, contentPadding = padding) { Text("修改进度") }
             }
             episodeEntry?.invoke()
         }
@@ -1673,8 +1920,11 @@ internal fun ProgressEditDialog(
     val focusRequester = remember { FocusRequester() }
     val parsed = value.text.toIntOrNull()
     val resolvedCount = resolveEpisodeProgressInput(value.text, anime.totalEpisodes, useContinuousNumber, editNumbering)
-    val isValid = resolvedCount != null
+    val conflictsWithCompletion = resolvedCount != null && anime.totalEpisodes > 0 &&
+        resolvedCount < anime.totalEpisodes && anime.status.trim() in com.animeow.app.data.COMPLETED_STATUSES
+    val isValid = resolvedCount != null && !conflictsWithCompletion
     val error = when {
+        conflictsWithCompletion -> "当前状态「${anime.status}」会自动补满进度。要回退请先更改状态，重看可开启独立轮次。"
         useContinuousNumber -> if (resolvedCount == null) "请输入第 ${editNumbering?.firstNumber}～${editNumbering?.lastNumber} 集；尚未观看请切换到本季集数并填 0。" else null
         parsed == null || parsed < 0 -> "请输入有效的已看集数"
         anime.totalEpisodes > 0 && parsed > anime.totalEpisodes -> "不能超过总集数；如资料有误，请在「编辑完整资料」中修改总集数。"
@@ -1715,10 +1965,13 @@ internal fun ProgressEditDialog(
                     isError = !isValid,
                     supportingText = error?.let { message -> ({ Text(message) }) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { resolvedCount?.let(onConfirm) }),
+                    keyboardActions = KeyboardActions(onDone = { if (isValid) resolvedCount?.let(onConfirm) }),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().focusRequester(focusRequester).testTag("exact-progress-input"),
                 )
+                if (isValid && resolvedCount != null && resolvedCount != anime.watchedEpisodes) {
+                    Text("原进度 ${anime.watchedEpisodes} → $resolvedCount 集，状态和起止日期不变，不补造逐集打卡。", style = MaterialTheme.typography.bodySmall)
+                }
                 if (useContinuousNumber && resolvedCount != null) {
                     Text("将保存为本季已看 $resolvedCount / ${anime.totalEpisodes} 集", style = MaterialTheme.typography.bodySmall)
                 }
@@ -1996,18 +2249,45 @@ private fun externalSourceName(source: String?): String? = when (source?.trim()?
 }
 
 @Composable
-private fun SynopsisCard(synopsis: String) {
+internal fun SynopsisCard(workId: Long, synopsis: String) {
     val densityScale = LocalContentDensity.current.scale
+    val body = if (LocalDetailLayout.current == DetailLayout.MAGAZINE) MaterialTheme.typography.bodyLarge
+        else MaterialTheme.typography.bodyMedium
+    var truncated by remember(workId, synopsis) { mutableStateOf(false) }
+    var reading by rememberSaveable(workId, synopsis) { mutableStateOf(false) }
     DetailSurface(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large) {
         Column(
             modifier = Modifier.padding((18 * densityScale).dp),
             verticalArrangement = Arrangement.spacedBy((8 * densityScale).dp),
         ) {
             Text("作品简介", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Text(synopsis, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = if (LocalDetailLayout.current == DetailLayout.MAGAZINE) MaterialTheme.typography.bodyLarge
-                    else MaterialTheme.typography.bodyMedium)
+            Text(
+                synopsis,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = body,
+                maxLines = 5,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { layout ->
+                    truncated = layout.hasVisualOverflow ||
+                        (layout.lineCount > 0 && layout.isLineEllipsized(layout.lineCount - 1))
+                },
+            )
+            if (truncated) TextButton(onClick = { reading = true }) { Text("查看完整简介") }
         }
+    }
+    // A separate reader keeps the surrounding list/grid anchor fixed when a long synopsis is closed.
+    if (reading) {
+        val readerScroll = rememberScrollState()
+        AlertDialog(
+            onDismissRequest = { reading = false },
+            title = { Text("作品简介") },
+            text = {
+                Column(Modifier.testTag("synopsis-reader").verticalScroll(readerScroll)) {
+                    SelectionContainer { Text(synopsis, style = body) }
+                }
+            },
+            confirmButton = { TextButton(onClick = { reading = false }) { Text("关闭") } },
+        )
     }
 }
 

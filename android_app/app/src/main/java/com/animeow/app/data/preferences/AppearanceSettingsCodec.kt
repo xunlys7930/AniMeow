@@ -263,7 +263,10 @@ object AppearanceSettingsCodec {
         characterImageAlignment = CharacterImageAlignment.fromStorage(json.optString("characterImageAlignment")),
         characterShowMetadata = json.optBoolean("characterShowMetadata", true),
         characterShowRating = json.optBoolean("characterShowRating", true),
-        navigationBarStyle = NavigationBarStyle.fromStorage(json.optString("navigationBarStyle")),
+        navigationBarStyle = NavigationBarStyle.fromStorage(
+            if (json.optString("frontendMode") == "legacy") json.optString("legacyNavigationBarStyle").ifBlank { json.optString("navigationBarStyle") }
+            else json.optString("navigationBarStyle"),
+        ),
         legacyNavigationBarStyle = NavigationBarStyle.fromStorage(json.optString("legacyNavigationBarStyle", NavigationBarStyle.DEFAULT.storageKey)),
         floatingBarHorizontalMargin = json.optInt("floatingBarHorizontalMargin", 20).coerceIn(0, 60),
         floatingBarBottomMargin = json.optInt("floatingBarBottomMargin", 6).coerceIn(0, 40),
@@ -273,7 +276,10 @@ object AppearanceSettingsCodec {
         floatingBarOpacity = json.optDouble("floatingBarOpacity", 1.0).takeIf { it.isFinite() }?.toFloat()?.coerceIn(0f, 1f) ?: 1f,
         floatingBarBlur = json.optInt("floatingBarBlur", 20).coerceIn(0, 40),
         navigationLabelMode = NavigationLabelMode.fromStorage(json.optString("navigationLabelMode")),
-        calendarLayoutPreset = CalendarLayoutPreset.fromStorage(json.optString("calendarLayoutPreset")),
+        calendarLayoutPreset = CalendarLayoutPreset.fromStorage(
+            if (json.optString("frontendMode") == "legacy") json.optString("legacyCalendarLayoutPreset").ifBlank { json.optString("calendarLayoutPreset") }
+            else json.optString("calendarLayoutPreset"),
+        ),
         legacyCalendarLayoutPreset = CalendarLayoutPreset.fromStorage(json.optString("legacyCalendarLayoutPreset", CalendarLayoutPreset.MONTH.storageKey)),
         clipboardShareDetection = json.optBoolean("clipboardShareDetection", false),
         statusChipFilled = json.optBoolean("statusChipFilled", true),

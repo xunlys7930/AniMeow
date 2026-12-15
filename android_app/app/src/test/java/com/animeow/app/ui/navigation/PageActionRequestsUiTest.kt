@@ -30,6 +30,158 @@ import org.robolectric.annotation.GraphicsMode
 class PageActionRequestsUiTest {
     @get:Rule val compose = createComposeRule()
 
+    @Test fun recordAndCalendarRoutesResolveSpecificEventsAndLegacyLinks() {
+        lateinit var nav: NavHostController
+        val restore = StateRestorationTester(compose)
+        restore.setContent {
+            nav = rememberNavController()
+            NavHost(nav, startDestination = "home") {
+                composable("home") { Text("首页") }
+                composable(WORK_RECORDS_PATTERN, arguments = workRecordsArguments) { Text("记录") }
+                composable(calendarWatchDateRoutePattern, arguments = calendarWatchArguments) { Text("日历") }
+            }
+        }
+        val date = java.time.LocalDate.of(2026, 12, 31)
+        val eventId = "rewatch-同名/5?x=1&y=2"
+        fun go(route: String) {
+            compose.runOnIdle { nav.navigate(route) }
+            compose.waitForIdle()
+        }
+        go(WORK_RECORDS_ROUTE)
+        compose.runOnIdle { assertEquals(0L, nav.currentBackStackEntry?.arguments?.getLong("work")) }
+        go(calendarWatchDateRoute(date))
+        compose.runOnIdle {
+            assertEquals(date.toString(), nav.currentBackStackEntry?.arguments?.getString(CALENDAR_WATCH_DATE_ARG))
+            assertNull(nav.currentBackStackEntry?.arguments?.getString(WATCH_EVENT_ARG))
+        }
+        go(calendarWatchDateRoute(date, eventId))
+        compose.runOnIdle { assertEquals(eventId, nav.currentBackStackEntry?.arguments?.getString(WATCH_EVENT_ARG)) }
+        go(workRecordsRoute(7, 5, eventId))
+        restore.emulateSavedInstanceStateRestore()
+        compose.runOnIdle {
+            val args = nav.currentBackStackEntry?.arguments
+            assertEquals(7L, args?.getLong("work"))
+            assertEquals(5, args?.getInt("episode"))
+            assertEquals(eventId, args?.getString(WATCH_EVENT_ARG))
+        }
+    }
+
+    @Test fun realEditorSaveOnProfileReleasesNavigationAndPersistsItsOwnDensity() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val profiles = com.animeow.app.data.preferences.ConfigurationProfileRepository(context)
+        val before = kotlinx.coroutines.runBlocking { profiles.snapshotCurrent() }
+        val compact = com.animeow.app.ui.theme.ContentDensity.COMPACT
+        val goal = if (before.appearance.pageDensities["profile"] == compact)
+            com.animeow.app.ui.theme.ContentDensity.SPACIOUS else compact
+        lateinit var editor: com.animeow.app.ui.visual.VisualController
+        lateinit var nav: NavHostController
+        try {
+            compose.setContent {
+                MaterialTheme {
+                    nav = rememberNavController()
+                    com.animeow.app.ui.visual.VisualHost { controller ->
+                        editor = controller
+                        SideEffect {
+                            controller.onNavigatePage = { target ->
+                                assertEquals(com.animeow.app.ui.visual.VisualPage.PROFILE, target)
+                                nav.navigateForVisualEditor(AppDestination.PROFILE.route, true)
+                                controller.page = target
+                            }
+                        }
+                        NavHost(nav, startDestination = AppDestination.TRACKER.route) {
+                            AppDestination.entries.forEach { tab ->
+                                composable(tab.route) { Text("当前页面 " + tab.label) }
+                            }
+                            composable("test-settings") { Text("设置入口") }
+                            composable("test-editor") {
+                                Button(onClick = {
+                                    nav.enterVisualEditorFromSettings()
+                                    controller.open()
+                                }) { Text("进入实景编辑") }
+                            }
+                        }
+                    }
+                }
+            }
+            fun await(condition: () -> Boolean) {
+                compose.waitUntil(15_000L) {
+                    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                    condition()
+                }
+            }
+            compose.runOnIdle { nav.selectMainDestination(AppDestination.PROFILE) }
+            compose.runOnIdle { nav.navigate("test-settings"); nav.navigate("test-editor") }
+            compose.onNodeWithText("进入实景编辑").performClick()
+            await { editor.history != null }
+            compose.onNodeWithText("收藏页").performClick()
+            compose.onNodeWithText("我的").performScrollTo().performClick()
+            compose.runOnIdle {
+                assertEquals(AppDestination.PROFILE.route, nav.currentDestination?.route)
+                val history = requireNotNull(editor.history)
+                val appearance = history.current.appearance
+                history.change(history.current.copy(appearance = appearance.copy(
+                    pageDensities = appearance.pageDensities + ("profile" to goal))))
+            }
+            compose.onNodeWithText("保存").performClick()
+            await { editor.history == null && !editor.busy }
+            compose.onNodeWithText("当前页面 我的").assertIsDisplayed()
+            assertEquals(goal, kotlinx.coroutines.runBlocking { profiles.snapshotCurrent() }.appearance.pageDensities["profile"])
+            repeat(3) {
+                for (tab in listOf(AppDestination.TRACKER, AppDestination.CALENDAR, AppDestination.PROFILE)) {
+                    compose.runOnIdle { nav.selectMainDestination(tab) }
+                    compose.onNodeWithText("当前页面 " + tab.label).assertIsDisplayed()
+                    compose.onNodeWithText("进入实景编辑").assertDoesNotExist()
+                    compose.runOnIdle { assertFalse(editor.requested); assertNull(editor.history) }
+                }
+            }
+        } finally {
+            kotlinx.coroutines.runBlocking { profiles.applyConfiguration(before) }
+        }
+    }
+
+    @Test fun profileEditorDoesNotReopenSettingsWhenSwitchingBackToCollection() {
+        exerciseEditorTabs(AppDestination.TRACKER)
+    }
+
+    @Test fun profileAsStartAlsoReturnsToItsOwnTabAfterEditing() {
+        exerciseEditorTabs(AppDestination.PROFILE)
+    }
+
+    private fun exerciseEditorTabs(start: AppDestination) {
+        lateinit var nav: NavHostController
+        val restore = StateRestorationTester(compose)
+        restore.setContent {
+            nav = rememberNavController()
+            NavHost(nav, startDestination = start.route) {
+                AppDestination.entries.forEach { destination ->
+                    composable(destination.route) { Text(destination.label) }
+                }
+                composable("test-settings") { Text("设置入口") }
+                composable("test-editor") { Text("编辑入口") }
+            }
+        }
+        fun switch(tab: AppDestination) {
+            compose.runOnIdle { nav.selectMainDestination(tab) }
+            compose.waitForIdle()
+            compose.runOnIdle { assertEquals(tab.route, nav.currentDestination?.route) }
+        }
+        switch(AppDestination.PROFILE)
+        compose.runOnIdle { nav.navigate("test-settings"); nav.navigate("test-editor") }
+        compose.runOnIdle { nav.enterVisualEditorFromSettings() }
+        compose.runOnIdle { assertEquals(AppDestination.TRACKER.route, nav.currentDestination?.route) }
+        compose.runOnIdle { nav.navigateForVisualEditor(AppDestination.PROFILE.route, true) }
+        compose.runOnIdle { assertEquals(AppDestination.PROFILE.route, nav.currentDestination?.route) }
+        repeat(3) {
+            switch(AppDestination.TRACKER)
+            switch(AppDestination.CALENDAR)
+            switch(AppDestination.PROFILE)
+        }
+        restore.emulateSavedInstanceStateRestore()
+        switch(AppDestination.TRACKER)
+        switch(AppDestination.PROFILE)
+        compose.onNodeWithText("编辑入口").assertDoesNotExist()
+    }
+
     @Test fun navigateFirstPinsTheComposerToItsEntryAndWaitsForLoginAcrossRestoration() {
         var loggedIn by mutableStateOf(false); var openings = 0
         lateinit var nav: NavHostController

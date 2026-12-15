@@ -19,6 +19,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -240,22 +241,31 @@ internal fun PlaybackFeedback(message: String?, level: Pair<Boolean, Float>?, mo
     if (message == null && level == null) return
     val tokens = playbackTokens()
     val moving = playbackMotionEnabled()
-    val value = level?.second ?: 0f
-    val scaled = if (moving) animateFloatAsState(value, tween(130), label = "gesture level").value else value
-    val glow = if (moving && temporarySpeed) {
+    val value = level?.second?.coerceIn(0f, 1f) ?: 0f
+    val scaled = if (moving && level != null) animateFloatAsState(value, tween(130), label = "gesture level") else null
+    val glow = if (moving && temporarySpeed && message != null) {
         rememberInfiniteTransition(label = "temporary speed").animateFloat(0.12f, 0.3f,
-            infiniteRepeatable(tween(560), RepeatMode.Reverse), label = "speed glow").value
-    } else 0.12f
+            infiniteRepeatable(tween(560), RepeatMode.Reverse), label = "speed glow")
+    } else null
     Surface(modifier, color = tokens.drawer, contentColor = Color.White, shape = CircleShape) {
         if (message != null) Text(message,
-            Modifier.background(tokens.progress, alpha = if (temporarySpeed) glow else 0f).padding(horizontal = 15.dp, vertical = 9.dp),
+            Modifier.drawBehind {
+                if (temporarySpeed) drawRect(tokens.progress, alpha = glow?.value ?: 0.12f)
+            }.padding(horizontal = 15.dp, vertical = 9.dp),
             style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = PlaybackTabularNumbers))
         else if (level != null) Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(painterResource(if (level.first) AppIcons.Playback.Brightness else AppIcons.Playback.Volume),
                 if (level.first) "亮度" else "音量", Modifier.size(20.dp))
-            Box(Modifier.width(94.dp).height(3.dp).background(Color.White.copy(alpha = 0.25f), CircleShape)) {
-                Box(Modifier.fillMaxHeight().fillMaxWidth(scaled).background(tokens.progress, CircleShape))
+            Canvas(Modifier.width(94.dp).height(3.dp)) {
+                val corners = CornerRadius(size.height / 2f)
+                drawRoundRect(Color.White.copy(alpha = 0.25f), cornerRadius = corners)
+                val width = size.width * (scaled?.value ?: value)
+                if (width > 0f) {
+                    val x = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) size.width - width else 0f
+                    drawRoundRect(tokens.progress, topLeft = androidx.compose.ui.geometry.Offset(x, 0f),
+                        size = Size(width, size.height), cornerRadius = corners)
+                }
             }
             Text("${(value * 100).toInt()}%", style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = PlaybackTabularNumbers))
         }

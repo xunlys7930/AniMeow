@@ -16,7 +16,7 @@ class CustomizationDraftTest {
         draft.commit(config(1.2f))
         assertEquals(config(1.2f), draft.original); assertFalse(draft.canUndo)
         draft.record(config(1.2f)); draft.discarded()
-        assertNull(draft.original); assertNull(draft.undoTarget); assertNull(draft.classicTarget)
+        assertNull(draft.original); assertNull(draft.undoTarget)
     }
 
     @Test fun failedWritesKeepTheirTargetsAndHistoryIsBounded() {
@@ -29,25 +29,24 @@ class CustomizationDraftTest {
         assertEquals(20, undone.size); assertEquals(config(5f), undone.last())
     }
 
-    @Test fun undoingAClassicPreviewRestoresThePreviousUndoChain() {
+    @Test fun sequentialPreviewsKeepTheUndoChain() {
         val draft = CustomizationDraft()
-        draft.begin(config(1f)); draft.record(config(1f)); draft.record(config(1.1f), classic = true)
+        draft.begin(config(1f)); draft.record(config(1f)); draft.record(config(1.1f))
         draft.record(config(1.2f))
-        assertEquals(config(1.1f), draft.classicTarget)
-        draft.classicUndoCompleted()
-        assertNull(draft.classicTarget); assertEquals(config(1f), draft.undoTarget)
+        assertEquals(config(1.2f), draft.undoTarget)
+        draft.undoCompleted()
+        assertEquals(config(1.1f), draft.undoTarget)
     }
 
-    @Test fun immediateBrandingChangesSurviveBothOrdinaryAndClassicUndo() {
+    @Test fun immediateBrandingChangesSurviveUndo() {
         val draft = CustomizationDraft()
-        draft.begin(config(1f)); draft.record(config(1f)); draft.record(config(1.1f), classic = true)
+        draft.begin(config(1f)); draft.record(config(1f)); draft.record(config(1.1f))
         draft.openBranding(config(1.2f))
         val branded = config(1.2f).copy(branding = PortableBrandingSettings(splashDurationMillis = 2_000))
         draft.begin(branded)
         assertEquals(branded.branding, draft.original!!.branding)
         assertEquals(branded.branding, draft.undoTarget!!.branding)
-        assertEquals(branded.branding, draft.classicTarget!!.branding)
-        draft.classicUndoCompleted()
+        draft.undoCompleted()
         assertEquals(1f, draft.undoTarget!!.appearance.fontScale)
         assertEquals(branded.branding, draft.undoTarget!!.branding)
     }

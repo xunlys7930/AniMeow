@@ -391,7 +391,7 @@ pub fn save_tier_entry(
 pub fn soft_delete_curator_item(sync_conn: &Connection, kind: &str, id: i64) -> Result<()> {
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     match kind {
-        "anime" | "book" => {
+        "anime" | "book" | "live_action" => {
             sync_conn.execute(
                 "UPDATE animes SET deletedAt = ?1 WHERE id = ?2",
                 params![now, id],

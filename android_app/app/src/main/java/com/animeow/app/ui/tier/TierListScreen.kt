@@ -6,6 +6,8 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
@@ -102,6 +104,7 @@ fun TierListScreen(
     var showClearConfirmation by rememberSaveable { mutableStateOf(false) }
     var selectedAnime by remember { mutableStateOf<AnimeEntity?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
+    var previewImage by remember { mutableStateOf<Pair<Uri, String>?>(null) }
     var exportingImage by remember { mutableStateOf(false) }
 
     LaunchedEffect(operation.message) {
@@ -178,13 +181,7 @@ fun TierListScreen(
                                         displayLabels = settings.tierDisplayLabels,
                                     )
                                 }.onSuccess { uri ->
-                                    shareTierListImage(
-                                        context = context,
-                                        uri = uri,
-                                        state = displayState,
-                                        boardTitle = settings.tierBoardTitle,
-                                        displayLabels = settings.tierDisplayLabels,
-                                    )
+                                    previewImage = uri to tierShareText(displayState, settings.tierBoardTitle, settings.tierDisplayLabels)
                                 }.onFailure { error ->
                                     snackbar.showSnackbar(error.message ?: "Tier List 图片生成失败")
                                 }
@@ -332,6 +329,25 @@ fun TierListScreen(
         }
     }
 
+    previewImage?.let { (uri, text) ->
+        AlertDialog(
+            onDismissRequest = { previewImage = null },
+            title = { Text("分享预览") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    AsyncImage(uri, "分级榜图片", Modifier.fillMaxWidth().heightIn(max = 320.dp))
+                    Text("同时附上以下文字", style = MaterialTheme.typography.labelLarge)
+                    Text(text, style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = { TextButton(onClick = {
+                runCatching { shareTierListImage(context, uri, text) }
+                    .onSuccess { previewImage = null }
+                    .onFailure { scope.launch { snackbar.showSnackbar("暂时无法打开系统分享") } }
+            }) { Text("选择分享应用") } },
+            dismissButton = { TextButton(onClick = { previewImage = null }) { Text("取消") } },
+        )
+    }
     if (showClearConfirmation) {
         AlertDialog(
             onDismissRequest = { if (!operation.busy) showClearConfirmation = false },
@@ -633,15 +649,13 @@ private fun DraggableTierPoster(
     }
 }
 
-private fun shareTierListImage(
-    context: Context,
-    uri: Uri,
+private fun tierShareText(
     state: TierListUiState,
     boardTitle: String,
     displayLabels: List<String>,
-) {
+): String {
     val labels = TIER_CODES.zip(displayLabels).toMap()
-    val text = buildString {
+    return buildString {
         appendLine(boardTitle)
         state.groups.filter { it.code in TIER_CODES }.forEach { group ->
             if (group.animes.isNotEmpty()) {
@@ -649,6 +663,10 @@ private fun shareTierListImage(
             }
         }
     }
+}
+
+private fun shareTierListImage(context: Context, uri: Uri, text: String) {
+    val boardTitle = text.substringBefore('\n')
     context.startActivity(
         Intent.createChooser(
             Intent(Intent.ACTION_SEND).apply {

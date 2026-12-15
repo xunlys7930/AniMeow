@@ -77,24 +77,35 @@ fun AniMeowTheme(
     val systemDensity = LocalDensity.current
     // Nested previews use their own app scale against the original system scale.
     val systemFontScale = LocalSystemFontScale.current ?: systemDensity.fontScale
-    val baseColorScheme = when {
-        !inPreview && settings.useDynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            if (isDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+    val configuration = androidx.compose.ui.platform.LocalConfiguration.current
+    val baseColorScheme = remember(context, configuration, inPreview, isDark, settings.appStyle, settings.useDynamicColor) {
+        when {
+            !inPreview && settings.useDynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+                if (isDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            }
+            else -> styleColorScheme(appStyle = settings.appStyle, isDark = isDark)
         }
-        else -> styleColorScheme(appStyle = settings.appStyle, isDark = isDark)
     }
-    val bgColorScheme = settings.backgroundColor?.let { raw ->
-        applyCustomBackgroundColor(baseColorScheme, Color(raw.toInt()))
-    } ?: baseColorScheme
-    val accentColorScheme = settings.accentColor?.takeUnless { settings.useDynamicColor }?.let { raw ->
-        applyAccent(bgColorScheme, Color(raw.toInt()), isDark)
-    } ?: bgColorScheme
-    val selectedColorScheme = settings.themeColor?.let { raw ->
-        applyIndependentTheme(bgColorScheme, Color(raw.toInt()), isDark, preserveBackground = settings.backgroundColor != null)
-    } ?: accentColorScheme
-    val colorScheme = if (settings.highContrast) selectedColorScheme.copy(
-        onSurfaceVariant = selectedColorScheme.onSurface, outline = selectedColorScheme.onSurface.copy(alpha = 0.72f),
-    ) else selectedColorScheme
+    val bgColorScheme = remember(baseColorScheme, settings.backgroundColor) {
+        settings.backgroundColor?.let { raw ->
+            applyCustomBackgroundColor(baseColorScheme, Color(raw.toInt()))
+        } ?: baseColorScheme
+    }
+    val accentColorScheme = remember(bgColorScheme, settings.accentColor, settings.useDynamicColor, isDark) {
+        settings.accentColor?.takeUnless { settings.useDynamicColor }?.let { raw ->
+            applyAccent(bgColorScheme, Color(raw.toInt()), isDark)
+        } ?: bgColorScheme
+    }
+    val selectedColorScheme = remember(bgColorScheme, accentColorScheme, settings.themeColor, settings.backgroundColor, isDark) {
+        settings.themeColor?.let { raw ->
+            applyIndependentTheme(bgColorScheme, Color(raw.toInt()), isDark, preserveBackground = settings.backgroundColor != null)
+        } ?: accentColorScheme
+    }
+    val colorScheme = remember(selectedColorScheme, settings.highContrast) {
+        if (settings.highContrast) selectedColorScheme.copy(
+            onSurfaceVariant = selectedColorScheme.onSurface, outline = selectedColorScheme.onSurface.copy(alpha = 0.72f),
+        ) else selectedColorScheme
+    }
     val glassQuality = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
         // RenderEffect/模糊是 Android 12+ 的能力；旧系统整体退化为轻量半透明，
         // 避免任何玻璃触点在绘制期解析缺失的 android.graphics.RenderEffect 而闪退。
@@ -108,8 +119,7 @@ fun AniMeowTheme(
         com.animeow.app.ui.icons.LocalIconSettings provides settings.icons,
         com.animeow.app.ui.icons.LocalIconSystemAnimationsEnabled provides iconSystemAnimations,
         LocalAppStyle provides settings.appStyle,
-        com.animeow.app.ui.legacy.LocalFrontendMode provides settings.frontendMode,
-        LocalMotionLevel provides settings.motionLevel,
+        LocalMotionLevel provides (if (iconSystemAnimations) settings.motionLevel else MotionLevel.NONE),
         LocalContentDensity provides settings.contentDensity,
         LocalDetailLayout provides settings.detailLayout,
         LocalDetailProgressMode provides settings.detailProgressMode,
@@ -128,8 +138,8 @@ fun AniMeowTheme(
     ) {
         MaterialTheme(
             colorScheme = colorScheme,
-            shapes = styleShapes(settings.appStyle, settings.cornerScale),
-            typography = styleTypography(settings.appStyle).withAppFont(appFont),
+            shapes = remember(settings.appStyle, settings.cornerScale) { styleShapes(settings.appStyle, settings.cornerScale) },
+            typography = remember(settings.appStyle, appFont) { styleTypography(settings.appStyle).withAppFont(appFont) },
             content = {
                 ProvideAccentPaint(settings, accentColorScheme.primary, accentColorScheme.tertiary, iconSystemAnimations) {
                     com.animeow.app.ui.components.ProvideActionFeedback(settings, content)

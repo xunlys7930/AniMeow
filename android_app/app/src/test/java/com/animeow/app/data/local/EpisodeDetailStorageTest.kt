@@ -27,6 +27,56 @@ import org.robolectric.annotation.Config
 @Config(sdk = [36], application = Application::class)
 class EpisodeDetailStorageTest {
     @Test
+    fun swapOnlyConfirmedDifferentActiveRows() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), AniMeowDatabase::class.java)
+            .allowMainThreadQueries().build()
+        try {
+            val repository = LibraryRepository(db)
+            val dao = db.libraryDao()
+            val first = dao.insertAnime(AnimeEntity(title = "A", review = "个人", synopsis = "简介"))
+            dao.insertAnime(AnimeEntity(title = "B", review = "同", synopsis = "同"))
+            dao.insertAnime(AnimeEntity(title = "C", deletedAt = "2026", review = "忽略"))
+            val preview = repository.previewSynopsisSwap()
+            assertEquals(first, preview.single().id)
+            dao.insertAnime(AnimeEntity(title = "D", review = "新增"))
+            assertTrue(runCatching { repository.swapSynopsisAndReviewBatchForAll(preview) }.isFailure)
+            assertEquals("个人", dao.getAnime(first)?.review)
+            assertEquals(2, repository.swapSynopsisAndReviewBatchForAll(repository.previewSynopsisSwap()))
+            assertEquals("简介", dao.getAnime(first)?.review)
+            assertEquals("个人", dao.getAnime(first)?.synopsis)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun staleConfirmationCannotMergeOrPurgeChangedWorks() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), AniMeowDatabase::class.java)
+            .allowMainThreadQueries().build()
+        try {
+            val repository = LibraryRepository(db)
+            val dao = db.libraryDao()
+            val first = dao.insertAnime(AnimeEntity(title = "A"))
+            val second = dao.insertAnime(AnimeEntity(title = "B"))
+            val preview = dao.getAnimes(listOf(first, second))
+            dao.updateAnime(dao.getAnime(second)!!.copy(title = "B2"))
+            assertTrue(runCatching { repository.mergeAnimes(first, setOf(second), preview) }.isFailure)
+            assertEquals(2, dao.getActiveAnimes().size)
+            repository.deleteAnime(first)
+            val trash = dao.observeDeletedAnimes().first()
+            repository.deleteAnime(second)
+            assertTrue(runCatching { repository.emptyTrash(trash) }.isFailure)
+            assertEquals(2, dao.observeDeletedAnimes().first().size)
+            dao.updateAnime(trash.single().copy(deletedAt = null))
+            assertTrue(runCatching { repository.permanentlyDeleteAnime(first, trash.single()) }.isFailure)
+            assertEquals(first, dao.getActiveAnimes().single().id)
+            assertEquals(setOf(second), repository.emptyTrash(dao.observeDeletedAnimes().first()))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun searchTitlesExcludeTrashedWorksAndEpisodesWithoutATitle() = runBlocking {
         val context: Context = RuntimeEnvironment.getApplication()
         val db = Room.inMemoryDatabaseBuilder(context, AniMeowDatabase::class.java).allowMainThreadQueries().build()

@@ -8,9 +8,11 @@ internal class CustomizationDraft {
         private set
     private val history = ArrayDeque<ConfigurationBundle>()
     private var refreshBranding = false
-    var classicTarget: ConfigurationBundle? = null
-        private set
-    private var classicHistory: List<ConfigurationBundle> = emptyList()
+
+    fun wallpaperReferences(): Set<String> = buildSet {
+        original?.appearance?.backgroundImagePath?.let(::add)
+        history.mapNotNullTo(this) { it.appearance.backgroundImagePath }
+    }
 
     val canUndo: Boolean get() = history.isNotEmpty()
     val undoTarget: ConfigurationBundle? get() = history.lastOrNull()
@@ -22,8 +24,6 @@ internal class CustomizationDraft {
             original = original?.copy(branding = current.branding)
             val rebased = history.map { it.copy(branding = current.branding) }
             history.clear(); history.addAll(rebased)
-            classicTarget = classicTarget?.copy(branding = current.branding)
-            classicHistory = classicHistory.map { it.copy(branding = current.branding) }
             refreshBranding = false
         }
     }
@@ -43,33 +43,17 @@ internal class CustomizationDraft {
         clear()
     }
 
-    fun record(before: ConfigurationBundle, classic: Boolean = false) {
-        if (classic) {
-            classicTarget = before
-            classicHistory = history.toList()
-        }
+    fun record(before: ConfigurationBundle) {
         history.addLast(before)
         while (history.size > 20) history.removeFirst()
     }
 
     fun undoCompleted() {
         history.removeLast()
-        finishClassicUndo()
-    }
-
-    fun classicUndoCompleted() {
-        history.clear(); history.addAll(classicHistory)
-        finishClassicUndo()
-    }
-
-    fun finishClassicUndo() {
-        classicTarget = null
-        classicHistory = emptyList()
     }
 
     private fun clear() {
         history.clear()
         refreshBranding = false
-        finishClassicUndo()
     }
 }

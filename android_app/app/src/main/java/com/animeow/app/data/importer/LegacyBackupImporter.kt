@@ -76,6 +76,10 @@ class LegacyBackupImporter(
                         if (snapshot.animes.isEmpty()) {
                             add("备份中没有番剧记录。")
                         }
+                        if (coverCount == 0 && snapshot.animes.any { !it.coverUrl.isNullOrBlank() }) {
+                            add("压缩包中没有本地封面文件，原设备上的封面路径在本机可能无法显示。")
+                        }
+                        add("本次会替换资料库，导入前自动创建恢复点。原始 ZIP 不会被修改。")
                         add("原版 ZIP 不包含外观与交互偏好，这些设置会保留新版本当前值。")
                         add("原版诊断日志不会迁移。")
                     }

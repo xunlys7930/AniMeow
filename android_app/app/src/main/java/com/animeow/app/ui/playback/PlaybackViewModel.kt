@@ -2,6 +2,13 @@
 
 package com.animeow.app.ui.playback
 
+import com.animeow.app.data.local.supportsPlayback
+import com.animeow.app.data.local.rewatch
+import com.animeow.app.data.local.watchRounds
+import com.animeow.app.data.local.WatchRound
+import com.animeow.app.data.local.RoundAction
+import com.animeow.app.data.local.RoundState
+
 import android.app.Application
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
@@ -28,6 +35,15 @@ data class PlaybackSession(val id: Long, val source: String, val work: PlaybackW
 data class PlaybackSearchGroup(val source: PlaybackSource, val loading: Boolean = true,
     val results: List<PlaybackWork> = emptyList(), val error: String? = null)
 
+private val PlaybackSource.lowPriority get() = id.equals("lziapi", ignoreCase = true) || name.contains("量子")
+
+internal fun List<PlaybackSource>.orderedSources(preferred: String?) =
+    sortedBy { when {
+        it.lowPriority -> 2
+        it.id == preferred -> 0
+        else -> 1
+    } }
+
 internal fun List<PlaybackSearchGroup>.playbackSearchResults(query: String, sourceId: String?): List<Pair<PlaybackSource, PlaybackWork>> {
     if (sourceId != null) {
         val group = firstOrNull { it.source.id == sourceId } ?: return emptyList()
@@ -37,6 +53,7 @@ internal fun List<PlaybackSearchGroup>.playbackSearchResults(query: String, sour
     val terms = SearchTerms(query)
     return flatMap { group -> group.results.map { group.source to it } }
         .rankedSearch { (_, work) -> terms.rank(work.title) ?: Int.MAX_VALUE }
+        .sortedBy { it.first.lowPriority }
 }
 
 data class PlaybackLineCheck(val phase: String, val detail: String = "", val checkedAt: Long = 0, val running: Boolean = true)
@@ -56,7 +73,10 @@ data class PlaybackUiState(val anime: AnimeEntity? = null, val loaded: Boolean =
     val openingLine: String? = null,
     val sourcesLoading: Boolean = false, val sourcesError: String? = null,
     val autoNextSeconds: Int? = null,
-    val storageDownloadedBytes: Long? = null)
+    val storageDownloadedBytes: Long? = null,
+    val repeatProgress: String? = null,
+    val repeatPaused: Boolean = false,
+)
 
 internal fun availableNextEpisode(state: PlaybackUiState, session: PlaybackSession): PlaybackEpisode? =
     nextPlaybackEpisode(session.episode, state.lines).takeIf { session.source == state.source && session.work.id == state.work?.id }
@@ -93,7 +113,13 @@ class PlaybackViewModel internal constructor(application: Application, private v
     private var lastSample = 0L
     private var lastPlaying = false
     private var lastSaved = 0L
+    private var persisted: PlaybackCheckpoint? = null
     private var marking = false
+    private var round: WatchRound? = null
+    private var roundsLoaded = false
+    private var repeatSession = -1L
+    private var repeatHandledRound: String? = null
+    private var repeatOnlySession: Long? = null
     private var workKey = ""
     private val downloads by lazy { PlaybackDownloads.get(application) }
     private var downloadObserver: Job? = null
@@ -113,9 +139,18 @@ class PlaybackViewModel internal constructor(application: Application, private v
         viewModelScope.launch {
             try {
                 if (animeId == 0L) { mutable.update { it.copy(loaded = true) }; watchDownloads(); return@launch }
-                val anime = app.database.libraryDao().getAnime(animeId)?.takeIf { it.deletedAt == null && it.subjectType == "anime" }
-                if (anime == null) { mutable.update { it.copy(loaded = true, error = "作品已不存在或不是动画，请返回收藏页") }; return@launch }
+                val anime = app.database.libraryDao().getAnime(animeId)?.takeIf { it.deletedAt == null && it.subjectType.supportsPlayback() }
+                if (anime == null) { mutable.update { it.copy(loaded = true, error = "作品已移除或暂不支持播放，请返回收藏页") }; return@launch }
                 workKey = identities.key(anime)
+                launch {
+                    app.database.libraryDao().observeRewatch(animeId).collect { events ->
+                        val next = watchRounds(events).lastOrNull()?.takeIf { it.open }
+                        if (!roundsLoaded || round?.last?.id != next?.last?.id) resetSampling()
+                        roundsLoaded = true
+                        round = next
+                        mutable.update { it.copy(repeatProgress = next?.summary, repeatPaused = next?.state == RoundState.PAUSED) }
+                    }
+                }
                 val linked = associations.read(workKey)
                 mutable.update { it.copy(anime = anime, loaded = true, query = anime.title.take(100), resume = history.read(workKey),
                     source = linked?.source.orEmpty(), work = linked?.work, lines = linked?.lines.orEmpty(), line = linked?.line.orEmpty()) }
@@ -180,7 +215,7 @@ class PlaybackViewModel internal constructor(application: Application, private v
             mutable.update { it.copy(sourcesLoading = true, sourcesError = null) }
             try {
                 val preferred = preferences.preferredSource(workKey)
-                val values = catalog.sources().sortedBy { if (it.id == preferred) 0 else 1 }
+                val values = catalog.sources().orderedSources(preferred)
                 mutable.update { it.copy(sources = values, source = it.source.ifBlank { values.firstOrNull()?.id.orEmpty() },
                     sourcesLoading = false, sourcesError = null) }
                 if (refreshSearch || (state.value.work == null && state.value.resume == null)) search()
@@ -517,6 +552,27 @@ class PlaybackViewModel internal constructor(application: Application, private v
     private fun runDownloadAction(action: () -> Unit) {
         try { action() } catch (_: Exception) { mutable.update { it.copy(downloadNotice = "缓存操作未完成，请重新打开页面重试") } }
     }
+    fun repairDownload(row: PlaybackDownloadRow) {
+        val info = row.info
+        if (state.value.downloadBusy || state.value.session?.downloadId == row.id ||
+            (workKey.isNotBlank() && info.workKey != workKey)) return
+        mutable.update { it.copy(downloadBusy = true, downloadNotice = "正在重新解析 ${info.title} · ${info.episode.label}") }
+        viewModelScope.launch {
+            try {
+                val stream = catalog.resolve(info.source, info.work.id, info.episode.id)
+                check(state.value.session?.downloadId != row.id)
+                downloads.enqueue(info.copy(headers = stream.headers), stream, repairId = row.id)
+                mutable.update { it.copy(downloadNotice = "已提交重新下载，完成后可离线播放") }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                mutable.update { it.copy(downloadNotice = "未能重新下载，请检查任务状态和可用空间，再从选集页重试") }
+            } finally {
+                mutable.update { it.copy(downloadBusy = false) }
+            }
+        }
+    }
+
     fun retryDownload(row: PlaybackDownloadRow) = retryDownloads(listOf(row))
     fun retryDownloads(rows: List<PlaybackDownloadRow>) {
         val pending = rows.distinctBy { it.id }.filter { it.state == Download.STATE_FAILED && (workKey.isBlank() || it.info.workKey == workKey) }
@@ -573,6 +629,11 @@ class PlaybackViewModel internal constructor(application: Application, private v
     fun sample(id: Long, positionMs: Long, durationMs: Long, playing: Boolean, speed: Float) {
         val session = state.value.session?.takeIf { it.id == id } ?: return
         val current = checkpoint ?: return
+        // During prepare ExoPlayer may report 0 / TIME_UNSET before seeking to the saved position.
+        if (!playing && durationMs <= 0 && positionMs <= 0 && current.positionMs > 0) {
+            resetSampling()
+            return
+        }
         if (playing && rememberedSession != id) {
             preferences.played(workKey, session.source)
             state.value.anime?.let { history.describe(workKey, it, session.episode.label) }
@@ -580,14 +641,32 @@ class PlaybackViewModel internal constructor(application: Application, private v
         }
         val now = SystemClock.elapsedRealtime(); val previous = lastPosition
         val step = previous?.let { positionMs - it } ?: 0L; val elapsed = now - lastSample
-        val ranges = if (playing && lastPlaying && previous != null && elapsed in 1..5000 && step in 1..(elapsed * speed.coerceIn(0.1f, 4f) + 750).toLong())
-            mergePlaybackRanges(current.ranges, previous, positionMs) else current.ranges
-        checkpoint = current.copy(positionMs = positionMs.coerceAtLeast(0), durationMs = durationMs.coerceAtLeast(0), ranges = ranges)
+        val continuous = playing && lastPlaying && elapsed in 1..5000 && step in 1..(elapsed * speed.coerceIn(0.1f, 4f) + 750).toLong()
+        if (repeatSession != id) {
+            repeatHandledRound = null
+            repeatSession = id
+        }
+        val active = round
+        if (active != null) repeatOnlySession = id
+        // Until Room supplies the initial round, a position is safe to save but
+        // it is not evidence for either the first viewing or a repeat.
+        val sampled = when {
+            !roundsLoaded || !continuous || previous == null -> current
+            active != null && repeatHandledRound == active.last.roundId -> current
+            active != null -> current.recordRepeatInterval(active, session.episode.number, previous, positionMs)
+            repeatOnlySession == id -> current
+            else -> current.copy(ranges = mergePlaybackRanges(current.ranges, previous, positionMs))
+        }
+        checkpoint = sampled.copy(positionMs = positionMs.coerceAtLeast(0), durationMs = durationMs.takeIf { it > 0 } ?: current.durationMs)
         lastPosition = positionMs; lastSample = now; lastPlaying = playing
         if (now - lastSaved > 5000 || !playing) flush()
-        if (state.value.settings.autoMarkProgress && !current.handled && !marking && playbackComplete(ranges, durationMs)) markWatched(session)
+        if (roundsLoaded && continuous && state.value.settings.autoMarkProgress && !marking) {
+            if (active == null && repeatOnlySession != id && !current.handled && playbackComplete(sampled.ranges, durationMs)) markWatched(session, null)
+            if (active != null && repeatHandledRound != active.last.roundId &&
+                sampled.repeatComplete(active, session.episode.number, durationMs)) markWatched(session, active)
+        }
     }
-    private fun markWatched(session: PlaybackSession) {
+    private fun markWatched(session: PlaybackSession, active: WatchRound?) {
         val number = session.episode.number ?: return
         marking = true
         viewModelScope.launch {
@@ -597,17 +676,30 @@ class PlaybackViewModel internal constructor(application: Application, private v
                     val current = app.database.libraryDao().getAnime(animeId)
                     check(current != null && current.deletedAt == null && identities.key(current) == workKey) { "作品记录已变化，请重新打开" }
                     if (!state.value.settings.autoMarkProgress || state.value.session?.id != session.id) false to null
-                    else true to app.libraryRepository.incrementProgress(animeId, settings.autoCompleteStatus, settings.completionStatus, expectedProgress = number - 1)
+                    else if (active != null) {
+                        val event = app.database.rewatch(animeId, active.last.id, RoundAction.PLAYBACK, number)
+                        true to event?.let { ProgressChange(animeId, number - 1, number, rewatchEventId = it.id) }
+                    } else true to app.libraryRepository.incrementProgress(animeId, settings.autoCompleteStatus, settings.completionStatus, expectedProgress = number - 1)
                 }
                 if (!allowed) return@launch
                 if (state.value.session?.id == session.id) {
-                    checkpoint = checkpoint?.copy(handled = true); flush()
-                    mutable.update { it.copy(undo = change, notice = if (change != null) "已自动标记看过第 $number 集" else "播放位置已保存；已看过或跳集时不重复增加进度") }
+                    if (active == null) checkpoint = checkpoint?.copy(handled = true)
+                    else repeatHandledRound = active.last.roundId
+                    flush()
+                    val label = active?.let { "${it.label} · " }.orEmpty()
+                    mutable.update {
+                        val updated = if (change != null && active == null) it.anime?.copy(watchedEpisodes = number) else it.anime
+                        it.copy(anime = updated, undo = change, notice = if (change != null) "${label}已自动标记看过第 $number 集" else "已保存播放位置，未重复增加进度")
+                    }
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) {
                 mutable.update { it.copy(notice = "播放位置已保存，已看进度更新失败，请返回详情手动调整") }
-                if (state.value.session?.id == session.id) { checkpoint = checkpoint?.copy(handled = true); flush() }
+                if (state.value.session?.id == session.id) {
+                    if (active == null) checkpoint = checkpoint?.copy(handled = true)
+                    else repeatHandledRound = active.last.roundId
+                    flush()
+                }
             }
             finally { marking = false }
         }
@@ -622,12 +714,21 @@ class PlaybackViewModel internal constructor(application: Application, private v
                     if (current == null || identities.key(current) != workKey) false
                     else app.libraryRepository.restoreProgress(change, syncBangumi = true)
                 }
-                mutable.update { it.copy(notice = if (restored) "已撤销自动标记，本次观看不会再次自动标记" else "进度已经变化，未覆盖后续修改") }
+                val refreshed = app.database.libraryDao().getAnime(animeId)?.takeIf { it.deletedAt == null && identities.key(it) == workKey }
+                mutable.update { it.copy(anime = refreshed ?: it.anime,
+                    notice = if (restored) "已撤销自动标记，本次观看不会再次自动标记" else "进度已经变化，未覆盖后续修改") }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { mutable.update { it.copy(undo = change, notice = "撤销未完成，请重试") } }
         }
     }
-    fun flush() { checkpoint?.let { if (workKey.isNotBlank()) history.save(workKey, it) }; lastSaved = SystemClock.elapsedRealtime() }
+    fun flush() {
+        val current = checkpoint ?: return
+        if (workKey.isNotBlank() && current != persisted) {
+            history.save(workKey, current)
+            persisted = current
+        }
+        lastSaved = SystemClock.elapsedRealtime()
+    }
     private fun runRequest(retrying: Boolean = false, action: suspend () -> Unit) {
         request?.cancel()
         val serial = ++requestSerial

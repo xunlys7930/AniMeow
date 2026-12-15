@@ -13,17 +13,21 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.Density
 import com.animeow.app.data.local.AnimeEntity
+import com.animeow.app.data.reader.NovelSource
 import com.animeow.app.data.reader.NoveliaDetail
 import com.animeow.app.data.reader.NoveliaEdition
 import com.animeow.app.data.reader.NoveliaFile
 import com.animeow.app.data.reader.NoveliaHttpException
 import com.animeow.app.data.reader.NoveliaTitle
 import com.animeow.app.data.reader.NoveliaVolume
+import com.animeow.app.ui.theme.LocalMotionLevel
+import com.animeow.app.ui.theme.MotionLevel
 import java.io.File
 import java.net.SocketException
 import java.time.LocalDate
@@ -77,7 +81,7 @@ class NoveliaScreenTest {
                 }
             }
             controller.visible()
-            compose.onNodeWithText("从 Novelia 获取小说").assertIsDisplayed().performClick()
+            compose.onNodeWithText("获取小说").assertIsDisplayed().performClick()
             assertEquals(title, searchTitle)
             compose.onNodeWithText("从《开源阅读》同步").assertIsDisplayed().performClick()
             assertEquals(true, syncOpened)
@@ -90,6 +94,50 @@ class NoveliaScreenTest {
         assertEquals("当前网络无法连接 Novelia，可切换网络后重试。", noveliaFailureMessage(SocketException("reset"), fallback))
         assertEquals("Novelia 请求过于频繁，请稍后再试。", noveliaFailureMessage(NoveliaHttpException(429), fallback))
         assertEquals("暂时无法读取 Novelia 返回的内容，请稍后再试。", noveliaFailureMessage(JSONException("HTML"), fallback))
+        assertEquals("Mojimoon 请求过于频繁，请稍后再试。", noveliaFailureMessage(NoveliaHttpException(429), fallback, NovelSource.MOJIMOON))
+    }
+
+    @Test
+    fun sourcePickerKeepsTheQueryAndShowsTheSelectedSourcesVolumeState() {
+        Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
+            val book = NoveliaTitle("1054", "搜索命中的作品", "", NovelSource.MOJIMOON)
+            val state = mutableStateOf(NoveliaUiState(query = "测试轻小说"))
+            controller.get().setContent {
+                CompositionLocalProvider(LocalDensity provides Density(2f, 1.4f), LocalMotionLevel provides MotionLevel.NONE) {
+                    MaterialTheme(colorScheme = darkColorScheme()) {
+                        NoveliaContent(
+                            state = state.value,
+                            volumes = emptyList(),
+                            readableIds = emptySet(),
+                            onBack = {},
+                            onQueryChange = {},
+                            onSearch = {},
+                            onOpen = { state.value = state.value.copy(detail = NoveliaDetail(it, "", emptyList(), emptyList())) },
+                            onCancel = {},
+                            onDownload = { _, _ -> },
+                            onSourceChange = { state.value = state.value.copy(source = it, results = listOf(book)) },
+                        )
+                    }
+                }
+            }
+            controller.visible()
+            compose.onNodeWithText("Novelia").assertIsSelected()
+            compose.onNodeWithText("Mojimoon").performClick().assertIsSelected()
+            compose.onNodeWithText("书名、作者或编号").assertIsDisplayed()
+            compose.onNodeWithText("测试轻小说", substring = false).assertIsDisplayed()
+            val root = controller.get().window.decorView
+            root.measure(View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(1520, View.MeasureSpec.EXACTLY))
+            root.layout(0, 0, 720, 1520)
+            compose.waitForIdle()
+            val bitmap = Bitmap.createBitmap(720, 1520, Bitmap.Config.ARGB_8888)
+            root.draw(Canvas(bitmap))
+            val output = File("../../build/android-novelia/source-picker-dark.png")
+            output.parentFile.mkdirs()
+            output.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            bitmap.recycle()
+            compose.onNodeWithText("搜索命中的作品").assertIsDisplayed().performClick()
+            compose.onNodeWithText("这部作品暂无已发布的重制卷。").assertIsDisplayed()
+        }
     }
 
     @Test
@@ -172,6 +220,17 @@ class NoveliaScreenTest {
                     readableIds.value = setOf(saved.id)
                 }
                 compose.onNodeWithText("Sakura · 已下载 · 阅读").assertIsDisplayed()
+                compose.runOnIdle {
+                    savedVolumes.value = listOf(
+                        saved.copy(chapterTitle = "Start", progressPermille = 123),
+                        saved.copy(id = 2, translator = editions[1].id, chapterTitle = "第三章", progressPermille = 670),
+                    )
+                    readableIds.value = setOf(saved.id, 2L)
+                }
+                compose.onNodeWithText("正文起点 · 12.3%").assertIsDisplayed()
+                compose.onNodeWithText("第三章 · 67%").assertIsDisplayed()
+                compose.onNodeWithText("GPT · 已下载 · 阅读").performClick()
+                assertEquals(file to editions[1], selected)
             }
         }
     }

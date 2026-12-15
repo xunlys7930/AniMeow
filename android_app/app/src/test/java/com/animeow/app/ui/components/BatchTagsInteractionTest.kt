@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import com.animeow.app.ui.games.GameTagManager
 import com.animeow.app.ui.games.GameTagPicker
-import com.animeow.app.ui.legacy.LegacyLibraryFilterSheet
 import com.animeow.app.ui.tags.TagIndexItem
 import com.animeow.app.ui.tags.TagMergeTargetDialog
 import com.animeow.app.ui.tracker.AdvancedLibraryFilters
@@ -81,32 +80,43 @@ class BatchTagsInteractionTest {
         assertEquals("合成标签1500" to "改名后的标签", renamed)
     }
 
-    @Test fun legacyFilterCanSelectAYearAndATagBeyondTheOldLimits() {
+    @Test fun advancedFilterCanSelectAYearAndATagBeyondTheOldLimits() {
         var chosenYear = ""
         var chosenTag = 0L
         compose.setContent { MaterialTheme {
-            LegacyLibraryFilterSheet(
-                statusOptions = listOf("全部"), selectedStatus = "全部",
-                selectedSort = LibrarySort.entries.first(), sortAscending = false,
-                advanced = AdvancedLibraryFilters(), years = (2025 downTo 2005).map(Int::toString),
-                tags = largeTags.map { it.id to it.name },
-                onStatus = {}, onSort = {}, onToggleSort = {}, onSubjectType = {},
-                onToggleYear = { chosenYear = it }, onToggleTag = { chosenTag = it },
-                onReset = {}, onDismiss = {},
+            com.animeow.app.ui.screens.AdvancedFilterSheet(
+                filters = AdvancedLibraryFilters(), years = (2025 downTo 2005).map(Int::toString),
+                tags = largeTags, onSubjectTypeSelected = {}, onTagToggled = { chosenTag = it },
+                onTagMatchAllChanged = {}, onYearToggled = { chosenYear = it }, onYearsCleared = {},
+                onClear = {}, showSubjectType = true, currentSort = LibrarySort.entries.first(), ascending = false,
+                onSortSelected = {}, onToggleDirection = {}, onDisplayRequested = {}, onManageRequested = {},
+                onGlobalSearchRequested = {}, onDismissRequest = {},
             )
         } }
         val panel = compose.onNode(hasScrollToIndexAction() and SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange))
         panel.performScrollToNode(hasText("2025"))
-        compose.onNode(hasScrollToIndexAction() and hasAnyDescendant(hasText("2025")) and !hasAnyDescendant(hasText("筛选追番")))
-            .performScrollToIndex(20)
+        compose.onNode(hasScrollToIndexAction() and hasAnyDescendant(hasText("2025")) and SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange))
+            .performScrollToIndex(21)
         compose.onNodeWithText("2005").assertIsDisplayed().performClick()
         panel.performScrollToNode(hasText("搜索标签"))
         compose.onNodeWithText("搜索标签").performTextInput("1500")
-        compose.onNodeWithText("搜索标签").performImeAction()
         panel.performScrollToNode(hasText("合成标签1500"))
         compose.onNodeWithText("合成标签1500").assertIsDisplayed().performClick()
         assertEquals("2005", chosenYear)
         assertEquals(1500L, chosenTag)
+    }
+
+    @Test fun tagConfirmationIncludesHiddenWorksBeforeWriting() {
+        var calls = 0
+        compose.setContent { MaterialTheme {
+            BatchTagSheet(listOf(TagEntity(id = 1, name = "已选标签")), 10, false, null, hiddenCount = 3,
+                onApply = { _, _, _ -> calls++ }, onDismissRequest = {})
+        } }
+        compose.onNodeWithText("共 10 部（可见 7 部，隐藏 3 部也会处理）", substring = true).assertIsDisplayed()
+        compose.onNodeWithTag("batch-tag-1").performClick()
+        assertEquals(0, calls)
+        compose.onNodeWithTag("batch-tag-apply").performClick()
+        assertEquals(1, calls)
     }
 
     @Test fun selectionIsExplicitAndFailedApplyPreservesAllChoicesForRetry() {

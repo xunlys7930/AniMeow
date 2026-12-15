@@ -96,8 +96,9 @@ class BangumiCollectionImportTest {
 
         val merged = mergeBangumiCollection(
             existing = existing,
-            item = collectionItem(subjectId = 42, title = "测试作品", score = 6.5),
+            item = collectionItem(subjectId = 42, title = "测试作品").copy(userRate = 6),
             now = "2026-01-01T00:00:00Z",
+            importOwnRating = true,
         )
 
         assertEquals("A", merged.ratingGrade)
@@ -145,12 +146,32 @@ class BangumiCollectionImportTest {
         assertEquals("https://bgm.tv/subject/42", merged.externalUrl)
     }
 
+    @Test fun completedWithMissingTotalKeepsProgress() {
+        val local = AnimeEntity(title="A", status="在看", watchedEpisodes=8, externalSource="bangumi", externalId="42")
+        val result = mergeBangumiCollection(local, collectionItem(42,"A",total=0,collectionType=2), "now")
+        assertEquals("看完",result.status)
+        assertEquals(8,result.watchedEpisodes)
+    }
+
+    @Test fun independentReviewIsNeverConcatenated() {
+        assertEquals("本机感想",mergeBangumiReview("本机感想","新短评"))
+    }
+
+    @Test fun verifiedReplacementIsIdempotentAndRequiresSameId() {
+        val local = AnimeEntity(title="A", rating=70, review="旧", externalSource="bangumi", externalId="42")
+        val item = collectionItem(42,"A").copy(userRate=9, comment="新")
+        fun adopt(x: AnimeEntity) = mergeBangumiCollection(x,item,"now",true,true)
+        assertEquals(90,adopt(local).rating)
+        assertEquals("新",adopt(adopt(local)).review)
+        assertEquals("旧",adopt(local.copy(externalId="43")).review)
+        assertEquals(70,mergeBangumiCollection(local,item,"now",true).rating)
+    }
+
     private fun collectionItem(
         subjectId: Long,
         title: String,
         watched: Int = 0,
         total: Int = 12,
-        score: Double? = null,
         collectionType: Int = 3,
     ) = BangumiCollectionItem(
         subjectId = subjectId,
@@ -159,6 +180,5 @@ class BangumiCollectionImportTest {
         originalTitle = title,
         watchedEpisodes = watched,
         totalEpisodes = total,
-        subjectScore = score,
     )
 }

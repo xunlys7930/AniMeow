@@ -105,7 +105,8 @@ internal class AgentChatViewModel(application: Application) : AndroidViewModel(a
     private val proposalBusyState = MutableStateFlow(false)
     private val _inputDraft = MutableStateFlow("")
     val inputDraft: StateFlow<String> = _inputDraft.asStateFlow()
-    private var draftSaveJob: kotlinx.coroutines.Job? = null
+    private val drafts = SessionDrafts(viewModelScope, settingsPrefs::saveInputDraft)
+    private var draftOwner: Long? = null
     private val settingsLoadedState = MutableStateFlow(false)
 
     private val sessionController = AgentSessionController(
@@ -235,7 +236,12 @@ internal class AgentChatViewModel(application: Application) : AndroidViewModel(a
         }
         viewModelScope.launch {
             currentSessionId.collect { sid ->
-                _inputDraft.value = settingsPrefs.loadInputDraft(sid)
+                draftOwner = sid
+                _inputDraft.value = drafts.pending(sid).orEmpty()
+                val restored = drafts.pending(sid) ?: settingsPrefs.loadInputDraft(sid)
+                if (currentSessionId.value == sid && draftOwner == sid) {
+                    _inputDraft.value = drafts.pending(sid) ?: restored
+                }
                 if (sid != null) {
                     settingsPrefs.saveLastActiveSessionId(sid)
                 }
@@ -244,23 +250,13 @@ internal class AgentChatViewModel(application: Application) : AndroidViewModel(a
     }
 
     fun updateInputDraft(text: String) {
-        _inputDraft.value = text
         val sid = currentSessionId.value
-        draftSaveJob?.cancel()
-        draftSaveJob = viewModelScope.launch {
-            kotlinx.coroutines.delay(220)
-            settingsPrefs.saveInputDraft(sid, text)
-        }
+        if (draftOwner != sid) return
+        _inputDraft.value = text
+        drafts.edit(sid, text)
     }
 
-    fun flushInputDraft() {
-        val sid = currentSessionId.value
-        val text = _inputDraft.value
-        draftSaveJob?.cancel()
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-            settingsPrefs.saveInputDraft(sid, text)
-        }
-    }
+    fun flushInputDraft() = drafts.flush()
 
     fun dismissDailyNoticeForToday() {
         viewModelScope.launch {
@@ -387,34 +383,40 @@ internal class AgentChatViewModel(application: Application) : AndroidViewModel(a
     fun compactCurrentSession() =
         sessionController.compactCurrentSession(uiState.value.activeSession)
 
+    private fun submitProposalAction(proposalId: String, action: suspend () -> Unit) {
+        val sid = currentSessionId.value ?: return
+        if (uiState.value.proposals.none { it.id == proposalId && it.sessionId == sid }) {
+            noticeMessage.value = "方案或会话已变化，请重新核对"
+            return
+        }
+        if (!proposalBusyState.compareAndSet(false, true)) return
+        viewModelScope.launch {
+            try {
+                action()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                noticeMessage.value = "未能确认操作结果，请核对记录后再处理"
+            } finally {
+                proposalBusyState.value = false
+            }
+        }
+    }
+
     fun applyProposal(proposalId: String, selectedIndices: Set<Int>) {
-        if (proposalBusyState.value) return
-        viewModelScope.launch {
-            proposalBusyState.value = true
-            val outcome = proposalExecutor.applyProposal(proposalId, selectedIndices)
-            proposalBusyState.value = false
-            noticeMessage.value = outcome.message
+        val selection = selectedIndices.toSet()
+        if (selection.isEmpty()) return
+        submitProposalAction(proposalId) {
+            noticeMessage.value = proposalExecutor.applyProposal(proposalId, selection).message
         }
     }
 
-    fun revertProposal(proposalId: String) {
-        if (proposalBusyState.value) return
-        viewModelScope.launch {
-            proposalBusyState.value = true
-            val outcome = proposalExecutor.revertProposal(proposalId)
-            proposalBusyState.value = false
-            noticeMessage.value = outcome.message
-        }
+    fun revertProposal(proposalId: String) = submitProposalAction(proposalId) {
+        noticeMessage.value = proposalExecutor.revertProposal(proposalId).message
     }
 
-    fun rejectProposal(proposalId: String) {
-        if (proposalBusyState.value) return
-        viewModelScope.launch {
-            proposalBusyState.value = true
-            val ok = proposalExecutor.rejectProposal(proposalId)
-            proposalBusyState.value = false
-            if (ok) noticeMessage.value = "已放弃该方案"
-        }
+    fun rejectProposal(proposalId: String) = submitProposalAction(proposalId) {
+        if (proposalExecutor.rejectProposal(proposalId)) noticeMessage.value = "已放弃该方案"
     }
 
     suspend fun countRevertibleForSession(sessionId: Long): Int =
@@ -455,6 +457,7 @@ internal class AgentChatViewModel(application: Application) : AndroidViewModel(a
         if (text.isEmpty()) return
         val state = uiState.value
         val session = state.activeSession ?: return
+        if (session.id != currentSessionId.value || draftOwner != session.id) return
         val boundProfile = state.activeSessionModelProfile
         val endpoint = boundProfile?.endpoint ?: state.settings.activeProfile.endpoint
         val model = boundProfile?.model ?: state.settings.activeProfile.model
@@ -533,8 +536,8 @@ internal class AgentChatViewModel(application: Application) : AndroidViewModel(a
                     updatedAt = now,
                 ),
             )
-            currentSessionId.value = newId
             updateInputDraft("")
+            currentSessionId.value = newId
             val effectiveEndpoint = state.activeSessionModelProfile?.endpoint ?: cfg.activeProfile.endpoint
             val apiKey = settingsPrefs.loadApiKey(effectiveEndpoint)
             runManager.sendMessage(
@@ -592,6 +595,7 @@ internal class AgentChatViewModel(application: Application) : AndroidViewModel(a
         if (clean.isEmpty()) return
         val state = uiState.value
         val session = state.activeSession ?: return
+        if (session.id != currentSessionId.value || draftOwner != session.id) return
         val boundProfile = state.activeSessionModelProfile
         val endpoint = boundProfile?.endpoint ?: state.settings.activeProfile.endpoint
         val model = boundProfile?.model ?: state.settings.activeProfile.model

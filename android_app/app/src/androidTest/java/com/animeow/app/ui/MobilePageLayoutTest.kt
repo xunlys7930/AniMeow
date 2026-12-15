@@ -40,7 +40,9 @@ class MobilePageLayoutTest {
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 Text("追番", Modifier.padding(20.dp), style = MaterialTheme.typography.headlineMedium)
                 Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
-                    EmptyLibraryCard(false, {}, { action = "add" }, { action = "discover" }, { action = "import" })
+                    EmptyLibraryCard(hasFilters = false, liveAction = false, onSearch = {}, onClearFilters = {},
+                        onAddAnime = { action = "add" }, onDiscoveryRequested = { action = "discover" },
+                        onImportRequested = { action = "import" })
                 }
                 Surface(Modifier.fillMaxWidth().height(72.dp), color = MaterialTheme.colorScheme.surfaceContainer) { Text("底部导航", Modifier.padding(20.dp)) }
             }
@@ -84,7 +86,9 @@ class MobilePageLayoutTest {
                 ReminderAnimeCard(
                     anime = anime,
                     paused = false,
-                    leadMinutes = 15,
+                    due = System.currentTimeMillis() + 60_000L,
+                    notificationsGranted = true,
+                    autoStop = true,
                     onEdit = { opened = true },
                     onCancel = { cancelled = true },
                 )

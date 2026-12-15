@@ -21,7 +21,7 @@ export function useAutoMarkEpisode({
 }) {
   const attempted = useRef('')
   return (media: HTMLVideoElement) => {
-    if (!enabled || !mediaKey || !target || target.kind !== 'anime' ||
+    if (!enabled || !mediaKey || !target || (target.kind !== 'anime' && target.kind !== 'live_action') ||
       episode == null || !Number.isSafeInteger(episode) || episode !== target.progressPrimary + 1 ||
       (target.progressTotal > 0 && episode > target.progressTotal)) return
     const identity = mediaKey + ':' + target.id + ':' + episode

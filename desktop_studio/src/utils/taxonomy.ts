@@ -105,6 +105,7 @@ export function statusOptionsFor(
   let base: string[]
   switch (kind) {
     case 'anime':
+    case 'live_action':
     case 'book': {
       if (watchStatuses && watchStatuses.length > 0) {
         const seen = new Set<string>()
@@ -148,7 +149,7 @@ export function computeAutoProgressStatus(
   reachedEnd: boolean
 ): string {
   const cur = currentStatus.trim()
-  if (kind === 'anime' || kind === 'book') {
+  if (kind === 'anime' || kind === 'book' || kind === 'live_action') {
     if (reachedEnd && (cur === '想看' || cur === '未看' || cur === '在看')) {
       return '看完'
     }

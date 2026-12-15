@@ -8,6 +8,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -50,15 +52,27 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
-import coil.compose.AsyncImage
+import com.animeow.app.ui.components.AniMeowCoverImage
+import com.animeow.app.ui.theme.readableAccent
 import com.animeow.app.AniMeowApplication
 import com.animeow.app.data.local.AnimeEntity
+import com.animeow.app.data.local.SUBJECT_TYPE_ALL
+import com.animeow.app.data.local.SUBJECT_TYPE_ANIME
+import com.animeow.app.data.local.SUBJECT_TYPE_BOOK
+import com.animeow.app.data.local.SUBJECT_TYPE_LIVE_ACTION
 import com.animeow.app.data.statusOrderTime
 import com.animeow.app.data.local.animeRatingSortValue
+import com.animeow.app.data.local.episodeUnitLabel
 import com.animeow.app.data.local.formatAnimeRating
+import com.animeow.app.data.local.isBookSubjectType
+import com.animeow.app.data.local.normalizeSubjectType
+import com.animeow.app.data.local.readingStatusLabels
 import com.animeow.app.data.local.normalizeAnimeRatingGrade
 import com.animeow.app.ui.components.motionFadeThroughSpec
 import com.animeow.app.ui.theme.AppearanceSettings
+import com.animeow.app.ui.theme.StatisticsMetric
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -70,13 +84,27 @@ internal enum class StatusCollectionSort(val displayName: String) {
     RECENT("最近加入栏目"),
     TITLE("标题"),
     RATING("评分"),
-    PROGRESS("观看进度"),
+    PROGRESS("作品进度"),
+}
+
+internal val statisticsLibraryTypes = mapOf(
+    StatisticsMetric.TOTAL to SUBJECT_TYPE_ALL,
+    StatisticsMetric.ANIME to SUBJECT_TYPE_ANIME,
+    StatisticsMetric.BOOK to SUBJECT_TYPE_BOOK,
+    StatisticsMetric.LIVE_ACTION to SUBJECT_TYPE_LIVE_ACTION,
+)
+
+internal fun statisticsLibraryItems(animes: List<AnimeEntity>, metric: StatisticsMetric): List<AnimeEntity> {
+    val type = statisticsLibraryTypes.getValue(metric)
+    return animes.filter { it.deletedAt == null && (type == SUBJECT_TYPE_ALL || normalizeSubjectType(it.subjectType) == type) }
 }
 
 data class StatusAnimeUiState(
     val status: String = "",
+    val metric: StatisticsMetric? = null,
     val animes: List<AnimeEntity> = emptyList(),
-    val color: Long? = null,
+    val statusColors: Map<String, Long> = emptyMap(),
+    val readingLabels: Map<String, String> = emptyMap(),
 )
 
 class StatusAnimeViewModel(
@@ -84,8 +112,11 @@ class StatusAnimeViewModel(
     savedStateHandle: SavedStateHandle,
 ) : AndroidViewModel(application) {
     private val repository = (application as AniMeowApplication).libraryRepository
-    private val routeValue = checkNotNull(savedStateHandle.get<String>("statusName"))
-    private val status = routeValue.takeUnless { it == UNCLASSIFIED_STATUS_ROUTE_TOKEN }.orEmpty()
+    private val metric = savedStateHandle.get<String>("metricKey")?.let { key ->
+        statisticsLibraryTypes.keys.first { it.storageKey == key }
+    }
+    private val status = savedStateHandle.get<String>("statusName")
+        ?.takeUnless { it == UNCLASSIFIED_STATUS_ROUTE_TOKEN }.orEmpty()
 
     val state: StateFlow<StatusAnimeUiState> = combine(
         repository.observeAnimes(),
@@ -93,17 +124,18 @@ class StatusAnimeViewModel(
     ) { animes, statuses ->
         StatusAnimeUiState(
             status = status,
-            animes = animes.filter { it.status == status },
-            color = statuses.firstOrNull { it.name == status }?.color,
+            metric = metric,
+            animes = if (metric != null) statisticsLibraryItems(animes, metric) else animes.filter { it.status == status },
+            statusColors = statuses.associate { it.name to it.color },
+            readingLabels = readingStatusLabels(statuses),
         )
-    }.stateIn(
+    }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = StatusAnimeUiState(status = status),
+        initialValue = StatusAnimeUiState(status = status, metric = metric),
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StatusAnimeScreen(
     settings: AppearanceSettings,
@@ -112,13 +144,23 @@ fun StatusAnimeScreen(
     viewModel: StatusAnimeViewModel = viewModel(),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    StatusAnimeContent(state, settings, onBack, onAnimeClick)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun StatusAnimeContent(
+    state: StatusAnimeUiState,
+    settings: AppearanceSettings,
+    onBack: () -> Unit,
+    onAnimeClick: (Long) -> Unit,
+) {
     var query by rememberSaveable { mutableStateOf("") }
     var sort by rememberSaveable { mutableStateOf(StatusCollectionSort.RECENT) }
     val filtered = remember(state.animes, query, sort) {
         filterStatusAnime(state.animes, query, sort)
     }
-    val title = state.status.ifBlank { "未分类" }
-    val statusColor = state.color?.let(::Color) ?: MaterialTheme.colorScheme.primary
+    val title = state.metric?.displayName ?: state.status.ifBlank { "未分类" }
 
     Scaffold(
         topBar = {
@@ -187,16 +229,24 @@ fun StatusAnimeScreen(
                                 modifier = Modifier.size(52.dp),
                                 tint = MaterialTheme.colorScheme.outline,
                             )
-                            Text(if (state.animes.isEmpty()) "这个状态还没有作品" else "没有匹配的作品")
+                            Text(when {
+                                state.animes.isNotEmpty() -> "没有匹配的作品"
+                                state.metric != null -> "暂无收录的作品"
+                                else -> "这个状态还没有作品"
+                            })
                         }
                     }
                 } else {
                     LazyColumn(
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 32.dp),
-                        verticalArrangement = Arrangement.spacedBy((10 * settings.contentDensity.scale).dp),
+                        verticalArrangement = Arrangement.spacedBy((10 * settings.statisticsDensity.scale).dp),
                     ) {
                         items(filtered, key = AnimeEntity::id) { anime ->
-                            StatusAnimeCard(anime, settings, statusColor) { onAnimeClick(anime.id) }
+                            val color = state.statusColors[anime.status]?.let(::Color) ?: MaterialTheme.colorScheme.primary
+                            val label = if (anime.subjectType.isBookSubjectType()) state.readingLabels[anime.status] else null
+                            StatusAnimeCard(anime, settings, color, label ?: anime.status.ifBlank { "未分类" }) {
+                                onAnimeClick(anime.id)
+                            }
                         }
                     }
                 }
@@ -205,14 +255,16 @@ fun StatusAnimeScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StatusAnimeCard(
     anime: AnimeEntity,
     settings: AppearanceSettings,
     statusColor: Color,
+    statusLabel: String,
     onClick: () -> Unit,
 ) {
-    val scale = settings.contentDensity.scale
+    val scale = settings.statisticsDensity.scale
     ElevatedCard(
         modifier = Modifier.fillMaxWidth().clickable(
             role = Role.Button,
@@ -236,9 +288,10 @@ private fun StatusAnimeCard(
                 if (anime.coverUrl.isNullOrBlank()) {
                     Icon(AppIcons.Tracker, contentDescription = null, tint = MaterialTheme.colorScheme.outline)
                 } else {
-                    AsyncImage(
+                    AniMeowCoverImage(
                         model = anime.coverUrl,
-                        contentDescription = anime.title,
+                        contentDescription = null,
+                        showPlaceholderLabel = false,
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop,
                     )
@@ -261,20 +314,29 @@ private fun StatusAnimeCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    maxItemsInEachRow = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.25f) 1 else 2,
+                ) {
                     if (settings.showStatus) {
-                        val chipAlpha = if (settings.statusChipFilled) 0.25f else 0.14f
+                        val surface = MaterialTheme.colorScheme.surface
+                        val fill = if (settings.statusChipFilled)
+                            com.animeow.app.ui.components.tintedStatusBackground(statusColor, surface) else surface
                         Text(
-                            anime.status.ifBlank { "未分类" },
-                            modifier = Modifier.clip(CircleShape).background(statusColor.copy(alpha = chipAlpha))
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
-                            color = statusColor,
+                            statusLabel,
+                            modifier = Modifier.align(Alignment.CenterVertically)
+                                .then(if (settings.statusChipFilled) Modifier.clip(CircleShape).background(fill)
+                                    .padding(horizontal = 8.dp, vertical = 3.dp) else Modifier),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = remember(statusColor, fill) { readableAccent(statusColor, fill) },
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
                         )
                     }
-                    if (settings.showProgress && anime.totalEpisodes > 0) {
-                        Text("${anime.watchedEpisodes}/${anime.totalEpisodes} 集", style = MaterialTheme.typography.labelMedium)
+                    if (settings.showProgress) {
+                        statisticsProgressLabel(anime)?.let { Text(it, Modifier.align(Alignment.CenterVertically), style = MaterialTheme.typography.labelMedium) }
                     }
                 }
                 if (settings.showRating && (anime.rating != null || !anime.ratingGrade.isNullOrBlank())) {
@@ -296,6 +358,13 @@ private fun StatusAnimeCard(
     }
 }
 
+internal fun statisticsProgressLabel(anime: AnimeEntity): String? {
+    val count = anime.watchedEpisodes.coerceAtLeast(0)
+    val total = anime.totalEpisodes.takeIf { it > 0 }
+    if (count == 0 && total == null) return null
+    return "$count/${total ?: "?"} ${episodeUnitLabel(anime.subjectType)}"
+}
+
 internal fun filterStatusAnime(
     animes: List<AnimeEntity>,
     query: String,
@@ -315,9 +384,12 @@ internal fun filterStatusAnime(
                 )
                 StatusCollectionSort.TITLE -> sequence.sortedBy { it.title.lowercase(java.util.Locale.ROOT) }
                 StatusCollectionSort.RATING -> sequence.sortedByDescending { animeRatingSortValue(it) ?: -1 }
-                StatusCollectionSort.PROGRESS -> sequence.sortedByDescending {
-                    if (it.totalEpisodes > 0) it.watchedEpisodes.toDouble() / it.totalEpisodes else it.watchedEpisodes.toDouble()
-                }
+                StatusCollectionSort.PROGRESS -> sequence.sortedWith(
+                    compareByDescending<AnimeEntity> {
+                        if (it.totalEpisodes > 0) it.watchedEpisodes.coerceIn(0, it.totalEpisodes).toDouble() / it.totalEpisodes
+                        else null
+                    }.thenByDescending { if (it.totalEpisodes <= 0) it.watchedEpisodes else 0 },
+                )
             }
         }
         .toList()

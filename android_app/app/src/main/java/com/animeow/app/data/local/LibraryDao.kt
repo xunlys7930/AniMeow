@@ -7,8 +7,31 @@ import androidx.room.Query
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
+data class ReminderCandidate(val id: Long, val status: String, val reminderDay: Int, val reminderTime: String)
+
 @Dao
 interface LibraryDao {
+    @Query("SELECT * FROM rewatch_events WHERE animeId = :id ORDER BY sequence")
+    fun observeRewatch(id: Long): Flow<List<RewatchEvent>>
+
+    @Query("SELECT * FROM rewatch_events ORDER BY animeId, sequence")
+    fun observeAllRewatch(): Flow<List<RewatchEvent>>
+
+    @Query("SELECT * FROM rewatch_events WHERE animeId = :id ORDER BY sequence")
+    suspend fun rewatchEvents(id: Long): List<RewatchEvent>
+
+    @Insert
+    suspend fun appendRewatch(event: RewatchEvent)
+
+    @Query("SELECT * FROM follow_import_receipts ORDER BY animeId")
+    suspend fun followReceipts(): List<FollowImportReceipt>
+
+    @Query("DELETE FROM follow_import_receipts")
+    suspend fun clearFollowReceipts()
+
+    @Insert
+    suspend fun saveFollowReceipts(records: List<FollowImportReceipt>)
+
     @Query("SELECT * FROM characters WHERE anilistId = :id LIMIT 1")
     suspend fun getCharacterByAniListId(id: Long): CharacterEntity?
 
@@ -41,6 +64,22 @@ interface LibraryDao {
 
     @Query("SELECT * FROM animes WHERE deletedAt IS NULL")
     suspend fun getActiveAnimes(): List<AnimeEntity>
+
+    @Query("""
+        SELECT * FROM animes
+        WHERE deletedAt IS NULL AND status = '在看' AND subjectType IN ('anime', 'live_action')
+          AND watchedEpisodes BETWEEN 0 AND 2147483646
+          AND (totalEpisodes <= 0 OR watchedEpisodes < totalEpisodes)
+        ORDER BY id DESC LIMIT 2
+    """)
+    suspend fun getWidgetAnimes(): List<AnimeEntity>
+
+    // Startup does not need covers, reviews or metadata to reschedule alarms.
+    @Query("""
+        SELECT id, status, reminderDay, reminderTime FROM animes
+        WHERE deletedAt IS NULL AND reminderDay BETWEEN 1 AND 7 AND reminderTime IS NOT NULL
+    """)
+    suspend fun getReminderCandidates(): List<ReminderCandidate>
 
     @Query("SELECT * FROM animes")
     suspend fun getAllAnimesIncludingDeleted(): List<AnimeEntity>
@@ -404,6 +443,12 @@ interface LibraryDao {
     @Query("SELECT * FROM watch_records WHERE animeId = :animeId ORDER BY id DESC")
     suspend fun getWatchRecordsForAnime(animeId: Long): List<WatchRecordEntity>
 
+    @Query("SELECT EXISTS(SELECT 1 FROM watch_records WHERE id=:id AND animeId=:animeId AND episode=:episode AND recordDateEditedAt IS NULL)")
+    suspend fun canUndoWatchRecord(id: Long, animeId: Long, episode: Int): Boolean
+
+    @Query("SELECT * FROM watch_records WHERE animeId = :animeId ORDER BY id DESC")
+    fun observeWorkRecords(animeId: Long): Flow<List<WatchRecordEntity>>
+
     @Update
     suspend fun updateWatchRecord(record: WatchRecordEntity): Int
 
@@ -425,11 +470,11 @@ interface LibraryDao {
     @Query(
         """
         SELECT c.*,
-               COUNT(DISTINCT ac.animeId) AS workCount,
+               (SELECT COUNT(*) FROM anime_characters ac JOIN animes a ON a.id = ac.animeId
+                WHERE ac.characterId = c.id AND a.deletedAt IS NULL) AS workCount,
                COUNT(DISTINCT cr.id) AS relationCount,
                COUNT(DISTINCT ctl.tagId) AS tagCount
         FROM characters c
-        LEFT JOIN anime_characters ac ON ac.characterId = c.id
         LEFT JOIN character_relations cr
           ON cr.sourceCharacterId = c.id OR cr.targetCharacterId = c.id
         LEFT JOIN character_tag_links ctl ON ctl.characterId = c.id
@@ -442,11 +487,11 @@ interface LibraryDao {
     @Query(
         """
         SELECT c.*,
-               COUNT(DISTINCT ac.animeId) AS workCount,
+               (SELECT COUNT(*) FROM anime_characters ac JOIN animes a ON a.id = ac.animeId
+                WHERE ac.characterId = c.id AND a.deletedAt IS NULL) AS workCount,
                COUNT(DISTINCT cr.id) AS relationCount,
                COUNT(DISTINCT ctl.tagId) AS tagCount
         FROM characters c
-        LEFT JOIN anime_characters ac ON ac.characterId = c.id
         LEFT JOIN character_relations cr
           ON cr.sourceCharacterId = c.id OR cr.targetCharacterId = c.id
         LEFT JOIN character_tag_links ctl ON ctl.characterId = c.id
@@ -459,11 +504,11 @@ interface LibraryDao {
     @Query(
         """
         SELECT c.*,
-               COUNT(DISTINCT ac.animeId) AS workCount,
+               (SELECT COUNT(*) FROM anime_characters ac JOIN animes a ON a.id = ac.animeId
+                WHERE ac.characterId = c.id AND a.deletedAt IS NULL) AS workCount,
                COUNT(DISTINCT cr.id) AS relationCount,
                COUNT(DISTINCT ctl.tagId) AS tagCount
         FROM characters c
-        LEFT JOIN anime_characters ac ON ac.characterId = c.id
         LEFT JOIN character_relations cr
           ON cr.sourceCharacterId = c.id OR cr.targetCharacterId = c.id
         LEFT JOIN character_tag_links ctl ON ctl.characterId = c.id
@@ -631,7 +676,7 @@ interface LibraryDao {
         SELECT a.*, ac.roleName, ac.voiceActor, ac.sortOrder AS memberSortOrder
         FROM anime_characters ac
         JOIN animes a ON a.id = ac.animeId
-        WHERE ac.characterId = :characterId
+        WHERE ac.characterId = :characterId AND a.deletedAt IS NULL
         ORDER BY ac.sortOrder ASC, a.title COLLATE NOCASE ASC
         """,
     )
@@ -639,10 +684,20 @@ interface LibraryDao {
 
     @Query(
         """
+        SELECT ac.characterId, a.title, a.originalTitle, ac.roleName, ac.voiceActor
+        FROM anime_characters ac JOIN animes a ON a.id = ac.animeId
+        WHERE a.deletedAt IS NULL
+        ORDER BY ac.characterId, ac.sortOrder, a.id
+        """,
+    )
+    fun observeCharacterSearchCredits(): Flow<List<CharacterSearchCredit>>
+
+    @Query(
+        """
         SELECT a.*, ac.roleName, ac.voiceActor, ac.sortOrder AS memberSortOrder
         FROM anime_characters ac
         JOIN animes a ON a.id = ac.animeId
-        WHERE ac.characterId = :fromCharacterId
+        WHERE ac.characterId = :fromCharacterId AND a.deletedAt IS NULL
           AND ac.animeId NOT IN (
               SELECT animeId FROM anime_characters WHERE characterId = :missingFromCharacterId
           )
@@ -673,7 +728,7 @@ interface LibraryDao {
     suspend fun getAnimeCharacter(animeId: Long, characterId: Long): AnimeCharacterEntity?
 
     @Query("UPDATE anime_characters SET voiceActor = :voiceActor WHERE animeId = :animeId AND characterId = :characterId")
-    suspend fun updateCharacterVoiceActor(animeId: Long, characterId: Long, voiceActor: String?)
+    suspend fun updateCharacterVoiceActor(animeId: Long, characterId: Long, voiceActor: String?): Int
 
     @Query("DELETE FROM anime_characters WHERE animeId = :animeId AND characterId = :characterId")
     suspend fun deleteAnimeCharacter(animeId: Long, characterId: Long)
@@ -951,14 +1006,14 @@ interface LibraryDao {
     suspend fun deleteBangumiPendingSync(animeId: Long, kind: String)
 
     /** 上报成功后按载荷原样删除：推送期间若合并进新变更（载荷已变），必须留给下次上报。 */
-    @Query("DELETE FROM bangumi_pending_sync WHERE animeId = :animeId AND kind = :kind AND payloadJson = :payloadJson")
-    suspend fun deleteBangumiPendingSyncIfPayload(animeId: Long, kind: String, payloadJson: String)
+    @Query("DELETE FROM bangumi_pending_sync WHERE animeId = :animeId AND kind = :kind AND payloadJson = :payloadJson AND subjectId = :subjectId AND createdAt = :createdAt")
+    suspend fun deleteBangumiPendingSyncIfPayload(animeId: Long, kind: String, payloadJson: String, subjectId: Long, createdAt: String)
 
     @Query("DELETE FROM bangumi_pending_sync WHERE animeId = :animeId")
     suspend fun deleteBangumiPendingSyncForAnime(animeId: Long)
 
-    @Query("UPDATE bangumi_pending_sync SET attempts = :attempts WHERE animeId = :animeId AND kind = :kind")
-    suspend fun setBangumiPendingSyncAttempts(animeId: Long, kind: String, attempts: Int)
+    @Query("UPDATE bangumi_pending_sync SET attempts = :attempts WHERE animeId = :animeId AND kind = :kind AND payloadJson = :payloadJson AND subjectId = :subjectId AND createdAt = :createdAt")
+    suspend fun setBangumiPendingSyncAttempts(animeId: Long, kind: String, attempts: Int, payloadJson: String, subjectId: Long, createdAt: String)
 
     @Query("SELECT COUNT(*) FROM bangumi_pending_sync")
     suspend fun bangumiPendingSyncCount(): Int

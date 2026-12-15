@@ -61,6 +61,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
@@ -169,6 +170,7 @@ fun BrandingScreen(
             cropShape = CropShape.Rectangle,
             title = "裁剪桌面图标",
             squarePngSize = 512,
+            showIconGuide = true,
             onConfirm = { uri ->
                 pendingCustomIcon = null
                 viewModel.importCustomIcon(uri)
@@ -260,7 +262,7 @@ private fun BrandingContent(
         }
 
         item {
-            BrandSettingSection("桌面图标", "默认使用原版图标，另有十二款猫咪图标可选。") {
+            BrandSettingSection("桌面图标", "为新版图标选择底色，或切换回旧版图标。") {
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     contentPadding = PaddingValues(vertical = 2.dp),
@@ -275,13 +277,13 @@ private fun BrandingContent(
                     }
                 }
                 Text(
-                    "当前：${settings.launcherIcon.displayName} · 左右滑动查看全部 ${LauncherIcon.entries.size} 款",
+                    "当前：${settings.launcherIcon.displayName}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 if (settings.launcherIcon != LauncherIcon.DEFAULT) {
                     TextButton(onClick = { onIconRequested(LauncherIcon.DEFAULT) }, enabled = !busy) {
-                        Text("恢复原版默认图标")
+                        Text("恢复默认图标")
                     }
                 }
                 Text(
@@ -496,11 +498,15 @@ private fun LauncherIconTile(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(7.dp),
         ) {
-            Box {
+            Box(Modifier.size(72.dp)) {
+                val background = icon.backgroundResource
                 Image(
                     painter = painterResource(icon.previewResource),
                     contentDescription = icon.displayName,
-                    modifier = Modifier.size(72.dp).clip(RoundedCornerShape(18.dp)),
+                    modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(18.dp)).then(
+                        if (background == null) Modifier
+                        else Modifier.background(colorResource(background)).padding(4.dp),
+                    ),
                 )
                 if (selected) {
                     Icon(

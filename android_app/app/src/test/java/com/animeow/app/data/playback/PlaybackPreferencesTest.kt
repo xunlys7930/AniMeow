@@ -48,10 +48,10 @@ class PlaybackPreferencesTest {
         val context = RuntimeEnvironment.getApplication()
         val prefs = PlaybackPreferences(context)
         assertEquals(PlaybackSettings(), prefs.read())
-        prefs.save(PlaybackSettings(1.5f, 30, true)); prefs.played("work-a", "seven")
+        prefs.save(PlaybackSettings(1.5f, 30, true)); prefs.played("work-a", "source-b")
         val reopened = PlaybackPreferences(context)
         assertEquals(PlaybackSettings(1.5f, 30, true), reopened.read())
-        assertEquals("seven", reopened.preferredSource("work-a")); assertNull(reopened.preferredSource("work-b"))
+        assertEquals("source-b", reopened.preferredSource("work-a")); assertNull(reopened.preferredSource("work-b"))
         assertThrows(IllegalArgumentException::class.java) { prefs.save(PlaybackSettings(4f, 30)) }
         context.getSharedPreferences("playback_preferences_v1", 0).edit().putFloat("speed", Float.NaN).putInt("skip", -1).commit()
         assertEquals(PlaybackSettings(1f, 10, true), reopened.read())
@@ -64,7 +64,7 @@ class PlaybackPreferencesTest {
         val reopened = PlaybackPreferences(context)
         assertFalse(reopened.read().autoMarkProgress)
         reopened.save(reopened.read().copy(speed = 1.5f, autoNext = true))
-        reopened.played("work", "seven")
+        reopened.played("work", "source-b")
         assertFalse(PlaybackPreferences(context).read().autoMarkProgress)
         reopened.save(reopened.read().copy(autoMarkProgress = true))
         assertTrue(PlaybackPreferences(context).read().autoMarkProgress)
@@ -73,9 +73,9 @@ class PlaybackPreferencesTest {
         val context = RuntimeEnvironment.getApplication()
         val prefs = PlaybackPreferences(context)
         prefs.save(PlaybackSettings(2f, 5, true))
-        repeat(501) { prefs.played("work-$it", "giri") }
+        repeat(501) { prefs.played("work-$it", "source-a") }
         assertEquals(500, context.getSharedPreferences("playback_preferences_v1", 0).all.keys.count { it.startsWith("source:") })
-        assertEquals("giri", prefs.preferredSource("work-500"))
+        assertEquals("source-a", prefs.preferredSource("work-500"))
         assertEquals(PlaybackSettings(2f, 5, true), prefs.read())
     }
     @Test fun nextEpisodeUsesCurrentLineAndDoesNotSkipSpecialsGapsOrLastEpisode() {

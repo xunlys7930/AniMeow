@@ -1,0 +1,73 @@
+.book-reader {
+  width: 94vw;
+  height: 92vh;
+  margin: auto;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  padding: 20px;
+}
+.book-reader[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.book-reader::backdrop {
+  background: #0007;
+}
+.book-reader header,
+.reader-spread {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.book-reader header strong {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.reader-spread {
+  min-height: 0;
+  flex: 1;
+  align-items: stretch;
+}
+.book-reader nav {
+  width: min(32%, 300px);
+  overflow: auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.book-reader nav > * {
+  flex-shrink: 0;
+}
+.book-reader nav :is(button, input) {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  height: auto;
+  padding: 7px;
+}
+.book-reader article {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  user-select: text;
+  overflow-wrap: anywhere;
+  background: var(--bg-surface);
+  border-radius: 12px;
+  overscroll-behavior: contain;
+}
+.book-reader article p {
+  max-width: 38em;
+  margin: 0.65em auto;
+  padding: 0 1.6em;
+  text-indent: 2em;
+}
+.book-reader article p:last-child {
+  margin-bottom: 72vh;
+}

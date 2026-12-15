@@ -195,9 +195,9 @@ class ConfigurationProfileRepository(
 
     private suspend fun applyUnchecked(configuration: ConfigurationBundle) {
         appearancePreferences.restore(configuration.appearance)
-        configuration.tracker?.let { trackerPreferences.save(it) }
+        if (configuration.tracker != null) trackerPreferences.update(configuration::trackerFor)
         configuration.discovery?.let { discoveryPreferences.save(it) }
-        configuration.calendar?.let { calendarPreferences.save(it) }
+        configuration.calendar?.let { calendarPreferences.save(it, preserveDateCovers = configuration.omittedCalendarDateCovers) }
         configuration.editor?.let { editorPreferences.save(it) }
         configuration.branding?.let { portable ->
             brandingPreferences.save(portable.applyTo(brandingPreferences.snapshot()))

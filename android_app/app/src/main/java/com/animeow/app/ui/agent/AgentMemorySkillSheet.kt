@@ -84,7 +84,13 @@ internal fun AgentMemorySkillSheet(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            item { Text(if (showSkills) "记忆与追番技能" else "角色记忆", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold) }
+            item {
+                Column {
+                    Text(if (showSkills) "记忆与追番技能" else "角色记忆", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(if (showSkills) "助手会话共用。常驻记忆会随对话提供给模型，归档后不再自动附加。"
+                        else "仅此角色使用。常驻记忆会随角色对话提供给模型。", style = MaterialTheme.typography.bodySmall)
+                }
+            }
             if (showSkills) {
                 item {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -139,7 +145,8 @@ internal fun AgentMemorySkillSheet(
                         ) {
                             OutlinedTextField(
                                 value = memContent,
-                                onValueChange = { memContent = it },
+                                onValueChange = { memContent = it.take(400) },
+                                supportingText = { Text("${memContent.length}/400") },
                                 label = { Text("记忆内容（例如：偏好原创悬疑、不看重度虐心结局）") },
                                 modifier = Modifier.fillMaxWidth(),
                                 minLines = 2,
@@ -227,7 +234,7 @@ internal fun AgentMemorySkillSheet(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("点击内置技能可填入输入框", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("点选技能只填入指令，发送后本轮使用，不会保存为长期记忆", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Button(
                                 onClick = {
                                     editingSkill = null

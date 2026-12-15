@@ -40,7 +40,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -162,6 +162,7 @@ import com.animeow.app.data.preferences.TRACKER_START_LAST_STATUS
 import com.animeow.app.data.preferences.TrackerSettings
 import com.animeow.app.ui.components.AnimeSharedOrigin
 import com.animeow.app.ui.components.LocalAnimeSharedTransitionState
+import com.animeow.app.ui.components.SeriesSharedOrigin
 import com.animeow.app.ui.components.StableModalBottomSheet
 import com.animeow.app.ui.components.WatchStatusBadge
 import com.animeow.app.ui.components.StatusBadgeControls
@@ -204,6 +205,15 @@ import kotlin.math.max
 
 // 追番首页的各种资料库布局（聚合、卡片流、海报墙、时间线、索引）与首页横向条。
 @Composable
+private fun trackerBottomPadding() = trackerEndSpace(
+    LocalFloatingNavigationInset.current, LocalTrackerSelectionMode.current,
+) + com.animeow.app.ui.visual.LocalVisualExtraBottomPadding.current
+
+// The selection toolbar already occupies its own row including the navigation inset.
+internal fun trackerEndSpace(inset: androidx.compose.ui.unit.Dp, selecting: Boolean) =
+    if (selecting) 8.dp else inset + 16.dp + 48.dp + 8.dp
+
+@Composable
 internal fun BentoLayout(
     header: @Composable () -> Unit,
     emptyContent: (@Composable () -> Unit)?,
@@ -236,19 +246,19 @@ internal fun BentoLayout(
     }
     if (trackerSettings.bentoCollectionLayout == BentoCollectionLayout.GRID) {
         val gridState = rememberLazyGridState()
+        com.animeow.app.ui.visual.VisualScroll(gridState)
         SeriesDragAutoScroll(gridState)
-        val gridSpacing = spacing.coerceAtMost(8.dp)
         LazyVerticalGrid(
             state = gridState,
             columns = GridCells.Fixed(gridColumns),
             contentPadding = PaddingValues(
-                start = (10 * densityScale).dp,
+                start = ((10 + (settings.sectionSpacing.dpValue - 4) * 0.5f) * densityScale).dp,
                 top = (4 * densityScale).dp,
-                end = (10 * densityScale).dp,
-                bottom = maxOf(72.dp, LocalFloatingNavigationInset.current + 16.dp),
+                end = ((10 + (settings.sectionSpacing.dpValue - 4) * 0.5f) * densityScale).dp,
+                bottom = trackerBottomPadding(),
             ),
-            horizontalArrangement = Arrangement.spacedBy(gridSpacing),
-            verticalArrangement = Arrangement.spacedBy(gridSpacing),
+            horizontalArrangement = Arrangement.spacedBy(spacing),
+            verticalArrangement = Arrangement.spacedBy(spacing),
         ) {
             item(key = "library-controls", span = { GridItemSpan(maxLineSpan) }) { header() }
             if (emptyContent != null) {
@@ -308,6 +318,7 @@ internal fun BentoLayout(
                             onClick = { onItemClick(item) },
                             onLongClick = { onItemLongClick(item) },
                             modifier = motionAnimateItem(enableFade = false),
+                            sharedOrigin = SeriesSharedOrigin.TRACKER,
                         )
                     }
                 }
@@ -316,14 +327,15 @@ internal fun BentoLayout(
         return
     }
     val dragScrollState = rememberLazyListState()
+    com.animeow.app.ui.visual.VisualScroll(dragScrollState)
     SeriesDragAutoScroll(dragScrollState)
     LazyColumn(
         state = dragScrollState,
         contentPadding = PaddingValues(
-            start = (10 * densityScale).dp,
+            start = ((10 + (settings.sectionSpacing.dpValue - 4) * 0.5f) * densityScale).dp,
             top = (4 * densityScale).dp,
-            end = (10 * densityScale).dp,
-            bottom = maxOf(72.dp, LocalFloatingNavigationInset.current + 16.dp),
+            end = ((10 + (settings.sectionSpacing.dpValue - 4) * 0.5f) * densityScale).dp,
+            bottom = trackerBottomPadding(),
         ),
         verticalArrangement = Arrangement.spacedBy(spacing),
     ) {
@@ -378,6 +390,7 @@ internal fun BentoLayout(
                             swipeEnabled = swipeEnabled,
                             onSwipe = onSwipe,
                             sharedOrigin = AnimeSharedOrigin.MAIN,
+                            seriesSharedOrigin = SeriesSharedOrigin.TRACKER,
                         )
                     }
                 }
@@ -398,6 +411,7 @@ internal fun BentoLayout(
                             swipeEnabled = swipeEnabled,
                             onSwipe = onSwipe,
                             sharedOrigin = AnimeSharedOrigin.MAIN,
+                            seriesSharedOrigin = SeriesSharedOrigin.TRACKER,
                         )
                     }
                 }
@@ -423,14 +437,15 @@ internal fun CardFeedLayout(
 ) {
     val densityScale = settings.densityFor("tracker").scale
     val dragScrollState = rememberLazyListState()
+    com.animeow.app.ui.visual.VisualScroll(dragScrollState)
     SeriesDragAutoScroll(dragScrollState)
     LazyColumn(
         state = dragScrollState,
         contentPadding = PaddingValues(
-            start = (12 * densityScale).dp,
+            start = ((12 + (settings.sectionSpacing.dpValue - 4) * 0.5f) * densityScale).dp,
             top = (6 * densityScale).dp,
-            end = (12 * densityScale).dp,
-            bottom = maxOf(72.dp, LocalFloatingNavigationInset.current + 16.dp),
+            end = ((12 + (settings.sectionSpacing.dpValue - 4) * 0.5f) * densityScale).dp,
+            bottom = trackerBottomPadding(),
         ),
         verticalArrangement = Arrangement.spacedBy(spacing),
     ) {
@@ -464,9 +479,52 @@ internal fun CardFeedLayout(
                             selected = item.memberAnimeIds.isNotEmpty() && item.memberAnimeIds.all(selectedIds::contains),
                             onClick = { onItemClick(item) },
                             onLongClick = { onItemLongClick(item) },
+                            sharedOrigin = SeriesSharedOrigin.TRACKER,
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+// Single-finger drags belong to scrolling, card actions and system navigation.
+// One two-finger gesture can commit at most one visible change, never across editing sessions.
+@Composable
+internal fun Modifier.posterColumnPinch(columns: Int, onColumnsChanged: (Int) -> Unit): Modifier {
+    if (com.animeow.app.ui.visual.LocalVisual.current?.history != null || LocalTrackerSelectionMode.current) return this
+    val visible = readableGridColumns(columns)
+    val maximum = readableGridColumns(6)
+    val onChange by rememberUpdatedState(onColumnsChanged)
+    return pointerInput(visible, maximum) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            var span = 0f
+            var committed = false
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val changes = event.changes
+                if (changes.any { !it.pressed || it.isConsumed } || changes.size > 2) break
+                if (changes.size == 1) {
+                    if (span > 0f || (changes.first().position - down.position).getDistance() > viewConfiguration.touchSlop) break
+                    continue
+                }
+                val distance = (changes[0].position - changes[1].position).getDistance()
+                if (!distance.isFinite()) break
+                changes.forEach { it.consume() }
+                if (committed) continue
+                if (span == 0f) {
+                    if (distance >= viewConfiguration.touchSlop) span = distance
+                    continue
+                }
+                if (abs(distance - span) < viewConfiguration.touchSlop) continue
+                val next = when {
+                    distance >= span * 1.16f -> visible - 1
+                    distance <= span * 0.86f -> visible + 1
+                    else -> continue
+                }
+                committed = true
+                if (next in 2..maximum) onChange(next)
             }
         }
     }
@@ -490,37 +548,20 @@ internal fun PosterGridLayout(
 ) {
     val densityScale = settings.densityFor("tracker").scale
     val dragScrollState = rememberLazyGridState()
+    com.animeow.app.ui.visual.VisualScroll(dragScrollState)
     SeriesDragAutoScroll(dragScrollState)
     LazyVerticalGrid(
         state = dragScrollState,
         columns = GridCells.Fixed(readableGridColumns(columns)),
-        modifier = Modifier
-            .fillMaxSize()
-            .pointerInput(settings.gridColumns) {
-                var zoomAccumulator = 1f
-                detectTransformGestures(panZoomLock = true) { _, _, zoom, _ ->
-                    if (!zoom.isFinite() || zoom <= 0f) return@detectTransformGestures
-                    zoomAccumulator *= zoom
-                    when {
-                        zoomAccumulator >= 1.16f -> {
-                            onColumnsChanged((settings.gridColumns - 1).coerceAtLeast(2))
-                            zoomAccumulator = 1f
-                        }
-                        zoomAccumulator <= 0.86f -> {
-                            onColumnsChanged((settings.gridColumns + 1).coerceAtMost(6))
-                            zoomAccumulator = 1f
-                        }
-                    }
-                }
-            },
+        modifier = Modifier.fillMaxSize().posterColumnPinch(columns, onColumnsChanged),
         contentPadding = PaddingValues(
-            start = (8 * densityScale).dp,
+            start = ((8 + (settings.sectionSpacing.dpValue - 4) * 0.5f) * densityScale).dp,
             top = (6 * densityScale).dp,
-            end = (8 * densityScale).dp,
-            bottom = maxOf(72.dp, LocalFloatingNavigationInset.current + 16.dp),
+            end = ((8 + (settings.sectionSpacing.dpValue - 4) * 0.5f) * densityScale).dp,
+            bottom = trackerBottomPadding(),
         ),
-        horizontalArrangement = Arrangement.spacedBy(spacing.coerceAtMost(8.dp)),
-        verticalArrangement = Arrangement.spacedBy(spacing.coerceAtMost(8.dp)),
+        horizontalArrangement = Arrangement.spacedBy(spacing),
+        verticalArrangement = Arrangement.spacedBy(spacing),
     ) {
         item(key = "library-controls", span = { GridItemSpan(maxLineSpan) }) { header() }
         if (emptyContent != null) {
@@ -552,6 +593,7 @@ internal fun PosterGridLayout(
                         onClick = { onItemClick(item) },
                         onLongClick = { onItemLongClick(item) },
                         modifier = motionAnimateItem(enableFade = false),
+                        sharedOrigin = SeriesSharedOrigin.TRACKER,
                     )
                 }
             }
@@ -586,19 +628,20 @@ internal fun TimelineLayout(
         buildTimelineGroups(items, trackerSettings.timelineGroupField, sort)
     }
     val dragScrollState = rememberLazyGridState()
+    com.animeow.app.ui.visual.VisualScroll(dragScrollState)
     SeriesDragAutoScroll(dragScrollState)
     LazyVerticalGrid(
         state = dragScrollState,
         columns = GridCells.Fixed(readableGridColumns(columns)),
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
-            start = (8 * densityScale).dp,
+            start = ((8 + (settings.sectionSpacing.dpValue - 4) * 0.5f) * densityScale).dp,
             top = (6 * densityScale).dp,
-            end = (8 * densityScale).dp,
-            bottom = maxOf(72.dp, LocalFloatingNavigationInset.current + 16.dp),
+            end = ((8 + (settings.sectionSpacing.dpValue - 4) * 0.5f) * densityScale).dp,
+            bottom = trackerBottomPadding(),
         ),
-        horizontalArrangement = Arrangement.spacedBy(spacing.coerceAtMost(8.dp)),
-        verticalArrangement = Arrangement.spacedBy(spacing.coerceAtMost(8.dp)),
+        horizontalArrangement = Arrangement.spacedBy(spacing),
+        verticalArrangement = Arrangement.spacedBy(spacing),
     ) {
         item(key = "library-controls", span = { GridItemSpan(maxLineSpan) }) { header() }
         if (emptyContent != null) {
@@ -652,6 +695,7 @@ internal fun TimelineLayout(
                             onClick = { onItemClick(item) },
                             onLongClick = { onItemLongClick(item) },
                             modifier = motionAnimateItem(enableFade = false),
+                            sharedOrigin = SeriesSharedOrigin.TRACKER,
                         )
                     }
                 }
@@ -758,6 +802,7 @@ internal fun CompactIndexLayout(
 ) {
     val densityScale = settings.densityFor("tracker").scale
     val listState = rememberLazyListState()
+    com.animeow.app.ui.visual.VisualScroll(listState)
     SeriesDragAutoScroll(listState)
     val coroutineScope = rememberCoroutineScope()
     val indexTransliterator = remember {
@@ -803,12 +848,12 @@ internal fun CompactIndexLayout(
             state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
-                start = (12 * densityScale).dp,
+                start = ((12 + (settings.sectionSpacing.dpValue - 4) * 0.5f) * densityScale).dp,
                 top = (6 * densityScale).dp,
                 end = if (alphabeticIndexEnabled) 40.dp else (12 * densityScale).dp,
-                bottom = maxOf(72.dp, LocalFloatingNavigationInset.current + 16.dp),
+                bottom = trackerBottomPadding(),
             ),
-            verticalArrangement = Arrangement.spacedBy(spacing.coerceAtMost(7.dp)),
+            verticalArrangement = Arrangement.spacedBy(spacing),
         ) {
             item(key = "library-controls") { header() }
             if (emptyContent != null) {
@@ -832,6 +877,7 @@ internal fun CompactIndexLayout(
                                     swipeEnabled = swipeEnabled,
                                     onSwipe = onSwipe,
                                     sharedOrigin = AnimeSharedOrigin.MAIN,
+                                    seriesSharedOrigin = SeriesSharedOrigin.TRACKER,
                                 )
                             }
                         }
@@ -854,6 +900,7 @@ internal fun CompactIndexLayout(
                                 swipeEnabled = swipeEnabled,
                                 onSwipe = onSwipe,
                                 sharedOrigin = AnimeSharedOrigin.MAIN,
+                                seriesSharedOrigin = SeriesSharedOrigin.TRACKER,
                             )
                         }
                     }
@@ -1008,6 +1055,7 @@ internal fun CompactIndexRow(
     swipeEnabled: Boolean,
     onSwipe: (AnimeEntity, SwipeAction) -> Unit,
     sharedOrigin: String? = null,
+    seriesSharedOrigin: String? = null,
 ) {
     when (item) {
         is LibraryDisplayItem.AnimeItem -> CompactAnimeRow(
@@ -1029,6 +1077,7 @@ internal fun CompactIndexRow(
             selected = item.memberAnimeIds.isNotEmpty() && item.memberAnimeIds.all(selectedIds::contains),
             onClick = { onItemClick(item) },
             onLongClick = { onItemLongClick(item) },
+            sharedOrigin = seriesSharedOrigin,
         )
     }
 }
@@ -1071,20 +1120,6 @@ internal fun WatchingAnimeStrip(
 ) {
     val densityScale = settings.densityFor("tracker").scale
     val itemScale = settings.densityFor("tracker").itemScale
-    if (settings.frontendMode == com.animeow.app.ui.theme.FrontendMode.LEGACY) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            SectionHeader("继续记录", "最近记录 · ${animes.size} 部")
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                items(animes, key = AnimeEntity::id) { anime ->
-                    Box(Modifier.width((304 * itemScale).dp).then(motionAnimateItem(enableFade = false))) {
-                        ClassicAnimeListCard(anime, settings, trackerSettings, anime.id in selectedIds,
-                            { onClick(anime) }, { onLongClick(anime) }, { onCheckIn(anime) }, false, { _, _ -> })
-                    }
-                }
-            }
-        }
-        return
-    }
     val sharedTransitionState = LocalAnimeSharedTransitionState.current
     Column(verticalArrangement = Arrangement.spacedBy((10 * densityScale).dp)) {
         SectionHeader("正在追", "按最近操作排序 · ${animes.size} 部")

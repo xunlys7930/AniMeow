@@ -42,7 +42,7 @@ class PageTransitionUiTest {
     }
 
     @Test fun transparentPagesDoNotShowThroughDuringReducedCardTransition() {
-        verifyFadeThrough(PageTransitions(PageTransitionStyle.CARD_STACK, MotionLevel.REDUCED, transparentPages = true))
+        verifyFadeThrough(PageTransitions(PageTransitionStyle.REFINED_SLIDE, MotionLevel.REDUCED, transparentPages = true))
     }
 
     private fun verifyFadeThrough(transitions: PageTransitions) {

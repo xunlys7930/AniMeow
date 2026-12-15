@@ -79,6 +79,35 @@ class BangumiUploadUiTest {
         assertFalse(entry.optString("message").contains("token-secret"))
         draw(activity, "upload-uncertain-dark-landscape-large", 1520, 720)
         scrollTo("读取完整收藏对比").assertIsEnabled()
+        val attempts = remote.applied.size
+        scrollTo("只核对 1 项上传结果").performClick()
+        await { !model.state.value.reading && model.state.value.report?.contains("checked_at") == true }
+        scrollTo("远端值不一致或未找到，仍待核实").assertIsDisplayed()
+        assertEquals(listOf(1L), remote.checkedIds)
+        assertEquals(attempts, remote.applied.size)
+        scrollTo("重新读取核对（不上传）").performClick()
+        await { model.state.value.preview != null }
+        assertEquals(attempts, remote.applied.size)
+        assertEquals(0, model.state.value.selectedCount)
+    }
+
+    @Test fun adoptAllIncludesReviewsAndRestoresLocalSnapshot() = scene { activity, model, remote, db ->
+        val original = runBlocking { db.libraryDao().getAnime(1)!! }
+        remote.rows[1] = uploadFixtureRow(1, type = 2)
+        compose.runOnIdle { model.read() }
+        await { model.state.value.preview != null }
+        scrollTo("以 Bangumi 为准").performClick()
+        assertTrue(model.state.value.choices.values.single().downloadComment)
+        draw(activity, "merge-direction-preview")
+        compose.onNodeWithText("核对并确认合并").performClick()
+        compose.onNodeWithText("确认合并", substring = false).performClick()
+        await { !model.state.value.uploading && model.state.value.preview == null }
+        assertEquals("合成私密短评", runBlocking { db.libraryDao().getAnime(1)!! }.review)
+        scrollTo("恢复合并前的本机记录").performClick()
+        compose.onNodeWithText("确认恢复").performClick()
+        await { !model.state.value.uploading }
+        assertEquals(original.review.orEmpty(), runBlocking { db.libraryDao().getAnime(1)!! }.review.orEmpty())
+        assertTrue(remote.applied.isEmpty())
     }
 
     @Test fun adoptingRemoteRatingRequiresConfirmationAndDoesNotUploadIt() = scene(rate = 85) { activity, model, remote, db ->
@@ -115,6 +144,23 @@ class BangumiUploadUiTest {
         assertTrue(remote.applied.isEmpty())
     }
 
+    @Test fun addCurrentRemoteResultsRequiresConfirmationAndLeavesUploadSelectionIntact() = scene { _, model, remote, db ->
+        for (id in 2L..4L) remote.rows[id] = uploadFixtureRow(id).put("title", "作品$id")
+        compose.runOnIdle { model.compareOnly() }
+        await { model.state.value.preview != null }
+        scrollTo("仅选待新建收藏 (1)").performClick()
+        val choices = model.state.value.choices
+        scrollTo("仅 Bangumi (3)").performClick()
+        scrollTo("全选当前结果（3）").performClick()
+        compose.onNodeWithText("添加 3 部到本机").performClick()
+        assertEquals(1, runBlocking { db.libraryDao().getAllAnimesIncludingDeleted().size })
+        compose.onNodeWithText("确认添加").performClick()
+        await { !model.state.value.busy && model.state.value.preview?.remoteOnly?.isEmpty() == true }
+        assertEquals(4, runBlocking { db.libraryDao().getAllAnimesIncludingDeleted().size })
+        assertEquals(choices, model.state.value.choices)
+        assertTrue(remote.applied.isEmpty())
+    }
+
     @Test fun remoteOnlyCollectionIsCreatedOnlyAfterExplicitConfirmation() = scene { activity, model, remote, db ->
         remote.rows[42] = uploadFixtureRow(42).put("title", "仅远端的合成作品")
         compose.runOnIdle { model.read() }; await { model.state.value.preview != null }
@@ -123,7 +169,8 @@ class BangumiUploadUiTest {
         draw(activity, "merge-remote-import-confirm-large")
         assertEquals(1, runBlocking { db.libraryDao().getAllAnimesIncludingDeleted().size })
         compose.onNodeWithText("确认添加").performClick()
-        await { !model.state.value.uploading && model.state.value.preview == null }
+        await { !model.state.value.busy && model.state.value.preview?.remoteOnly?.isEmpty() == true }
+        scrollTo("当前分类下没有仅存在于 Bangumi 的收藏。").assertIsDisplayed()
         assertEquals(2, runBlocking { db.libraryDao().getAllAnimesIncludingDeleted().size })
         assertTrue(remote.applied.isEmpty())
         assertEquals(0, runBlocking { db.libraryDao().getAllAnimesIncludingDeleted().single { it.externalId == "42" }.watchedEpisodes })
@@ -151,19 +198,19 @@ class BangumiUploadUiTest {
         assertEquals(0, model.state.value.selectedCount); assertTrue(remote.applied.isEmpty())
     }
 
-    @Test fun stoppingFinishesCurrentItemAndDoesNotStartTheNextOne() = scene(two = true) { _, model, remote, _ ->
+    @Test fun stoppingSettlesBothInFlightItems() = scene(two = true) { _, model, remote, _ ->
         val entered = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
-        remote.onApply = { entered.complete(Unit); release.await() }
+        remote.onApply = { if (remote.applied.size == 2) entered.complete(Unit); release.await() }
         compose.runOnIdle { model.read() }; await { model.state.value.preview != null }
         scrollTo("仅选待新建收藏 (2)").performClick()
         compose.onNodeWithText("核对并确认合并").performClick()
         compose.onNodeWithText("确认合并", substring = false).performClick()
         await { entered.isCompleted }
-        scrollTo("完成当前项后停止").performClick()
+        scrollTo("完成已开始的作品后停止").performClick()
         assertTrue(model.state.value.stopping)
         release.complete(Unit)
         await { !model.state.value.uploading }
-        assertEquals(1, remote.applied.size)
+        assertEquals(2, remote.applied.size)
         assertEquals("stopped", JSONObject(model.state.value.report!!).getString("state"))
     }
 

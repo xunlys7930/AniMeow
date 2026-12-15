@@ -6843,17 +6843,13 @@ html[data-popout-transparent="true"] #root {
 .brand-app-icon {
   width: 26px;
   height: 26px;
-  border-radius: 7px;
   object-fit: cover;
   flex-shrink: 0;
-  border: 1px solid var(--border-subtle);
-  box-shadow: var(--shadow-btn);
 }
 
 .brand-app-icon.is-sm {
   width: 20px;
   height: 20px;
-  border-radius: 5px;
 }
 
 .topbar-account-btn {
@@ -6886,23 +6882,6 @@ html[data-popout-transparent="true"] #root {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.tree-sub-toggle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 14px;
-  height: 16px;
-  font-size: 0.7692rem;
-  color: var(--text-muted);
-  border-radius: 3px;
-  flex-shrink: 0;
-}
-
-.tree-sub-toggle:hover {
-  color: var(--text-primary);
-  background: var(--bg-hover);
 }
 
 .sync-three-step-tip {

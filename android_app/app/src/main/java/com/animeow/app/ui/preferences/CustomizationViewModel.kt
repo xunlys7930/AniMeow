@@ -1,5 +1,7 @@
 package com.animeow.app.ui.preferences
 
+import com.animeow.app.ui.visual.VisualDraft
+import com.animeow.app.ui.visual.keepOtherLayouts
 import android.app.Application
 import android.net.Uri
 import com.animeow.app.AniMeowApplication
@@ -10,6 +12,7 @@ import com.animeow.app.data.cloud.uploadDeviceBackup
 import com.animeow.app.data.fonts.AppFontStore
 import com.animeow.app.data.fonts.ImportedAppFont
 import com.animeow.app.ui.theme.AppFontChoice
+import com.animeow.app.ui.theme.withPageDensity
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.animeow.app.data.preferences.AppearancePreferences
@@ -58,6 +61,7 @@ import kotlinx.coroutines.sync.withLock
 
 data class CustomizationUiState(
     val fonts: List<ImportedAppFont> = emptyList(),
+    val fontPreview: ImportedAppFont? = null,
     val profiles: List<ConfigurationProfile> = emptyList(),
     val canUndo: Boolean = false,
     val hasChanges: Boolean = false,
@@ -67,8 +71,6 @@ data class CustomizationUiState(
     val pendingProfile: ConfigurationProfile? = null,
     val pendingProfileIsSaved: Boolean = false,
     val pendingChanges: List<com.animeow.app.data.preferences.AppearanceChange> = emptyList(),
-    val confirmClassicSuite: Boolean = false,
-    val classicUndoDeadline: Long? = null,
     val cloudConfigured: Boolean = false,
     val cloudUsername: String? = null,
     val cloudSaving: Boolean = false,
@@ -91,6 +93,20 @@ class CustomizationViewModel @JvmOverloads constructor(
     private val cloudSyncPreferences by lazy { CloudSyncPreferences(application) }
     private val mutationMutex = Mutex()
     private val draft = CustomizationDraft()
+    private val wallpaperCandidates = mutableSetOf<String>()
+
+    // Keep files needed by undo, discard or a saved local profile. Cleanup is optional:
+    // failure to read a profile must never turn a completed settings write into a failure.
+    private suspend fun releaseWallpapers(current: ConfigurationBundle) {
+        if (wallpaperCandidates.isEmpty()) return
+        runCatchingCancellable {
+            val retained = draft.wallpaperReferences().toMutableSet()
+            current.appearance.backgroundImagePath?.let(retained::add)
+            profiles.list().mapNotNullTo(retained) { it.settings.backgroundImagePath }
+            wallpaperStore.discardUnused(wallpaperCandidates.toSet(), retained)
+            wallpaperCandidates.retainAll(retained)
+        }
+    }
 
     val settings: StateFlow<AppearanceSettings> = preferences.settings.stateIn(
         scope = viewModelScope,
@@ -126,9 +142,11 @@ class CustomizationViewModel @JvmOverloads constructor(
         runCatchingCancellable {
             mutationMutex.withLock {
                 val current = profiles.snapshotCurrent()
+                val applied = draft.original?.let { com.animeow.app.data.preferences.appearanceChanges(it, current) }.orEmpty()
                 draft.commit(current)
-                finishClassicUndo()
                 updateDraftState(current)
+                releaseWallpapers(current)
+                com.animeow.app.data.preferences.SettingsShortcuts(getApplication()).record(applied)
             }
         }.fold(
             onSuccess = {
@@ -174,8 +192,8 @@ class CustomizationViewModel @JvmOverloads constructor(
             onSuccess = {
                 mutationMutex.withLock {
                     draft.discarded()
-                    finishClassicUndo()
                     updateDraftState(snapshot)
+                    releaseWallpapers(snapshot)
                 }
                 _uiState.value = _uiState.value.copy(busy = false)
                 onComplete()
@@ -196,8 +214,8 @@ class CustomizationViewModel @JvmOverloads constructor(
                 val target = draft.undoTarget ?: return@withLock
                 profiles.applyConfiguration(target)
                 draft.undoCompleted()
-                finishClassicUndo()
                 updateDraftState(target)
+                releaseWallpapers(target)
             }
         }.onFailure { error ->
             _uiState.value = _uiState.value.copy(message = error.message ?: "撤销失败")
@@ -232,7 +250,7 @@ class CustomizationViewModel @JvmOverloads constructor(
     fun setDetailProgressMode(value: com.animeow.app.ui.theme.DetailProgressMode) = mutate { it.copy(detailProgressMode = value) }
     fun setDensity(value: ContentDensity) = mutate { it.copy(contentDensity = value) }
     fun setPageDensity(page: String, value: ContentDensity?) = mutate {
-        it.copy(pageDensities = if (value == null) it.pageDensities - page else it.pageDensities + (page to value))
+        it.withPageDensity(page, value)
     }
 
     fun refreshCloudAccount() {
@@ -262,46 +280,12 @@ class CustomizationViewModel @JvmOverloads constructor(
     fun setHighContrast(value: Boolean) = mutate { it.copy(highContrast = value) }
     fun applySuite(value: com.animeow.app.ui.theme.AppearanceSuite) = viewModelScope.launch {
         if (_uiState.value.busy) return@launch
-        if (value == com.animeow.app.ui.theme.AppearanceSuite.CLASSIC && preferences.snapshot().frontendMode != com.animeow.app.ui.theme.FrontendMode.LEGACY) {
-            _uiState.value = _uiState.value.copy(confirmClassicSuite = true)
-        } else {
-            mutate(successMessage = "已预览“${value.label}”，可继续微调或撤销") { value.apply(it) }.join()
+        runBusy {
+            mutationMutex.withLock { applyConfigurationNow(value.preview(profiles.snapshotCurrent())) }
+            "已预览“${value.label}”，可继续微调或撤销"
         }
     }
 
-    fun dismissClassicSuite() { _uiState.value = _uiState.value.copy(confirmClassicSuite = false) }
-
-    fun confirmClassicSuite() = viewModelScope.launch {
-        if (_uiState.value.busy || !_uiState.value.confirmClassicSuite) return@launch
-        _uiState.value = _uiState.value.copy(confirmClassicSuite = false, busy = true)
-        runCatchingCancellable {
-            mutationMutex.withLock {
-                mutateNow(classic = true) { com.animeow.app.ui.theme.AppearanceSuite.CLASSIC.apply(it) }
-                _uiState.value = _uiState.value.copy(message = null, classicUndoDeadline = android.os.SystemClock.elapsedRealtime() + 5_000)
-            }
-        }.onFailure { _uiState.value = _uiState.value.copy(message = it.message ?: "切换失败") }
-        _uiState.value = _uiState.value.copy(busy = false)
-    }
-
-    fun undoClassicSuite() = viewModelScope.launch {
-        runCatchingCancellable {
-            mutationMutex.withLock {
-                val deadline = _uiState.value.classicUndoDeadline ?: return@withLock
-                val before = draft.classicTarget ?: return@withLock
-                if (android.os.SystemClock.elapsedRealtime() > deadline) return@withLock
-                profiles.applyConfiguration(before)
-                draft.classicUndoCompleted()
-                finishClassicUndo()
-                _uiState.value = _uiState.value.copy(classicUndoDeadline = null, message = "已恢复切换前的设置")
-                updateDraftState(before)
-            }
-        }.onFailure { _uiState.value = _uiState.value.copy(message = it.message ?: "撤销失败") }
-    }
-
-    fun finishClassicUndo() {
-        draft.finishClassicUndo()
-        _uiState.value = _uiState.value.copy(classicUndoDeadline = null)
-    }
     fun setHomeModuleVisible(module: com.animeow.app.data.preferences.HomeModule, visible: Boolean) = mutateTracker { it.withModuleVisible(module, visible) }
     fun moveHomeModule(module: com.animeow.app.data.preferences.HomeModule, offset: Int) = mutateTracker { current ->
         val order = current.homeModuleOrder.toMutableList()
@@ -335,14 +319,16 @@ class CustomizationViewModel @JvmOverloads constructor(
         it.copy(appFontChoice = AppFontChoice.CUSTOM, customFontId = font.id, customFontName = font.name)
     }
 
+    fun previewFont(font: ImportedAppFont?) {
+        _uiState.value = _uiState.value.copy(fontPreview = font)
+    }
+
     fun importFont(uri: Uri) = viewModelScope.launch {
         runBusy {
             val font = fontStore.import(uri)
-            mutationMutex.withLock {
-                mutateNow { it.copy(appFontChoice = AppFontChoice.CUSTOM, customFontId = font.id, customFontName = font.name) }
-            }
-            _uiState.value = _uiState.value.copy(fonts = fontStore.list())
-            "字体已导入并预览，点击“应用”保留本次选择"
+            val fonts = fontStore.list()
+            _uiState.value = _uiState.value.copy(fonts = fonts, fontPreview = font)
+            "字体已导入本机，可预览后选择是否使用"
         }
     }
 
@@ -387,20 +373,16 @@ class CustomizationViewModel @JvmOverloads constructor(
             mutationMutex.withLock {
                 mutateNow { it.copy(backgroundImagePath = path) }
             }
-            wallpaperStore.cleanupOldWallpapers(path)
-            "背景壁纸已应用"
+            "已预览新壁纸，应用后保留"
         }
     }
 
     fun removeWallpaper() = viewModelScope.launch {
         runBusy {
             mutationMutex.withLock {
-                val currentPath = profiles.snapshotCurrent().appearance.backgroundImagePath
-                wallpaperStore.discard(currentPath)
                 mutateNow { it.copy(backgroundImagePath = null) }
             }
-            wallpaperStore.cleanupOldWallpapers(null)
-            "背景壁纸已移除"
+            "已移除壁纸，可撤销"
         }
     }
 
@@ -421,7 +403,7 @@ class CustomizationViewModel @JvmOverloads constructor(
     fun setDetailCardStyle(value: DetailCardStyle) = mutate { it.copy(detailCardStyle = value) }
     fun setProfileSearchStyle(value: ProfileSearchStyle) = mutate { it.copy(profileSearchStyle = value) }
     fun setClipboardShareDetection(value: Boolean) = mutate { it.copy(clipboardShareDetection = value) }
-    fun setNavigationBarStyle(value: NavigationBarStyle) = mutate { if (it.frontendMode == com.animeow.app.ui.theme.FrontendMode.LEGACY) it.copy(legacyNavigationBarStyle = value) else it.copy(navigationBarStyle = value) }
+    fun setNavigationBarStyle(value: NavigationBarStyle) = mutate { it.copy(navigationBarStyle = value) }
     fun setFloatingBarHorizontalMargin(value: Int) = mutate { it.copy(floatingBarHorizontalMargin = value) }
     fun setFloatingBarBottomMargin(value: Int) = mutate { it.copy(floatingBarBottomMargin = value) }
     fun setFloatingBarCornerRadius(value: Int) = mutate { it.copy(floatingBarCornerRadius = value) }
@@ -442,6 +424,25 @@ class CustomizationViewModel @JvmOverloads constructor(
     fun randomizeAccent() = mutate(successMessage = "已更换强调色；系统动态色已自动关闭") { current ->
         current.copy(accentColor = randomAccent(current.accentColor), useDynamicColor = false)
     }
+    internal fun revealCoverFill(target: CoverFillTarget) = viewModelScope.launch {
+        if (_uiState.value.busy) return@launch
+        runCatchingCancellable {
+            mutationMutex.withLock {
+                val before = profiles.snapshotCurrent()
+                val tracker = requireNotNull(before.tracker)
+                val (appearance, next) = target.reveal(before.appearance, tracker)
+                if (before.appearance == appearance && tracker == next) return@withLock
+                // Both halves belong to one user action. Exclude unrelated profile sections.
+                val cards = VisualDraft(appearance, next).keepOtherLayouts(VisualDraft(before.appearance, tracker))
+                profiles.applyConfiguration(ConfigurationBundle(appearance, cards.tracker.takeIf { it != tracker }))
+                recordApplied(before, profiles.snapshotCurrent())
+            }
+        }.onFailure { error ->
+            _uiState.value = _uiState.value.copy(message = error.message ?: "封面显示设置保存失败")
+        }
+    }
+
+    internal fun setCoverFill(target: CoverFillTarget, value: Float) = mutateTracker { target.update(it, value) }
     fun setTrackerInfoTextOpacity(value: Float) = mutateTracker { it.copy(infoTextOpacity = value) }
     fun setStatusBadgeBackground(value: com.animeow.app.data.preferences.StatusBadgeBackground) = mutateTracker { it.copy(statusBadgeBackground = value) }
     fun setStatusBadgeCustomColor(value: Long) = mutateTracker { it.copy(statusBadgeCustomColor = value) }
@@ -453,6 +454,7 @@ class CustomizationViewModel @JvmOverloads constructor(
     }
     fun setTrackerCoverImageOpacity(value: Float) = mutateTracker { it.copy(coverImageOpacity = value) }
     fun setTrackerCoverSaturation(value: Float) = mutateTracker { it.copy(coverSaturation = value) }
+    fun setShowBangumiCardRating(value: Boolean) = mutateTracker { it.copy(showBangumiCardRating = value) }
     fun setShowStatusCount(value: Boolean) = mutateTracker { it.copy(showStatusCount = value) }
     fun setTimelineGroupField(value: com.animeow.app.ui.theme.TimelineGroupField) = mutateTracker { it.copy(timelineGroupField = value) }
     fun setCardSwipeActionsEnabled(value: Boolean) = mutate { it.copy(cardSwipeActionsEnabled = value) }
@@ -468,7 +470,7 @@ class CustomizationViewModel @JvmOverloads constructor(
     fun setShowAgentEntryInHome(value: Boolean) = mutate { it.copy(showAgentEntryInHome = value) }
     fun setShowAgentEntryInProfile(value: Boolean) = mutate { it.copy(showAgentEntryInProfile = value) }
     fun setShowAgentEntryInDetail(value: Boolean) = mutate { it.copy(showAgentEntryInDetail = value) }
-    fun setCalendarPreset(value: CalendarLayoutPreset) = mutate { if (it.frontendMode == com.animeow.app.ui.theme.FrontendMode.LEGACY) it.copy(legacyCalendarLayoutPreset = value) else it.copy(calendarLayoutPreset = value) }
+    fun setCalendarPreset(value: CalendarLayoutPreset) = mutate { it.copy(calendarLayoutPreset = value) }
 
     private fun randomAccent(current: Long?): Long =
         RANDOM_ACCENTS.shuffled().firstOrNull { it != current } ?: RANDOM_ACCENTS.first()
@@ -507,7 +509,12 @@ class CustomizationViewModel @JvmOverloads constructor(
     fun importProfile(uri: Uri) = viewModelScope.launch {
         runBusy {
             val profile = profiles.import(uri, persist = false)
-            previewProfile(profile, alreadySaved = false)
+            // Shared profiles never contain an image. Ignore any foreign device path,
+            // including paths left in older exports.
+            val local = profiles.snapshotCurrent().appearance.backgroundImagePath
+            previewProfile(profile.copy(configuration = profile.configuration.copy(
+                appearance = profile.settings.copy(backgroundImagePath = local),
+            )), alreadySaved = false)
             "已读取配置，请查看导入对照"
         }
     }
@@ -574,12 +581,17 @@ class CustomizationViewModel @JvmOverloads constructor(
         )
     }
 
-    private suspend fun mutateNow(classic: Boolean = false, transform: (AppearanceSettings) -> AppearanceSettings) {
+    private suspend fun mutateNow(transform: (AppearanceSettings) -> AppearanceSettings) {
         val current = profiles.snapshotCurrent()
         val updated = transform(current.appearance)
         if (updated == current.appearance) return
-        preferences.restore(updated)
-        recordApplied(current, current.copy(appearance = updated), classic)
+        val tracker = current.tracker
+        val next = tracker?.let {
+            VisualDraft(updated, it).keepOtherLayouts(VisualDraft(current.appearance, it)).tracker
+        }
+        if (next == tracker) preferences.restore(updated)
+        else profiles.applyConfiguration(ConfigurationBundle(updated, next))
+        recordApplied(current, current.copy(appearance = updated, tracker = next))
     }
 
     private fun mutateTracker(transform: (TrackerSettings) -> TrackerSettings) = viewModelScope.launch {
@@ -588,7 +600,8 @@ class CustomizationViewModel @JvmOverloads constructor(
             mutationMutex.withLock {
                 val current = profiles.snapshotCurrent()
                 val currentTracker = current.tracker ?: trackerPreferences.snapshot()
-                val updated = transform(currentTracker).normalized()
+                val updated = VisualDraft(current.appearance, transform(currentTracker).normalized())
+                    .keepOtherLayouts(VisualDraft(current.appearance, currentTracker)).tracker
                 if (updated == currentTracker) return@withLock
                 trackerPreferences.save(updated)
                 recordApplied(current, current.copy(tracker = updated))
@@ -638,8 +651,12 @@ class CustomizationViewModel @JvmOverloads constructor(
         )
     }
 
-    private fun recordApplied(before: ConfigurationBundle, after: ConfigurationBundle, classic: Boolean = false) {
-        if (com.animeow.app.data.preferences.appearanceChanges(before, after).isNotEmpty()) draft.record(before, classic)
+    private fun recordApplied(before: ConfigurationBundle, after: ConfigurationBundle) {
+        if (before.appearance.backgroundImagePath != after.appearance.backgroundImagePath) {
+            before.appearance.backgroundImagePath?.let(wallpaperCandidates::add)
+            after.appearance.backgroundImagePath?.let(wallpaperCandidates::add)
+        }
+        if (com.animeow.app.data.preferences.appearanceChanges(before, after).isNotEmpty()) draft.record(before)
         updateDraftState(after)
     }
 

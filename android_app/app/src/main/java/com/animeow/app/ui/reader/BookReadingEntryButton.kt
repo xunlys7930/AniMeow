@@ -4,6 +4,7 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -27,6 +28,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import com.animeow.app.data.reader.BookReadingStateEntity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -90,72 +93,15 @@ fun BookReadingEntryButton(
                 ) {
                     Icon(AppIcons.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("从 Novelia 获取小说")
+                    Text("获取小说")
                 }
             }
             NoveliaOfflineVolumes(anime)
-            if (state != null && state.hasLocalBook) {
-                val chapterLabel = state.chapterTitle?.takeIf(String::isNotBlank)
-                    ?: "第 ${state.chapterIndex + 1} 章"
-                val percentLabel = String.format("%.1f%%", state.progressPermille / 10f)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Icon(AppIcons.Book, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (state.lastReadAt != null || state.progressPermille > 0) "继续阅读 · $chapterLabel" else "开始阅读 · ${state.fileFormat ?: "电子书"}",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = "${state.fileFormat ?: "本地文件"} · 第 ${state.chapterIndex + 1}/${state.totalChapters.coerceAtLeast(1)} 章（$percentLabel）",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Button(onClick = { context.startActivity(BookReaderActivity.intent(context, anime.id)) }) {
-                        Text(if (state.progressPermille > 0) "继续阅读" else "开始阅读")
-                    }
-                }
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Icon(AppIcons.Book, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (state != null && state.totalChapters > 0) {
-                                "云端记录：${state.chapterTitle ?: "第 ${state.chapterIndex + 1} 章"}"
-                            } else {
-                                "本地电子书"
-                            },
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = if (state != null && state.totalChapters > 0) {
-                                "重新选择本机上的 TXT / EPUB 文件即可从原位置继续阅读"
-                            } else {
-                                "支持打开本机 TXT / EPUB（含轻小说插图）"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    OutlinedButton(onClick = { picker.launch(arrayOf("application/epub+zip", "text/plain", "*/*")) }) {
-                        Text("选择电子书")
-                    }
-                }
-            }
+            LocalBookEntry(
+                state = state,
+                onRead = { context.startActivity(BookReaderActivity.intent(context, anime.id)) },
+                onPick = { picker.launch(arrayOf("application/epub+zip", "text/plain", "*/*")) },
+            )
 
             if (state != null && state.hasLegadoLink) {
                 val legadoChapter = state.legadoChapterTitle?.takeIf(String::isNotBlank)
@@ -199,6 +145,56 @@ fun BookReadingEntryButton(
                         label = { Text(if (state?.hasLegadoLink == true) "更新《开源阅读》进度" else "从《开源阅读》同步") },
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun LocalBookEntry(state: BookReadingStateEntity?, onRead: () -> Unit, onPick: () -> Unit) {
+    val local = state?.hasLocalBook == true
+    val started = state != null && (!state.lastReadAt.isNullOrBlank() || state.progressPermille > 0 ||
+        state.chapterIndex > 0 || state.blockIndex > 0 || state.charOffset > 0)
+    val chapter = (state?.chapterIndex ?: 0).coerceAtLeast(0).toLong() + 1
+    val total = state?.totalChapters?.takeIf { it >= chapter }
+    val position = if (total != null) "第 $chapter/$total 章" else "第 $chapter 章"
+    val chapterName = state?.chapterTitle?.trim()?.takeIf { it.isNotEmpty() }
+    val title = when {
+        local -> chapterName ?: state.localFileName?.takeIf { it.isNotBlank() } ?: "本地电子书"
+        started || total != null -> "云端记录 · ${chapterName ?: position}"
+        else -> "本地电子书"
+    }
+    val progress = (state?.progressPermille ?: 0).coerceIn(0, 1000)
+    val summary = when {
+        local -> "${state.fileFormat?.takeIf { it.isNotBlank() } ?: "本地文件"} · $position · ${progress / 10}.${progress % 10}%"
+        started || total != null -> "选择相同版本的 TXT 或 EPUB 文件，从上次位置继续阅读"
+        else -> "支持本机 TXT 和 EPUB 文件，含轻小说插图"
+    }
+    val info: @Composable (Modifier) -> Unit = { modifier ->
+        Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Icon(AppIcons.Book, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+    val action: @Composable (Modifier) -> Unit = { modifier ->
+        if (local) Button(onClick = onRead, modifier = modifier) {
+            Text(if (started) "继续阅读" else "开始阅读")
+        } else OutlinedButton(onClick = onPick, modifier = modifier) { Text("选择电子书") }
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        if (maxWidth < (338f * LocalDensity.current.fontScale).dp) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                info(Modifier.fillMaxWidth())
+                action(Modifier.fillMaxWidth())
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                info(Modifier.weight(1f))
+                action(Modifier)
             }
         }
     }

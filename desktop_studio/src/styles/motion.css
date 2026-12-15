@@ -397,6 +397,80 @@
   opacity: 0.86;
 }
 
+.sidebar-status-toggle {
+  width: 100%;
+  min-height: 26px;
+  gap: 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sidebar-status-toggle > span:first-child {
+  flex-shrink: 0;
+}
+
+.sidebar-status-label {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+}
+
+.sidebar-status-current,
+.sidebar-status-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-status-current {
+  color: var(--text-sidebar);
+}
+
+.sidebar-status-dot {
+  width: 7px;
+  height: 7px;
+  flex-shrink: 0;
+  border-radius: 50%;
+}
+
+.sidebar-status-reveal {
+  opacity: 1;
+  clip-path: inset(-3px);
+  transition:
+    opacity var(--dur-base) var(--ease-continuity),
+    clip-path var(--dur-base) var(--ease-continuity),
+    display var(--dur-base) allow-discrete;
+}
+
+.sidebar-status-reveal[data-open='false'] {
+  display: none;
+  opacity: 0;
+  clip-path: inset(0 0 100% 0);
+}
+
+@starting-style {
+  .sidebar-status-reveal[data-open='true'] {
+    opacity: 0;
+    clip-path: inset(0 0 100% 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-status-reveal {
+    clip-path: none !important;
+    transition: opacity var(--dur-reduced) ease, display var(--dur-reduced) allow-discrete;
+  }
+}
+
+[data-reduce-motion='true'] .sidebar-status-reveal {
+  clip-path: none !important;
+  transition: opacity var(--dur-reduced) ease, display var(--dur-reduced) allow-discrete;
+}
+
 /* 策展三模态与看板分栏分段胶囊 */
 .segmented-group.has-sliding-pill {
   position: relative;
@@ -756,4 +830,72 @@
 .view-seg-btn:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--accent) 72%, transparent);
   outline-offset: -2px;
+}
+
+/* 藏品分类：同级标题、计数各自对齐，只有二级条目缩进。 */
+.category-node {
+  position: relative;
+}
+
+.category-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.category-chevron {
+  flex-shrink: 0;
+  opacity: 0.85;
+  transition: transform var(--dur-base) var(--ease-continuity);
+}
+
+.category-button[aria-expanded='true'] .category-chevron {
+  transform: rotate(90deg);
+}
+
+.category-button.active:focus-visible {
+  outline-color: var(--accent-fg);
+  outline-offset: -3px;
+}
+
+.category-children {
+  position: relative;
+  transition: transform var(--dur-base) var(--ease-continuity),
+    opacity var(--dur-fast) ease;
+}
+
+.category-children[data-open='false'] {
+  position: absolute;
+  inset: 100% 0 auto;
+  visibility: hidden;
+  opacity: 0;
+  transform: translateY(-6px);
+  pointer-events: none;
+  transition: opacity var(--dur-fast) ease, transform var(--dur-base) var(--ease-continuity),
+    visibility 0s var(--dur-fast);
+}
+
+.category-children .category-button {
+  padding-inline-start: 28px;
+  font-size: 0.9231rem;
+}
+
+.category-children .category-button::before {
+  content: '';
+  position: absolute;
+  inset-inline-start: 14px;
+  inset-block: -1px;
+  width: 1px;
+  background: currentColor;
+  opacity: 0.25;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .category-children, .category-chevron { transition: none !important; }
+}
+
+[data-reduce-motion='true'] .category-children,
+[data-reduce-motion='true'] .category-chevron {
+  transition: none !important;
 }

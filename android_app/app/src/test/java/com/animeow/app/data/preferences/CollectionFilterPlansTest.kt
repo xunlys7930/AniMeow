@@ -40,6 +40,59 @@ class CollectionFilterPlansTest {
         store.delete("one")
         assertEquals(listOf("game"), store.plans.first().map { it.id })
     }
+    @Test fun audioAndFilmPlansSurviveReopenAndBackupWithTheirExactConditions() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val store = CollectionFilterPreferences(context)
+        val audio = AudioSortOption.entries.map { option ->
+            CollectionFilterPlan("audio-" + option.storageKey, option.label, "audio",
+                CollectionFilterConditions("海", "在听", tags = listOf("自然"), sort = option.storageKey))
+        }
+        val films = com.animeow.app.ui.tracker.FilmGroup.entries.map { group ->
+            CollectionFilterPlan("film-" + group.storageKey, group.label, "library",
+                CollectionFilterConditions(subjectType = "live_action", filmGroup = group.storageKey))
+        }
+        val rows = audio + films
+        store.restore(JSONArray())
+        rows.forEach { store.save(it) }
+        val reopened = CollectionFilterPreferences(context)
+        assertEquals(rows, reopened.plans.first())
+        val backup = reopened.snapshot()
+        store.restore(JSONArray())
+        store.restore(backup)
+        assertEquals(rows, store.plans.first())
+        for (row in rows) {
+            val summary = com.animeow.app.ui.components.collectionFilterSummary(row.conditions, row.module)
+            assertTrue(summary, row.name in summary)
+            if (row.module == "library") assertTrue("真人影视" in summary)
+        }
+        val old = collectionFilterPlansFromJson(JSONArray("""[{"id":"old","name":"旧方案","module":"audio"}]""")).single()
+        assertEquals(CollectionFilterConditions(), old.conditions)
+    }
+
+    @Test fun readingLabelsLeaveStoredStatusAndCustomNamesAlone() {
+        val book = CollectionFilterConditions(subjectType = "book", status = "在看")
+        val aliases = mapOf("在看" to "在读")
+        fun summary(value: CollectionFilterConditions) = com.animeow.app.ui.components.collectionFilterSummary(value, "library", aliases)
+        assertTrue("在读" in summary(book))
+        assertTrue("在看" in summary(book.copy(subjectType = "anime")))
+        assertTrue("补完中" in summary(book.copy(status = "补完中")))
+        assertEquals("在看", book.status)
+    }
+
+    @Test fun unavailableConditionsCannotLeakAcrossModules() {
+        fun reject(module: String, value: CollectionFilterConditions) {
+            val row = CollectionFilterPlan("bad", "不支持", module, value)
+            assertThrows(IllegalArgumentException::class.java) { collectionFilterPlansFromJson(collectionFilterPlansToJson(listOf(row))) }
+        }
+        reject("library", CollectionFilterConditions(sort = "listened"))
+        reject("audio", CollectionFilterConditions(sort = "air_date"))
+        reject("game", CollectionFilterConditions(sort = "title"))
+        reject("audio", CollectionFilterConditions(tags = listOf("甲", "乙")))
+        reject("audio", CollectionFilterConditions(subjectType = "live_action"))
+        reject("library", CollectionFilterConditions(subjectType = "book", filmGroup = "movie"))
+        reject("library", CollectionFilterConditions(subjectType = "live_action", filmGroup = "future"))
+    }
+
     @Test fun unsupportedGameConditionsAreRejectedInsteadOfBeingSilentlyDropped() {
         val plan = CollectionFilterPlan("invalid", "游戏条件", "game", CollectionFilterConditions(tags = listOf("剧情", "日常")))
         assertThrows(IllegalArgumentException::class.java) { collectionFilterPlansFromJson(collectionFilterPlansToJson(listOf(plan))) }

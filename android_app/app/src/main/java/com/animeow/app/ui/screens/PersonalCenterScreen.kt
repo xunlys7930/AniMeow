@@ -1,5 +1,7 @@
 package com.animeow.app.ui.screens
 
+import com.animeow.app.ui.search.ToolNames
+import com.animeow.app.ui.theme.LocalContentDensity
 import com.animeow.app.ui.icons.AppIcons
 
 import com.animeow.app.ui.navigation.LocalFloatingNavigationInset
@@ -24,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import com.animeow.app.ui.visual.VisualScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -238,6 +241,7 @@ internal fun PersonalCenterContent(
     showCommunityActivity: Boolean = DEFAULT_SHOW_COMMUNITY_ACTIVITY_IN_PROFILE,
 ) {
     val listState = rememberLazyListState()
+    VisualScroll(listState)
     val scope = rememberCoroutineScope()
     val activity = state.activity
     var showRecentBooks by rememberSaveable { mutableStateOf(false) }
@@ -441,7 +445,7 @@ private fun WatchRecordsCard(
                 playbackTime(entry.checkpoint?.positionMs ?: 0)).joinToString(" · ")
         } ?: "暂无播放记录"
         downloads = runCatching { PlaybackDownloads.get(context).list() }.getOrNull()?.let { rows ->
-            if (rows.isEmpty()) "暂无下载" else "${rows.count { it.state == Download.STATE_COMPLETED }} 个已下载 · 共 ${rows.size} 个任务"
+            if (rows.isEmpty()) "暂无视频下载" else "视频已下载 ${rows.count { it.state == Download.STATE_COMPLETED }} 个 · 共 ${rows.size} 个任务"
         } ?: "暂无下载"
     }
     LaunchedEffect(Unit) { reload() }
@@ -451,7 +455,7 @@ private fun WatchRecordsCard(
         shape = MaterialTheme.shapes.large,
         modifier = modifier.fillMaxWidth(),
     ) {
-        WatchRecordRow(AppIcons.History, "观看记录", history ?: "读取中…", MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.primary) {
+        WatchRecordRow(AppIcons.History, ToolNames.HISTORY, history ?: "读取中…", MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.primary) {
             context.startActivity(PlaybackActivity.history(context))
         }
         HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
@@ -463,11 +467,11 @@ private fun WatchRecordsCard(
         }
         WatchRecordRow(AppIcons.Book, "最近阅读", readingLabel, MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.secondary, onRecentBooks)
         HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-        WatchRecordRow(AppIcons.Download, "小说下载", "查看、续读或移除 Novelia 下载", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.tertiary) {
+        WatchRecordRow(AppIcons.Download, "小说下载", "查看、续读或移除已下载的小说", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.tertiary) {
             showNovelDownloads = true
         }
         HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-        WatchRecordRow(AppIcons.Download, "下载记录", downloads ?: "读取中…", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.tertiary) {
+        WatchRecordRow(AppIcons.Download, ToolNames.DOWNLOADS, downloads ?: "读取中…", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.tertiary) {
             context.startActivity(PlaybackActivity.downloads(context))
         }
         HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
@@ -487,7 +491,7 @@ private fun WatchRecordRow(
     open: () -> Unit,
 ) {
     Row(
-        Modifier.fillMaxWidth().animatedPressClick(onClick = open).padding(horizontal = 16.dp, vertical = 12.dp),
+        Modifier.fillMaxWidth().animatedPressClick(onClick = open).padding(horizontal = 16.dp, vertical = (12 * LocalContentDensity.current.scale).dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -513,42 +517,22 @@ private fun PersonalIdentity(
     onEdit: () -> Unit,
     onStatistics: () -> Unit,
 ) {
+    val density = LocalContentDensity.current
     val colors = MaterialTheme.colorScheme
-    if (com.animeow.app.ui.legacy.LocalFrontendMode.current == com.animeow.app.ui.theme.FrontendMode.LEGACY) {
-        Surface(Modifier.fillMaxWidth().padding(16.dp), color = colors.surfaceContainerLow, shape = MaterialTheme.shapes.extraLarge) {
-            Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                val profile = state.profile
-                if (profile != null) CommunityAvatar(profile, state.session?.token, Modifier.size(80.dp), cacheOwnAvatar = true)
-                else Surface(Modifier.size(80.dp), shape = CircleShape, color = colors.primaryContainer) {
-                    Box(contentAlignment = Alignment.Center) { Text("喵", style = MaterialTheme.typography.headlineLarge, color = colors.onPrimaryContainer) }
-                }
-                Text(profile?.nickname ?: state.session?.username ?: "我的追番生活", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.ExtraBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(profile?.signature?.takeIf(String::isNotBlank) ?: "记录作品，收藏心动", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                TextButton(onClick = if (state.session == null) onLogin else onEdit, enabled = state.session == null || profile != null) { Text(if (state.session == null) "登录 / 注册" else "编辑个人资料") }
-                HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.5f))
-                Row(Modifier.fillMaxWidth().padding(top = 4.dp)) {
-                    PersonalStat(Modifier.weight(1f), statistics.totalAnime, "收录作品", onStatistics)
-                    PersonalStat(Modifier.weight(1f), statistics.statusCounts.firstOrNull { it.name == "在看" }?.count ?: 0, "正在追", onStatistics)
-                    PersonalStat(Modifier.weight(1f), statistics.watchHours, "观看小时", onStatistics)
-                }
-            }
-        }
-        return
-    }
     Surface(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = (16 * density.scale).dp, vertical = (8 * density.scale).dp),
         shape = MaterialTheme.shapes.extraLarge,
         color = colors.surfaceContainerLow,
     ) {
         Column(
             Modifier.background(Brush.linearGradient(listOf(colors.primaryContainer.copy(alpha = 0.7f), colors.surfaceContainerLow)))
-                .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .padding((18 * density.scale).dp),
+            verticalArrangement = Arrangement.spacedBy((14 * density.scale).dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy((14 * density.scale).dp)) {
                 val profile = state.profile
-                if (profile != null) CommunityAvatar(profile, state.session?.token, Modifier.size(64.dp), cacheOwnAvatar = true)
-                else Surface(Modifier.size(64.dp), shape = CircleShape, color = colors.primaryContainer) {
+                if (profile != null) CommunityAvatar(profile, state.session?.token, Modifier.size((64 * density.itemScale).dp), cacheOwnAvatar = true)
+                else Surface(Modifier.size((64 * density.itemScale).dp), shape = CircleShape, color = colors.primaryContainer) {
                     Box(contentAlignment = Alignment.Center) {
                         Text(state.session?.username?.take(1)?.uppercase() ?: "喵", style = MaterialTheme.typography.headlineSmall, color = colors.onPrimaryContainer)
                     }
@@ -599,29 +583,13 @@ private fun PersonalStat(modifier: Modifier, value: Int, label: String, onClick:
 
 @Composable
 private fun PersonalShortcuts(onReminders: () -> Unit, onCloud: () -> Unit, onCustomize: () -> Unit, onTools: () -> Unit) {
+    val density = LocalContentDensity.current
     val actions = listOf(
         Triple(AppIcons.Notification, "追番提醒", onReminders),
         Triple(AppIcons.CloudDone, "云端备份", onCloud),
         Triple(AppIcons.Palette, "外观与阅读", onCustomize),
-        Triple(AppIcons.Grid, "全部工具", onTools),
+        Triple(AppIcons.Grid, ToolNames.ALL, onTools),
     )
-    if (com.animeow.app.ui.legacy.LocalFrontendMode.current == com.animeow.app.ui.theme.FrontendMode.LEGACY) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            actions.chunked(2).forEach { row ->
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    row.forEach { (icon, label, action) ->
-                        Surface(Modifier.weight(1f).animatedPressClick(onClick = action), shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainer) {
-                            Row(Modifier.heightIn(min = 60.dp).padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Icon(icon, null, tint = MaterialTheme.colorScheme.primary)
-                                Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 2)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return
-    }
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
         val columns = if (maxWidth < 320.dp || LocalDensity.current.fontScale >= 1.3f) 2 else 4
         Column {
@@ -630,13 +598,13 @@ private fun PersonalShortcuts(onReminders: () -> Unit, onCloud: () -> Unit, onCu
                     row.forEach { (icon, label, action) ->
                         Column(
                             Modifier.weight(1f).clip(MaterialTheme.shapes.large).animatedPressClick(role = Role.Button, onClickLabel = label, onClick = action)
-                                .padding(vertical = 10.dp),
+                                .padding(vertical = (10 * density.scale).dp),
                             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Surface(
                                 shape = CircleShape,
                                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
-                                modifier = Modifier.size(42.dp),
+                                modifier = Modifier.size((42 * density.itemScale).dp),
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(21.dp))
@@ -659,7 +627,7 @@ private fun PersonalPostCard(post: CommunityPost, token: String?, ownPost: Boole
         role = AppSurfaceRole.SECONDARY_CONTAINER,
         shape = MaterialTheme.shapes.large,
     ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.padding((16 * LocalContentDensity.current.scale).dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (!ownPost) CommunityAvatar(post.author, token, Modifier.size(28.dp))
                 Text(

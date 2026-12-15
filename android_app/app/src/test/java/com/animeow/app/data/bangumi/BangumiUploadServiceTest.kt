@@ -28,24 +28,29 @@ internal fun uploadFixtureRow(id: Long, kind: Int = 2, rate: Int = 7, type: Int 
 internal class FakeBangumiUploadRemote : BangumiUploadRemoteClient {
     var account = BangumiUploadAccount(1, 700, "synthetic")
     var supported = true
-    val rows = linkedMapOf<Long, JSONObject>()
-    val applied = mutableListOf<JSONObject>()
+    val rows = java.util.Collections.synchronizedMap(linkedMapOf<Long, JSONObject>())
+    val applied = java.util.Collections.synchronizedList(mutableListOf<JSONObject>())
     var pageLoader: ((Int) -> JSONObject)? = null
     var beforePrepare: suspend () -> Unit = {}
-    var rejectedSubject: Long? = null
+    val prepareFailures = mutableMapOf<Long, BangumiItemWriteIssue>()
+    val applyFailures = mutableMapOf<Long, BangumiItemWriteIssue>()
     var onApply: suspend () -> Unit = {}
     override suspend fun captureAccount() = account
     override suspend fun verifyAccount(account: BangumiUploadAccount) { check(this.account == account) { "账号已变化，请重新读取" } }
     override suspend fun checkCapability() { check(supported) { "服务器尚未开通" } }
     override suspend fun lookup(account: BangumiUploadAccount, kind: BangumiUploadKind, subjectId: Long) =
         JSONObject().put("subject_id", subjectId).put("subject_type", kind.id).put("title", "合成关联作品$subjectId")
+    val checkedIds = mutableListOf<Long>()
+    var episodesChecked = true
+    override suspend fun readOne(account: BangumiUploadAccount, kind: BangumiUploadKind, subjectId: Long, progress: Boolean): JSONObject {
+        checkedIds += subjectId
+        return JSONObject().put("collection", rows[subjectId] ?: JSONObject.NULL).put("episodes_checked", episodesChecked && progress)
+    }
     override suspend fun page(account: BangumiUploadAccount, kind: BangumiUploadKind, offset: Int): JSONObject = pageLoader?.invoke(offset)
         ?: JSONObject().put("total", rows.size).put("offset", offset).put("data", JSONArray(rows.values.drop(offset).take(50)))
     override suspend fun prepare(account: BangumiUploadAccount, row: BangumiUploadRow, fields: JSONObject, privateNew: Boolean): JSONObject {
         beforePrepare()
-        if (rejectedSubject != null && row.local.subjectId == rejectedSubject) {
-            throw BangumiPreparationSkipped("集数超出已读取本篇范围，本次请保留进度")
-        }
+        prepareFailures[row.local.subjectId]?.let { throw it }
         val current = rows[row.local.subjectId]
         check(current?.getString("fingerprint") == row.remote?.fingerprint) { "远端已变化" }
         return JSONObject().put("collection", current ?: JSONObject.NULL)
@@ -56,6 +61,8 @@ internal class FakeBangumiUploadRemote : BangumiUploadRemoteClient {
     override suspend fun apply(account: BangumiUploadAccount, row: BangumiUploadRow, fields: JSONObject, privateNew: Boolean, prepared: JSONObject): JSONObject {
         applied += JSONObject(fields.toString())
         onApply()
+        val issue = applyFailures[row.local.subjectId]
+        if (issue?.mayHaveWritten == false) throw issue
         val previous = rows[row.local.subjectId]
         val next = uploadFixtureRow(row.local.subjectId!!, row.local.kind.id,
             fields.optInt("rate", previous?.optInt("rate") ?: 0), fields.optInt("type", previous?.optInt("type") ?: 3),
@@ -64,6 +71,7 @@ internal class FakeBangumiUploadRemote : BangumiUploadRemoteClient {
         rows[row.local.subjectId!!] = next
         if (fields.has("tags")) next.put("tags", fields.getJSONArray("tags"))
         if (fields.has("comment")) next.put("comment", fields.getString("comment"))
+        if (issue != null) throw issue
         return JSONObject().put("verified", true).put("collection", next)
     }
 }
@@ -77,7 +85,7 @@ class BangumiUploadServiceTest {
     private lateinit var remote: FakeBangumiUploadRemote
     private lateinit var journal: BangumiUploadJournal
     private var clock = 1000L
-    private fun service() = BangumiUploadService(context, db, remote, journal, { clock }, 0, 0)
+    private fun service(lanes: Int = 4) = BangumiUploadService(context, db, remote, journal, { clock }, 0, 0, lanes)
     private suspend fun local(id: Long = 1, rate: Int? = 90, status: String = "在看", progress: Int = 3, extra: String? = "私有感想"): Long =
         db.libraryDao().insertAnime(AnimeEntity(title = "合成作品$id", externalSource = "bangumi", externalId = "$id",
             status = status, rating = rate, watchedEpisodes = progress, totalEpisodes = 12, review = extra))
@@ -89,6 +97,50 @@ class BangumiUploadServiceTest {
         remote = FakeBangumiUploadRemote(); journal = BangumiUploadJournal(directory)
     }
     @After fun close() { db.close(); directory.deleteRecursively() }
+
+    @Test fun publicImportCannotImpersonateMyReviewOrOverwriteRating() = runBlocking {
+        val id = local()
+        val service = com.animeow.app.data.importer.BangumiCollectionImporter(db, context)
+        val item = com.animeow.app.data.remote.BangumiCollectionItem(
+            subjectId = 1, title = "A", originalTitle = "A", collectionType = 3,
+            watchedEpisodes = 3, totalEpisodes = 12, userRate = 7, comment = "对方短评")
+        val candidates = com.animeow.app.data.buildBangumiImportCandidates(listOf(item), db.libraryDao().getActiveAnimes())
+        val preview = com.animeow.app.data.importer.BangumiCollectionPreview("public", candidates, 1, false)
+        val strategy = com.animeow.app.data.BangumiImportConflictStrategy.PREFER_MINE
+        service.applyImport(preview, strategy, importPersonalRating = true)
+        check(db.libraryDao().getAnime(id)?.review == "私有感想")
+        check(db.libraryDao().getAnime(id)?.rating == 90)
+        service.applyImport(preview.copy(viaToken = true), strategy)
+        val saved = checkNotNull(db.libraryDao().getAnime(id))
+        check(saved.review == "对方短评" && (saved.updatedAt ?: 0L) > 0L)
+        service.applyImport(preview.copy(viaToken = true), strategy)
+        check(db.libraryDao().getAnime(id) == saved)
+        check(db.libraryDao().getAnime(id)?.rating == 70)
+    }
+
+    @Test fun fieldHistoryProtectsFirstConflictAndRestoresVerifiedPull() = runBlocking {
+        val id = local()
+        remote.rows[1] = uploadFixtureRow(1)
+        val sync = service()
+        val first = sync.preview(BangumiUploadKind.ANIME)
+        val row = first.rows.single()
+        check(!row.plan("smart").selected && !row.plan("auto", setOf("comment")).selected)
+        val report = sync.execute(first, mapOf(id to row.plan("remote")), true)
+        check(db.libraryDao().getAnime(id)?.review == "合成私密短评")
+        check(db.libraryDao().getAnime(id)?.rating == 70)
+        sync.restore(report)
+        check(db.libraryDao().getAnime(id)?.review == "私有感想")
+        check(db.libraryDao().getAnime(id)?.rating == 90)
+        val second = sync.preview(BangumiUploadKind.ANIME).rows.single()
+        check(!second.plan("smart").comment)
+        check(!second.plan("auto", setOf("comment")).selected)
+        val changed = second.copy(changes = List(5) { Change.LOCAL })
+        check(changed.plan("smart").comment)
+        check(!second.plan("auto").selected)
+        check(changed.plan("auto", setOf("comment")).comment)
+        remote.account = remote.account.copy(bangumiId = 701)
+        check(!sync.preview(BangumiUploadKind.ANIME).rows.single().plan("smart").selected)
+    }
 
     @Test fun fullAuthenticatedReadExceedsTheOldThousandItemLimit() = runBlocking {
         local(); repeat(1051) { remote.rows[it + 1L] = uploadFixtureRow(it + 1L) }
@@ -123,6 +175,22 @@ class BangumiUploadServiceTest {
         assertEquals(report.toString(), service.lastReport(1))
         assertNull(service.lastReport(2)); assertFalse(report.toString().contains("Bearer"))
         assertTrue(runCatching { service.execute(preview, chosen(preview), true) }.isFailure)
+    }
+
+    @Test fun confirmedWriteIsNotAReportedPreparationFailureWhenHistoryCannotBeSaved() = runBlocking {
+        local()
+        remote.rows[1] = uploadFixtureRow(1)
+        val service = BangumiUploadService(context, db, remote, journal, { clock }, 0, 0, 1,
+            confirmHistory = { _, _, _, _ -> error("合成写盘失败") })
+        val preview = service.preview(BangumiUploadKind.ANIME)
+        val report = service.execute(preview, chosen(preview), true)
+        val item = JSONObject(report).getJSONArray("items").getJSONObject(0)
+        assertEquals("uploaded", item.getString("state"))
+        assertTrue(item.getBoolean("needs_review"))
+        assertTrue(item.getString("message").contains("重新读取"))
+        assertFalse(item.canCheckUpload())
+        assertEquals(report, service().lastReport(1))
+        assertEquals(1, remote.applied.size)
     }
 
     @Test fun localChangesAndPendingQueueAreNeverOverwrittenOrDiscarded() = runBlocking {
@@ -163,8 +231,9 @@ class BangumiUploadServiceTest {
         }
         val service = service()
         val preview = service.preview(BangumiUploadKind.ANIME)
-        remote.rejectedSubject = preview.rows[1].local.subjectId
-        val skippedSnapshot = remote.rows.getValue(remote.rejectedSubject!!).toString()
+        val rejected = preview.rows[1].local.subjectId!!
+        remote.prepareFailures[rejected] = BangumiItemWriteIssue("集数超出已读取本篇范围，本次请保留进度")
+        val skippedSnapshot = remote.rows.getValue(rejected).toString()
         val report = JSONObject(service.execute(preview, chosen(preview), true))
         val items = report.getJSONArray("items")
         assertEquals("finished", report.getString("state"))
@@ -173,29 +242,222 @@ class BangumiUploadServiceTest {
         assertEquals("集数超出已读取本篇范围，本次请保留进度", items.getJSONObject(1).getString("message"))
         assertEquals("uploaded", items.getJSONObject(2).getString("state"))
         assertEquals(2, remote.applied.size)
-        assertEquals(skippedSnapshot, remote.rows.getValue(remote.rejectedSubject!!).toString())
-        assertEquals(original[remote.rejectedSubject], db.libraryDao().getAnime(preview.rows[1].local.id))
+        assertEquals(skippedSnapshot, remote.rows.getValue(rejected).toString())
+        assertEquals(original[rejected], db.libraryDao().getAnime(preview.rows[1].local.id))
     }
 
-    @Test fun onlyKnownItemValidationCanBeSkipped() {
-        val reason = "集数超出已读取本篇范围，本次请保留进度"
-        assertEquals(reason, bangumiPreparationSkipReason(400, "bangumi_upload_invalid", reason))
-        assertNull(bangumiPreparationSkipReason(400, "bangumi_upload_invalid", "关联参数无效"))
-        assertNull(bangumiPreparationSkipReason(409, "bangumi_upload_changed", reason))
-        assertNull(bangumiPreparationSkipReason(429, "rate_limited", reason))
+    @Test fun liveActionNeverBecomesAnimeOrChangesUnmappedEpisodeProgress() = runBlocking {
+        val animeId = local(1)
+        val dao = db.libraryDao()
+        val live = dao.insertAnime(AnimeEntity(title = "合成作品1", subjectType = "live_action",
+            externalSource = "bangumi", externalId = "2", rating = 90, status = "看完", watchedEpisodes = 9))
+        val service = service()
+        remote.rows[2] = uploadFixtureRow(2, kind = 6, progress = 4)
+        remote.rows[3] = uploadFixtureRow(3, kind = 6, progress = 8)
+        val preview = service.preview(BangumiUploadKind.LIVE_ACTION)
+        val row = preview.rows.single()
+        assertEquals(live, row.local.id)
+        assertFalse(row.available.progress)
+        assertFalse(row.downloadable.progress)
+        assertEquals(3L, preview.remoteOnly.single().subjectId)
+        assertTrue(remote.applied.isEmpty())
+        service.execute(preview, mapOf(live to BangumiUploadChoice(status = true, downloadRating = true)), true)
+        assertEquals(70, dao.getAnime(live)!!.rating)
+        assertEquals(9, dao.getAnime(live)!!.watchedEpisodes)
+        assertEquals(4, remote.rows.getValue(2).getInt("ep_status"))
+        assertEquals(2, remote.rows.getValue(2).getInt("type"))
+        service.importRemote(service.preview(BangumiUploadKind.LIVE_ACTION), 3, false)
+        val imported = dao.getAllAnimesIncludingDeleted().single { it.externalId == "3" }
+        assertEquals("live_action", imported.subjectType)
+        assertEquals(0, imported.watchedEpisodes)
+        assertTrue(service.preview(BangumiUploadKind.LIVE_ACTION).remoteOnly.isEmpty())
+        remote.rows.clear()
+        assertEquals(animeId, service.preview(BangumiUploadKind.ANIME).rows.single().local.id)
     }
 
-    @Test fun unknownWriteOutcomeStopsRemainingRowsAndRequiresANewPreview() = runBlocking {
-        local(1); local(2); val service = service(); val preview = service.preview(BangumiUploadKind.ANIME)
-        remote.onApply = { error("合成网络失败") }
+    @Test fun batchOf73SeparatesSkippedFromLostResponseAndNeverReplaysOnRead() = runBlocking {
+        for (id in 1L..73L) {
+            local(id)
+            remote.rows[id] = uploadFixtureRow(id)
+        }
+        val service = service(lanes = 1)
+        val preview = service.preview(BangumiUploadKind.ANIME)
+        val rejected = preview.rows.first().local.subjectId!!
+        val uncertain = preview.rows.last().local.subjectId!!
+        remote.prepareFailures[rejected] = BangumiItemWriteIssue("准备未完成")
+        remote.applyFailures[uncertain] = BangumiItemWriteIssue("结果待核实", mayHaveWritten = true)
         val report = JSONObject(service.execute(preview, chosen(preview), true))
-        assertEquals("uncertain", report.getJSONArray("items").getJSONObject(0).getString("state"))
-        assertEquals("not_executed", report.getJSONArray("items").getJSONObject(1).getString("state"))
-        assertEquals(1, remote.applied.size)
+        val items = report.getJSONArray("items")
+        val states = (0 until items.length()).map { items.getJSONObject(it).getString("state") }
+        assertEquals(mapOf("skipped" to 1, "uploaded" to 71, "uncertain" to 1), states.groupingBy { it }.eachCount())
+        assertEquals(1, remote.rows.getValue(rejected).getInt("ep_status"))
+        assertEquals(3, remote.rows.getValue(uncertain).getInt("ep_status"))
+        remote.pageLoader = { error("不应读取全部收藏") }
+        val restarted = service()
+        val saved = restarted.lastReport(1)!!
+        val checked = restarted.checkUncertain(saved)
+        assertEquals(listOf(uncertain), remote.checkedIds)
+        val verified = JSONObject(checked).getJSONArray("items")
+        assertEquals("matched", verified.getJSONObject(72).getString("state"))
+        assertEquals("uncertain", verified.getJSONObject(72).getString("original_state"))
+        assertEquals(checked, service().lastReport(1))
+        assertTrue(runCatching { restarted.checkUncertain(checked) }.isFailure)
+        assertEquals(72, remote.applied.size)
+    }
+
+    @Test fun incompleteReadsOnlyAffectTheirOwnRows() = runBlocking {
+        for (subject in 1L..5L) {
+            local(subject)
+            remote.rows[subject] = uploadFixtureRow(subject)
+        }
+        val service = service()
+        val preview = service.preview(BangumiUploadKind.ANIME)
+        val before = db.libraryDao().getAllAnimesIncludingDeleted()
+        val failure = JSONObject("""{"code":"bangumi_upload_incomplete","message":"收藏或剧集读取不完整，本次未能确认上传","may_have_written":false}""")
+        remote.prepareFailures[preview.rows[1].local.subjectId!!] = bangumiItemWriteIssue("/prepare", 502, failure)!!
+        remote.applyFailures[preview.rows[2].local.subjectId!!] = bangumiItemWriteIssue("/apply", 502, failure)!!
+        failure.put("may_have_written", true)
+        remote.applyFailures[preview.rows[3].local.subjectId!!] = bangumiItemWriteIssue("/apply", 502, failure)!!
+        val choices = chosen(preview).toMutableMap()
+        val mixedRow = preview.rows[3]
+        choices[mixedRow.local.id] = BangumiUploadChoice(progress = true, downloadRating = true)
+
+        val report = JSONObject(service.execute(preview, choices, true))
+        val items = report.getJSONArray("items")
+        val states = (0 until items.length()).map { items.getJSONObject(it).getString("state") }
+        assertEquals("finished", report.getString("state"))
+        assertEquals(listOf("uploaded", "skipped", "skipped", "uncertain", "uploaded"), states)
+        assertTrue(items.getJSONObject(3).getString("message").contains("待核实"))
+        assertEquals(4, remote.applied.size)
+        assertEquals(1, remote.rows.getValue(preview.rows[1].local.subjectId!!).getInt("ep_status"))
+        assertEquals(1, remote.rows.getValue(preview.rows[2].local.subjectId!!).getInt("ep_status"))
+        assertEquals(3, remote.rows.getValue(mixedRow.local.subjectId!!).getInt("ep_status"))
+        assertEquals(before, db.libraryDao().getAllAnimesIncludingDeleted())
+        assertEquals(report.toString(), service.lastReport(1))
+    }
+
+    @Test fun onlyRecognizedItemErrorsWithAnExplicitWriteStateCanContinue() {
+        val reason = "集数超出已读取本篇范围，本次请保留进度"
+        val failure = JSONObject().put("code", "bangumi_upload_invalid").put("message", reason).put("may_have_written", false)
+        assertEquals(reason, bangumiItemWriteIssue("/prepare", 400, failure)?.message)
+        assertNull(bangumiItemWriteIssue("/apply", 400, failure))
+        assertNull(bangumiItemWriteIssue("/prepare", 400, failure.put("message", "关联参数无效")))
+        assertNull(bangumiItemWriteIssue("/apply", 409, failure.put("code", "bangumi_upload_changed")))
+        assertNull(bangumiItemWriteIssue("/apply", 429, failure.put("code", "rate_limited")))
+        assertNull(bangumiItemWriteIssue("/apply", 502, failure.put("code", "bangumi_upload_uncertain").put("may_have_written", true)))
+        failure.put("code", "bangumi_upload_incomplete")
+        assertNull(bangumiItemWriteIssue("/collections", 502, failure))
+        assertNull(bangumiItemWriteIssue("/apply", 502, failure.put("may_have_written", "false")))
+        failure.remove("may_have_written")
+        assertNull(bangumiItemWriteIssue("/apply", 502, failure))
+    }
+
+    @Test fun pausedBatchResumesWithoutReplayingFinishedItems() = runBlocking {
+        (1L..6L).forEach { local(it) }
+        val service = service()
+        val preview = service.preview(BangumiUploadKind.ANIME)
+        val paused = java.util.concurrent.atomic.AtomicBoolean(true)
+        val started = CompletableDeferred<Unit>()
+        val job = launch {
+            service.execute(preview, chosen(preview), true, isPaused = { started.complete(Unit); paused.get() })
+        }
+        withTimeout(5000) { started.await() }
+        assertTrue(remote.applied.isEmpty())
+        paused.set(false)
+        withTimeout(10000) { job.join() }
+        assertEquals(6, remote.applied.size)
+        assertEquals(6, remote.rows.size)
+    }
+
+    @Test fun fourIndependentWritesFinishBeforeStopAndPersistByIndex() = runBlocking {
+        (1L..7L).forEach { local(it) }
+        val service = service()
+        val preview = service.preview(BangumiUploadKind.ANIME)
+        val entered = CompletableDeferred<Unit>()
+        val stop = java.util.concurrent.atomic.AtomicBoolean()
+        remote.onApply = {
+            if (remote.applied.size == 4) { stop.set(true); entered.complete(Unit) }
+            withTimeout(5000) { entered.await() }
+        }
+        val report = JSONObject(service.execute(preview, chosen(preview), true, stop::get))
+        val items = report.getJSONArray("items")
+        assertEquals(4, remote.applied.size)
+        assertEquals("stopped", report.getString("state"))
+        for (index in 0..6) {
+            val row = items.getJSONObject(index)
+            assertEquals(if (index < 4) "uploaded" else "not_executed", row.getString("state"))
+            if (index < 4) assertEquals(row.getLong("subject_id"), row.getJSONObject("after").getLong("subject_id"))
+        }
+        assertEquals(report.toString(), JSONObject(service.lastReport(1)!!).toString())
+    }
+
+    @Test fun transientItemFailuresSkipAndContinueWhileFatalOrStreakErrorsHaltBatch() = runBlocking {
+        // 单条 apply 未知失败（标 uncertain）与单条 prepare 瞬时失败（标 failed）均不中断后续作品
+        local(1); local(2); local(3)
+        val svc = service(1)
+        val preview = svc.preview(BangumiUploadKind.ANIME)
+        var step = 0
+        remote.onApply = {
+            if (++step == 1) error("合成网络失败")
+        }
+        val report = JSONObject(svc.execute(preview, chosen(preview), true))
+        assertEquals("finished", report.getString("state"))
+        val items = report.getJSONArray("items")
+        assertEquals("uncertain", items.getJSONObject(0).getString("state"))
+        assertEquals("uploaded", items.getJSONObject(1).getString("state"))
+        assertEquals("uploaded", items.getJSONObject(2).getString("state"))
+        assertEquals(3, remote.applied.size)
+
+        // 单条 prepare 失败跳过并继续
+        remote.onApply = {}
+        remote.rows.clear()
+        val transientRemote = object : BangumiUploadRemoteClient by remote {
+            override suspend fun prepare(account: BangumiUploadAccount, row: BangumiUploadRow, fields: JSONObject, privateNew: Boolean): JSONObject {
+                if (row.local.subjectId == 1L) throw IllegalStateException("Bangumi 暂时无法访问，请稍后再试")
+                return remote.prepare(account, row, fields, privateNew)
+            }
+        }
+        val transientSvc = BangumiUploadService(context, db, transientRemote, journal, { clock }, 0, 0, 1)
+        val preview2 = transientSvc.preview(BangumiUploadKind.ANIME)
+        val report2 = JSONObject(transientSvc.execute(preview2, chosen(preview2), true))
+        assertEquals("finished", report2.getString("state"))
+        assertEquals("failed", report2.getJSONArray("items").getJSONObject(0).getString("state"))
+        assertEquals("uploaded", report2.getJSONArray("items").getJSONObject(1).getString("state"))
+        assertEquals("uploaded", report2.getJSONArray("items").getJSONObject(2).getString("state"))
+
+        // 全局授权/账号阻塞错误：立即停止整批
+        remote.rows.clear()
+        val fatalRemote = object : BangumiUploadRemoteClient by remote {
+            override suspend fun prepare(account: BangumiUploadAccount, row: BangumiUploadRow, fields: JSONObject, privateNew: Boolean): JSONObject {
+                throw com.animeow.app.data.cloud.BangumiApiException("bangumi_auth_expired", "Bangumi 授权已过期，请重新连接")
+            }
+        }
+        val fatalSvc = BangumiUploadService(context, db, fatalRemote, journal, { clock }, 0, 0, 1)
+        val preview3 = fatalSvc.preview(BangumiUploadKind.ANIME)
+        val report3 = JSONObject(fatalSvc.execute(preview3, chosen(preview3), true))
+        assertEquals("failed", report3.getString("state"))
+        assertEquals("failed", report3.getJSONArray("items").getJSONObject(0).getString("state"))
+        assertEquals("not_executed", report3.getJSONArray("items").getJSONObject(1).getString("state"))
+
+        // 连续失败达到 5 条上限时熔断停止剩余条目
+        remote.rows.clear()
+        local(4); local(5); local(6)
+        val streakRemote = object : BangumiUploadRemoteClient by remote {
+            override suspend fun prepare(account: BangumiUploadAccount, row: BangumiUploadRow, fields: JSONObject, privateNew: Boolean): JSONObject {
+                throw IllegalStateException("Bangumi 暂时无法访问，请稍后再试")
+            }
+        }
+        val streakSvc = BangumiUploadService(context, db, streakRemote, journal, { clock }, 0, 0, 1)
+        val preview4 = streakSvc.preview(BangumiUploadKind.ANIME)
+        val report4 = JSONObject(streakSvc.execute(preview4, chosen(preview4), true))
+        assertEquals("failed", report4.getString("state"))
+        val streakItems = report4.getJSONArray("items")
+        for (i in 0..4) assertEquals("failed", streakItems.getJSONObject(i).getString("state"))
+        assertEquals("not_executed", streakItems.getJSONObject(5).getString("state"))
     }
 
     @Test fun stopFinishesCurrentItemAndKeepsTheRestUnexecuted() = runBlocking {
-        local(1); local(2); val service = service(); val preview = service.preview(BangumiUploadKind.ANIME)
+        local(1); local(2); val service = service(1); val preview = service.preview(BangumiUploadKind.ANIME)
         var stop = false; remote.onApply = { stop = true }
         val report = JSONObject(service.execute(preview, chosen(preview), true, { stop }))
         assertEquals("stopped", report.getString("state")); assertEquals(1, remote.applied.size)
@@ -336,6 +598,48 @@ class BangumiUploadServiceTest {
         assertTrue(runCatching { service.proposeAssociation(newer, id, 43) }.isFailure)
     }
 
+    @Test fun remoteBatchAddsTwelveWithoutRefreshingOrEchoingAndInvalidatesOldPreview() = runBlocking {
+        for (id in 1L..212L) {
+            remote.rows[id] = uploadFixtureRow(id, rate = 9, progress = 3).put("title", "作品$id")
+            if (id <= 200) local(id)
+        }
+        val service = service()
+        val preview = service.preview(BangumiUploadKind.ANIME)
+        assertEquals(12, preview.remoteOnly.size)
+        remote.pageLoader = { error("添加过程中不得重新读取整库") }
+        val selected = preview.remoteOnly.mapTo(mutableSetOf()) { it.subjectId }
+        val result = service.importRemoteBatch(preview, selected, false)
+        assertEquals(12, result.added)
+        assertEquals(212, result.preview.rows.size)
+        assertTrue(result.preview.remoteOnly.isEmpty())
+        assertEquals(12, JSONObject(result.report).getJSONArray("items").length())
+        assertTrue(runCatching { service.importRemoteBatch(preview, selected, false) }.isFailure)
+        assertEquals(212, db.libraryDao().getAllAnimesIncludingDeleted().size)
+        assertTrue(remote.applied.isEmpty())
+        assertTrue(db.libraryDao().getBangumiPendingSyncs().isEmpty())
+        remote.pageLoader = null
+        assertTrue(service.preview(BangumiUploadKind.ANIME).remoteOnly.isEmpty())
+    }
+
+    @Test fun filteredRemoteBatchKeepsConflictsAndOtherRowsInSamePreview() = runBlocking {
+        for (id in 1L..12L) remote.rows[id] = uploadFixtureRow(id).put("title", "作品$id")
+        val service = service()
+        val preview = service.preview(BangumiUploadKind.ANIME)
+        val first = service.importRemoteBatch(preview, setOf(1L), false)
+        assertEquals(11, first.preview.remoteOnly.size)
+        val three = service.importRemoteBatch(first.preview, setOf(2L, 3L, 4L), false)
+        assertEquals(3, three.added)
+        assertEquals(8, three.preview.remoteOnly.size)
+        db.libraryDao().insertAnime(AnimeEntity(title = "作品5"))
+        remote.prepareFailures[6] = BangumiItemWriteIssue("核对失败")
+        val mixed = service.importRemoteBatch(three.preview, setOf(5L, 6L, 7L), false)
+        assertEquals(1, mixed.added)
+        assertEquals(listOf(5L, 6L, 8L, 9L, 10L, 11L, 12L), mixed.preview.remoteOnly.map { it.subjectId })
+        val rows = JSONObject(mixed.report).getJSONArray("items")
+        assertEquals(listOf("skipped", "failed", "downloaded"), List(3) { rows.getJSONObject(it).getString("state") })
+        assertTrue(remote.applied.isEmpty())
+    }
+
     @Test fun importingRemoteOnlyCreatesPersonalValuesWithoutRemoteWritesOrPublicRating() = runBlocking {
         remote.rows[42] = uploadFixtureRow(42, type = 2, rate = 8, progress = 2).put("title", "远端合成作品")
         val service = service(); val preview = service.preview(BangumiUploadKind.ANIME)
@@ -448,6 +752,12 @@ class BangumiUploadServiceTest {
         val reopened = JSONObject(BangumiUploadJournal(directory).latest(1)!!)
         assertEquals("in_flight", reopened.getJSONArray("items").getJSONObject(0).getString("state"))
         assertEquals("not_executed", reopened.getJSONArray("items").getJSONObject(1).getString("state"))
+        val unrelated = File(directory, "other-0.item").apply { writeText("synthetic") }
+        assertEquals(2, directory.listFiles().orEmpty().count { it.extension == "item" })
+        reopened.put("state", "interrupted")
+        journal.save(file, reopened)
+        assertEquals(listOf(unrelated), directory.listFiles().orEmpty().filter { it.extension == "item" })
+        assertEquals(reopened.toString(), BangumiUploadJournal(directory).latest(1))
     }
 
     @Test fun booksAndGamesUseTheSameConfirmedUploadWithoutChangingTheirLocalProgressOrTime() = runBlocking {

@@ -34,7 +34,8 @@ export function useViewportFlip(
   options?: UseViewportFlipOptions
 ) {
   const prevRectsRef = useRef<Map<string, MotionRect>>(new Map())
-  const maxItems = options?.maxItems ?? 24
+  const balanced = typeof document !== 'undefined' && document.documentElement?.dataset?.motionTier === 'balanced'
+  const maxItems = Math.min(options?.maxItems ?? 24, balanced ? 8 : 24)
   const duration = options?.duration ?? 200
   const avoidDiagonal = options?.avoidDiagonalCrossRow ?? true
   const disabled = options?.disabled ?? false

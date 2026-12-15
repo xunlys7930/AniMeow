@@ -1791,6 +1791,7 @@ mod tests {
             "title": "用户指定片名"
         });
         let hit = crate::studio_features::RemoteCatalogHit {
+            tags: Vec::new(),
             kind: "anime".into(),
             external_source: "bangumi".into(),
             external_id: "930001".into(),
@@ -1840,6 +1841,7 @@ mod tests {
 
         crate::agent::tools_read::seed_bangumi_hit_cache_if_absent(&[
             crate::studio_features::RemoteCatalogHit {
+                tags: Vec::new(),
                 kind: "anime".into(),
                 external_source: "bangumi".into(),
                 external_id: "940001".into(),

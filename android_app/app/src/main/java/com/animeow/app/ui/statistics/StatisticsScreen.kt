@@ -4,7 +4,6 @@ import com.animeow.app.ui.icons.AppIcons
 
 import com.animeow.app.ui.navigation.LocalFloatingNavigationInset
 
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -13,14 +12,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -28,8 +28,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.animeow.app.ui.visual.LocalVisual
+import com.animeow.app.ui.visual.Part
+import com.animeow.app.ui.visual.VisualScroll
+import com.animeow.app.ui.visual.visual
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ElevatedCard
@@ -52,11 +58,14 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -65,20 +74,20 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.animeow.app.ui.preferences.AppearanceViewModel
-import com.animeow.app.ui.components.AniMeowEnterEasing
 import com.animeow.app.ui.components.StableModalBottomSheet
 import com.animeow.app.ui.components.animatedPressClick
 import com.animeow.app.ui.components.motionAnimateContentSize
 import com.animeow.app.ui.components.motionAnimateItem
-import com.animeow.app.ui.components.motionAnimationSpec
-import com.animeow.app.ui.theme.LocalMotionLevel
-import com.animeow.app.ui.theme.MotionLevel
 import com.animeow.app.ui.theme.AppearanceSettings
 import com.animeow.app.ui.theme.StatisticsModule
 import com.animeow.app.ui.theme.StatisticsPreset
@@ -86,6 +95,8 @@ import com.animeow.app.ui.theme.StatisticsChartStyle
 import com.animeow.app.ui.theme.StatisticsLayoutStyle
 import com.animeow.app.ui.theme.StatisticsMetric
 import com.animeow.app.ui.theme.ContentDensity
+import com.animeow.app.ui.theme.LocalMotionLevel
+import com.animeow.app.ui.theme.MotionLevel
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -96,6 +107,7 @@ fun StatisticsScreen(
     onSearchRequested: () -> Unit = {},
     onAnalysisRequested: () -> Unit,
     onTagIndexRequested: () -> Unit,
+    onLibrarySelected: (StatisticsMetric) -> Unit,
     onStatusSelected: (String) -> Unit,
     onTagSelected: (Long) -> Unit,
     viewModel: StatisticsViewModel = viewModel(),
@@ -103,9 +115,12 @@ fun StatisticsScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) { viewModel.refreshDate() }
-    val settings by appearanceViewModel.settings.collectAsStateWithLifecycle()
+    val visual = LocalVisual.current
+    val savedSettings by appearanceViewModel.settings.collectAsStateWithLifecycle()
+    val settings = visual?.draft?.appearance ?: savedSettings
     var showCustomization by remember { mutableStateOf(false) }
     val modules = settings.statisticsModuleOrder.filterNot(settings.hiddenStatisticsModules::contains)
+    val listState = rememberLazyListState()
 
     Scaffold(
         topBar = {
@@ -144,13 +159,15 @@ fun StatisticsScreen(
                 }
             }
         } else {
+            VisualScroll(listState)
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize().padding(padding),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = maxOf(32.dp, LocalFloatingNavigationInset.current + 20.dp)),
                 verticalArrangement = Arrangement.spacedBy((12 * settings.statisticsDensity.scale).dp),
             ) {
                 items(modules, key = StatisticsModule::storageKey) { module ->
-                    Box(motionAnimateItem()) {
+                    Box(motionAnimateItem().visual(Part.STATISTICS_MODULES)) {
                         CompositionLocalProvider(
                             LocalStatisticsDensity provides settings.statisticsDensity,
                             LocalStatisticsLayoutStyle provides settings.statisticsLayoutStyle,
@@ -159,6 +176,7 @@ fun StatisticsScreen(
                                 StatisticsModule.OVERVIEW -> OverviewModule(
                                     state = state,
                                     hiddenMetrics = settings.hiddenStatisticsMetrics,
+                                    onLibrarySelected = onLibrarySelected,
                                 )
                                 StatisticsModule.STATUS -> when (settings.statisticsStatusChart) {
                                     StatisticsChartStyle.DONUT -> StatusModule(
@@ -172,23 +190,10 @@ fun StatisticsScreen(
                                         onItemClick = { item -> item.filterValue?.let(onStatusSelected) },
                                     )
                                 }
-                                StatisticsModule.RATING -> BarModule("评分分布", state.ratingCounts)
-                                StatisticsModule.TAGS -> when (settings.statisticsTagChart) {
-                                    StatisticsChartStyle.DONUT -> StatusModule(
-                                        title = "标签偏好",
-                                        items = state.tagCounts.take(10),
-                                        actionLabel = "查看全部",
-                                        onAction = onTagIndexRequested,
-                                        onItemClick = { item -> item.id?.let(onTagSelected) },
-                                    )
-                                    StatisticsChartStyle.RANKED -> BarModule(
-                                        title = "标签偏好",
-                                        items = state.tagCounts.take(10),
-                                        actionLabel = "查看全部",
-                                        onAction = onTagIndexRequested,
-                                        onItemClick = { item -> item.id?.let(onTagSelected) },
-                                    )
-                                }
+                                StatisticsModule.RATING -> RatingDistribution(state.ratingCounts)
+                                StatisticsModule.TAGS -> TagDistribution(
+                                    state.tagCounts, settings.statisticsTagChart, onTagIndexRequested, onTagSelected,
+                                )
                                 StatisticsModule.ADAPTATION -> StatusModule(
                                     title = "改编类型",
                                     items = state.adaptationTypeCounts,
@@ -201,7 +206,7 @@ fun StatisticsScreen(
                                     title = "年份分布",
                                     items = state.yearCounts,
                                 )
-                                StatisticsModule.ACTIVITY -> ActivityModule(state.monthlyActivity)
+                                StatisticsModule.ACTIVITY -> ActivityModule(state.monthlyActivity, state.activityByMonth)
                                 StatisticsModule.ANALYSIS -> AnalysisModule(onAnalysisRequested)
                             }
                         }
@@ -222,6 +227,7 @@ fun StatisticsScreen(
             onTagChartSelected = appearanceViewModel::setStatisticsTagChart,
             onLayoutStyleSelected = appearanceViewModel::setStatisticsLayoutStyle,
             onHiddenMetricsChanged = appearanceViewModel::setHiddenStatisticsMetrics,
+            onVisualEdit = if (visual != null) ({ showCustomization = false; visual.open() }) else null,
             onDismiss = { showCustomization = false },
         )
     }
@@ -271,6 +277,7 @@ private fun overviewMetricValues(state: StatisticsUiState): List<OverviewMetricV
     OverviewMetricValue(StatisticsMetric.TOTAL, "总收录", state.totalAnime.toString()),
     OverviewMetricValue(StatisticsMetric.ANIME, "动画", state.animeCount.toString()),
     OverviewMetricValue(StatisticsMetric.BOOK, "书籍", state.bookCount.toString()),
+    OverviewMetricValue(StatisticsMetric.LIVE_ACTION, "真人影视", state.liveActionCount.toString()),
     OverviewMetricValue(StatisticsMetric.WATCHED_EPISODES, "动画已看集数", state.watchedEpisodes.toString()),
     OverviewMetricValue(StatisticsMetric.WATCH_HOURS, "动画估算时长", formatEstimatedWatchTime(state.watchMinutes)),
     OverviewMetricValue(StatisticsMetric.STREAK, "连续打卡", "${state.currentStreakDays} 天"),
@@ -282,15 +289,28 @@ private fun overviewMetricValues(state: StatisticsUiState): List<OverviewMetricV
 )
 
 @Composable
-private fun OverviewModule(
+internal fun OverviewModule(
     state: StatisticsUiState,
     hiddenMetrics: Set<StatisticsMetric>,
+    onLibrarySelected: (StatisticsMetric) -> Unit,
+    layout: StatisticsLayoutStyle = LocalStatisticsLayoutStyle.current,
 ) {
     val metrics = overviewMetricValues(state).filterNot { it.metric in hiddenMetrics }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        when (LocalStatisticsLayoutStyle.current) {
-            StatisticsLayoutStyle.CLASSIC -> ClassicOverviewModule(metrics)
-            StatisticsLayoutStyle.DASHBOARD -> DashboardOverviewModule(metrics)
+        when (layout) {
+            StatisticsLayoutStyle.CLASSIC -> ClassicOverviewModule(metrics, onLibrarySelected)
+            StatisticsLayoutStyle.DASHBOARD -> DashboardOverviewModule(metrics, onLibrarySelected)
+        }
+        if (metrics.any { it.metric == StatisticsMetric.TOTAL }) {
+            Text(
+                "总收录包含动画、书籍和真人影视，游戏与音声另计。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (state.repeatEpisodes > 0 && metrics.any { it.metric == StatisticsMetric.TOTAL }) {
+            Text("重看打卡 ${state.repeatEpisodes} 集 · 完整重看 ${state.repeatCompletions} 轮，不重复计入收录和首刷估算时长。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (metrics.any { it.metric == StatisticsMetric.WATCH_HOURS }) {
             Text(
@@ -303,7 +323,10 @@ private fun OverviewModule(
 }
 
 @Composable
-private fun ClassicOverviewModule(metrics: List<OverviewMetricValue>) {
+private fun ClassicOverviewModule(
+    metrics: List<OverviewMetricValue>,
+    onLibrarySelected: (StatisticsMetric) -> Unit,
+) {
     val density = LocalStatisticsDensity.current
     val scale = density.scale
     val averageRating = metrics.firstOrNull { it.metric == StatisticsMetric.AVERAGE_RATING }
@@ -321,14 +344,14 @@ private fun ClassicOverviewModule(metrics: List<OverviewMetricValue>) {
         }
         tileMetrics.chunked(2).forEach { rowMetrics ->
             if (rowMetrics.size == 1) {
-                MetricCard(rowMetrics[0].label, rowMetrics[0].value, Modifier.fillMaxWidth())
+                MetricCard(rowMetrics[0], onLibrarySelected, Modifier.fillMaxWidth())
             } else {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy((10 * scale).dp),
                 ) {
                     rowMetrics.forEach { metric ->
-                        MetricCard(metric.label, metric.value, Modifier.weight(1f))
+                        MetricCard(metric, onLibrarySelected, Modifier.weight(1f))
                     }
                 }
             }
@@ -348,7 +371,10 @@ private fun ClassicOverviewModule(metrics: List<OverviewMetricValue>) {
 }
 
 @Composable
-private fun DashboardOverviewModule(metrics: List<OverviewMetricValue>) {
+private fun DashboardOverviewModule(
+    metrics: List<OverviewMetricValue>,
+    onLibrarySelected: (StatisticsMetric) -> Unit,
+) {
     val density = LocalStatisticsDensity.current
     val scale = density.scale
     Box(
@@ -401,7 +427,7 @@ private fun DashboardOverviewModule(metrics: List<OverviewMetricValue>) {
                         horizontalArrangement = Arrangement.spacedBy((8 * scale).dp),
                     ) {
                         rowMetrics.forEach { metric ->
-                            DashboardMetricCell(metric, Modifier.weight(1f))
+                            DashboardMetricCell(metric, onLibrarySelected, Modifier.weight(1f))
                         }
                         repeat(3 - rowMetrics.size) { Spacer(Modifier.weight(1f)) }
                     }
@@ -412,12 +438,33 @@ private fun DashboardOverviewModule(metrics: List<OverviewMetricValue>) {
 }
 
 @Composable
-private fun DashboardMetricCell(metric: OverviewMetricValue, modifier: Modifier = Modifier) {
+private fun Modifier.metricAction(metric: OverviewMetricValue, onSelected: (StatisticsMetric) -> Unit): Modifier =
+    if (metric.metric in statisticsLibraryTypes) {
+        animatedPressClick(onClickLabel = "查看${metric.label}明细") { onSelected(metric.metric) }
+    } else this
+
+@Composable
+private fun MetricLabel(metric: OverviewMetricValue) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(metric.label, modifier = Modifier.weight(1f, fill = false), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (metric.metric in statisticsLibraryTypes) {
+            Icon(AppIcons.Forward, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+        }
+    }
+}
+
+@Composable
+private fun DashboardMetricCell(
+    metric: OverviewMetricValue,
+    onLibrarySelected: (StatisticsMetric) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val scale = LocalStatisticsDensity.current.scale
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(16.dp))
             .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.62f))
+            .metricAction(metric, onLibrarySelected)
             .padding(horizontal = (9 * scale).dp, vertical = (11 * scale).dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -428,24 +475,56 @@ private fun DashboardMetricCell(metric: OverviewMetricValue, modifier: Modifier 
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.primary,
         )
-        Text(
-            metric.label,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        androidx.compose.material3.ProvideTextStyle(MaterialTheme.typography.labelSmall) {
+            MetricLabel(metric)
+        }
+    }
+}
+
+@Composable
+private fun MetricCard(
+    metric: OverviewMetricValue,
+    onLibrarySelected: (StatisticsMetric) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val density = LocalStatisticsDensity.current.scale
+    ElevatedCard(modifier = modifier.metricAction(metric, onLibrarySelected)) {
+        Column(modifier = Modifier.padding((16 * density).dp)) {
+            Text(metric.value, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+            MetricLabel(metric)
+        }
+    }
+}
+
+@Composable
+internal fun RatingDistribution(items: List<NamedCount>) {
+    BarModule("评分分布", items, note = "${items.sumOf(NamedCount::count)} 部作品已评分，未评分作品不计入均分和分布。")
+}
+
+@Composable
+internal fun TagDistribution(
+    items: List<NamedCount>,
+    style: StatisticsChartStyle,
+    onTagIndexRequested: () -> Unit,
+    onTagSelected: (Long) -> Unit,
+) {
+    val top = items.take(10)
+    val note = "最多展示前 10 个标签，同一作品可计入多个标签。"
+    val select: (NamedCount) -> Unit = { item -> item.id?.let(onTagSelected) }
+    when (style) {
+        StatisticsChartStyle.DONUT -> StatusModule(
+            "标签偏好", top, "查看全部", onTagIndexRequested, select,
+            note = note + "环形占比按所示标签的命中次数计算。",
+        )
+        StatisticsChartStyle.RANKED -> BarModule(
+            "标签偏好", top, "查看全部", onTagIndexRequested, select, note = note,
         )
     }
 }
 
 @Composable
-private fun MetricCard(label: String, value: String, modifier: Modifier = Modifier) {
-    val density = LocalStatisticsDensity.current.scale
-    ElevatedCard(modifier = modifier) {
-        Column(modifier = Modifier.padding((16 * density).dp)) {
-            Text(value, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-            Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    }
-}
+private fun Modifier.statisticsDrilldown(item: NamedCount, onClick: (NamedCount) -> Unit): Modifier =
+    heightIn(min = 48.dp).animatedPressClick(onClickLabel = "查看${item.name}作品") { onClick(item) }
 
 @Composable
 private fun StatusModule(
@@ -454,24 +533,24 @@ private fun StatusModule(
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
     onItemClick: ((NamedCount) -> Unit)? = null,
+    note: String? = null,
 ) {
     val density = LocalStatisticsDensity.current
     val scale = density.scale
-    ModuleCard(title, actionLabel, onAction) {
+    ModuleCard(title, actionLabel, onAction, note) {
         if (items.isEmpty()) {
-            Text("暂无状态数据")
+            Text("暂无${title}数据", color = MaterialTheme.colorScheme.onSurfaceVariant)
             return@ModuleCard
         }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy((18 * scale).dp)) {
-            DonutChart(items, Modifier.size((150 * density.itemScale).dp))
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy((7 * scale).dp)) {
+        val legend: @Composable (Modifier) -> Unit = { modifier ->
+            Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy((4 * scale).dp)) {
                 items.forEachIndexed { index, item ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(MaterialTheme.shapes.small)
                             .then(
-                                if (onItemClick != null) Modifier.animatedPressClick { onItemClick(item) }
+                                if (onItemClick != null) Modifier.statisticsDrilldown(item, onItemClick)
                                 else Modifier,
                             )
                             .padding(horizontal = 4.dp, vertical = 3.dp),
@@ -488,7 +567,7 @@ private fun StatusModule(
                         if (onItemClick != null) {
                             Icon(
                                 AppIcons.Forward,
-                                contentDescription = "查看 ${item.name} 作品",
+                                contentDescription = null,
                                 modifier = Modifier.padding(start = 4.dp).size(16.dp),
                                 tint = MaterialTheme.colorScheme.outline,
                             )
@@ -497,36 +576,40 @@ private fun StatusModule(
                 }
             }
         }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val diameter = minOf((150 * density.itemScale).dp, maxWidth)
+            val gap = (18 * scale).dp
+            val fontScale = LocalDensity.current.fontScale
+            val legendWidth = (48 + 104 * fontScale).dp
+            if (maxWidth < diameter + gap + legendWidth) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    DonutChart(items, Modifier.size(diameter))
+                    legend(Modifier.fillMaxWidth())
+                }
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(gap)) {
+                    DonutChart(items, Modifier.size(diameter))
+                    legend(Modifier.weight(1f))
+                }
+            }
+        }
     }
-}
-
-@Composable
-private fun rememberChartRevealProgress(key: Any?, baseDurationMillis: Int = 460): Float {
-    val motion = LocalMotionLevel.current
-    var revealed by remember(key, motion) { mutableStateOf(motion == MotionLevel.NONE) }
-    LaunchedEffect(key, motion) {
-        if (motion != MotionLevel.NONE) revealed = true
-    }
-    val progress by animateFloatAsState(
-        targetValue = if (revealed) 1f else 0f,
-        animationSpec = motionAnimationSpec(baseDurationMillis, AniMeowEnterEasing),
-        label = "chart_reveal",
-    )
-    return if (motion == MotionLevel.NONE) 1f else progress
 }
 
 @Composable
 private fun DonutChart(items: List<NamedCount>, modifier: Modifier = Modifier) {
-    val total = items.sumOf(NamedCount::count).coerceAtLeast(1)
-    val reveal = rememberChartRevealProgress(Unit, baseDurationMillis = 480)
+    val chart = rememberStatisticsChart(items, durationMillis = 480, donut = true)
     Canvas(modifier = modifier) {
         var start = -90f
+        val total = chart.totalWeight()
+        if (total <= 0f) return@Canvas
         items.forEachIndexed { index, item ->
-            val rawSweep = item.count.toFloat() / total * 360f
-            val sweep = rawSweep * reveal
+            val rawSweep = chart.weight(index) / total * 360f
+            val sweep = rawSweep * chart.reveal
             if (sweep > 0.05f) {
                 drawArc(
                     color = item.color?.let(::Color) ?: STAT_COLORS[index % STAT_COLORS.size],
+                    alpha = chart.alpha,
                     startAngle = start,
                     sweepAngle = (sweep - 2f).coerceAtLeast(0.5f),
                     useCenter = false,
@@ -547,27 +630,22 @@ private fun BarModule(
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
     onItemClick: ((NamedCount) -> Unit)? = null,
+    note: String? = null,
 ) {
     val scale = LocalStatisticsDensity.current.scale
-    val reveal = rememberChartRevealProgress(Unit, baseDurationMillis = 440)
-    ModuleCard(title, actionLabel, onAction) {
+    ModuleCard(title, actionLabel, onAction, note) {
         if (items.isEmpty() || items.all { it.count == 0 }) {
-            Text("暂无数据", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("暂无${title}数据", color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
-            val max = items.maxOf(NamedCount::count).coerceAtLeast(1)
-            items.forEach { item ->
+            val chart = rememberStatisticsChart(items, durationMillis = 440)
+            items.forEachIndexed { index, item ->
                 val itemColor = item.color?.let(::Color) ?: MaterialTheme.colorScheme.primary
-                val animatedFraction by animateFloatAsState(
-                    targetValue = (item.count.toFloat() / max) * reveal,
-                    animationSpec = motionAnimationSpec(320, AniMeowEnterEasing),
-                    label = "stat_bar_${item.name}",
-                )
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(MaterialTheme.shapes.small)
                         .then(
-                            if (onItemClick != null) Modifier.animatedPressClick { onItemClick(item) }
+                            if (onItemClick != null) Modifier.statisticsDrilldown(item, onItemClick)
                             else Modifier,
                         )
                         .padding(horizontal = (4 * scale).dp, vertical = (4 * scale).dp),
@@ -579,17 +657,28 @@ private fun BarModule(
                         if (onItemClick != null) {
                             Icon(
                                 AppIcons.Forward,
-                                contentDescription = "查看 ${item.name} 作品",
+                                contentDescription = null,
                                 modifier = Modifier.padding(start = 4.dp).size(16.dp),
                                 tint = MaterialTheme.colorScheme.outline,
                             )
                         }
                     }
-                    Box(Modifier.fillMaxWidth().height(8.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceVariant)) {
-                        Box(
-                            Modifier.fillMaxWidth(animatedFraction.coerceIn(0f, 1f)).fillMaxHeight().background(itemColor),
-                        )
-                    }
+                    Box(
+                        Modifier.fillMaxWidth().height(8.dp).clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .drawBehind {
+                                val width = size.width * chart.fraction(index)
+                                if (width <= 0f) return@drawBehind
+                                val left = if (layoutDirection == LayoutDirection.Rtl) size.width - width else 0f
+                                drawRoundRect(
+                                    color = itemColor,
+                                    topLeft = Offset(left, 0f),
+                                    size = Size(width, size.height),
+                                    cornerRadius = CornerRadius(size.height / 2),
+                                    alpha = chart.alpha,
+                                )
+                            },
+                    )
                 }
             }
         }
@@ -597,31 +686,100 @@ private fun BarModule(
 }
 
 @Composable
-private fun ActivityModule(items: List<NamedCount>) {
+internal fun ActivityModule(
+    items: List<NamedCount>,
+    activityByMonth: Map<String, List<MonthlyWorkActivity>> = emptyMap(),
+) {
     val density = LocalStatisticsDensity.current
-    val reveal = rememberChartRevealProgress(Unit, baseDurationMillis = 460)
-    ModuleCard("近 12 个月记录活动") {
-        val max = items.maxOfOrNull(NamedCount::count)?.coerceAtLeast(1) ?: 1
-        Row(
-            modifier = Modifier.fillMaxWidth().height((150 * density.itemScale).dp),
-            horizontalArrangement = Arrangement.spacedBy((4 * density.scale).dp),
-            verticalAlignment = Alignment.Bottom,
-        ) {
-            items.forEach { item ->
-                Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(item.count.toString(), style = MaterialTheme.typography.labelSmall)
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(((110f * item.count / max) * reveal).coerceAtLeast(3f).dp)
-                            .clip(MaterialTheme.shapes.small)
-                            .background(MaterialTheme.colorScheme.secondary),
-                    )
-                    Text(item.name, style = MaterialTheme.typography.labelSmall)
+    val color = MaterialTheme.colorScheme.secondary
+    var selectedMonth by rememberSaveable { mutableStateOf<String?>(null) }
+    val note = if (activityByMonth.isEmpty()) null else "点按有记录的月份查看作品明细。重看按逐集记录计入。"
+    ModuleCard("近 12 个月记录活动", note = note) {
+        if (items.none { it.count > 0 }) {
+            Text("这段时间还没有打卡或重看记录。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            return@ModuleCard
+        }
+        val chart = rememberStatisticsChart(items, durationMillis = 460)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            // Keep each month tappable and all rows on the same scale, even with enlarged text.
+            val digits = items.maxOf { it.count.toString().length }
+            val cellWidth = maxOf(48.dp, (8 + maxOf(4, digits) * 8 * LocalDensity.current.fontScale).dp)
+            val columns = listOf(12, 6, 4, 3, 2, 1).first { it == 1 || cellWidth * it <= maxWidth }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (start in items.indices step columns) {
+                    Row(Modifier.fillMaxWidth()) {
+                        for (index in start until minOf(start + columns, items.size)) {
+                            val item = items[index]
+                            val month = item.filterValue
+                            val label = if (month == null) item.name else "${month.take(4)}年${item.name}"
+                            val action = if (month != null && !activityByMonth[month].isNullOrEmpty()) {
+                                Modifier.clip(MaterialTheme.shapes.small)
+                                    .animatedPressClick(onClickLabel = "查看当月明细") { selectedMonth = month }
+                            } else Modifier
+                            Column(
+                                modifier = Modifier.weight(1f).then(action).clearAndSetSemantics {
+                                    contentDescription = "$label，${item.count} 条记录"
+                                },
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text(
+                                    item.count.toString(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (item.count > 0) color else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Box(
+                                    Modifier.fillMaxWidth().padding(horizontal = 6.dp)
+                                        .height(((if (columns >= 12) 106 else 64) * density.itemScale).dp)
+                                        .drawBehind {
+                                            val height = size.height * chart.fraction(index)
+                                            if (height <= 0f) return@drawBehind
+                                            drawRoundRect(
+                                                color = color,
+                                                topLeft = Offset(0f, size.height - height),
+                                                size = Size(size.width, height),
+                                                cornerRadius = CornerRadius(minOf(6.dp.toPx(), size.width / 2f, height / 2f)),
+                                                alpha = chart.alpha,
+                                            )
+                                        },
+                                )
+                                Text(item.name, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+    val selected = items.firstOrNull { it.filterValue != null && it.filterValue == selectedMonth }
+    val details = selectedMonth?.let(activityByMonth::get)
+    if (selected != null && !details.isNullOrEmpty()) {
+        ActivityDetails(selected, details) { selectedMonth = null }
+    } else if (selectedMonth != null) {
+        LaunchedEffect(selectedMonth) { selectedMonth = null }
+    }
+}
+
+@Composable
+private fun ActivityDetails(month: NamedCount, works: List<MonthlyWorkActivity>, dismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text("${month.filterValue?.take(4)}年${month.name}记录") },
+        text = {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                item {
+                    Text("${works.size} 部作品 · ${month.count} 条记录", color = MaterialTheme.colorScheme.primary)
+                }
+                items(works, key = MonthlyWorkActivity::animeId) { work ->
+                    Column {
+                        Text(work.title, style = MaterialTheme.typography.titleSmall)
+                        val repeats = if (work.repeatCount > 0) "，其中重看 ${work.repeatCount} 条" else ""
+                        Text("${work.count} 条记录$repeats", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = dismiss) { Text("关闭") } },
+    )
 }
 
 @Composable
@@ -629,12 +787,15 @@ private fun ModuleCard(
     title: String,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
+    note: String? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val density = LocalStatisticsDensity.current.scale
     val dashboard = LocalStatisticsLayoutStyle.current == StatisticsLayoutStyle.DASHBOARD
     ElevatedCard(
-        modifier = Modifier.fillMaxWidth().motionAnimateContentSize(),
+        modifier = Modifier.fillMaxWidth().then(
+            if (LocalMotionLevel.current == MotionLevel.FULL) Modifier.motionAnimateContentSize() else Modifier,
+        ),
         shape = if (dashboard) RoundedCornerShape(24.dp) else MaterialTheme.shapes.medium,
         colors = if (dashboard) {
             CardDefaults.elevatedCardColors(
@@ -662,6 +823,7 @@ private fun ModuleCard(
                     TextButton(onClick = onAction) { Text(actionLabel) }
                 }
             }
+            if (note != null) Text(note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             content()
         }
     }
@@ -682,6 +844,7 @@ private fun StatisticsCustomizationSheet(
     onTagChartSelected: (StatisticsChartStyle) -> Unit,
     onLayoutStyleSelected: (StatisticsLayoutStyle) -> Unit,
     onHiddenMetricsChanged: (Set<StatisticsMetric>) -> Unit,
+    onVisualEdit: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val order = remember {
@@ -702,7 +865,12 @@ private fun StatisticsCustomizationSheet(
                 .padding(horizontal = 18.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text("统计页定制", style = MaterialTheme.typography.headlineSmall)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("统计页定制", style = MaterialTheme.typography.headlineSmall)
+                if (onVisualEdit != null) {
+                    TextButton(onClick = onVisualEdit) { Text("实景编辑") }
+                }
+            }
             Text(
                 "布局、概览数据、模块与图表都可独立选择；修改后会立即应用并自动保存。",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

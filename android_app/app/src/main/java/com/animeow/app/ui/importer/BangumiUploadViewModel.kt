@@ -42,6 +42,8 @@ internal data class BangumiUploadState(
     val kind: BangumiUploadKind = BangumiUploadKind.ANIME,
     val reading: Boolean = false,
     val uploading: Boolean = false,
+    val adding: Boolean = false,
+    val paused: Boolean = false,
     val stopping: Boolean = false,
     val progress: String = "",
     val preview: BangumiUploadPreview? = null,
@@ -50,7 +52,7 @@ internal data class BangumiUploadState(
     val report: String? = null,
     val association: BangumiUploadAssociation? = null,
 ) {
-    val busy get() = reading || uploading
+    val busy get() = reading || uploading || adding
     val selectedCount get() = choices.values.count { it.selected }
 }
 
@@ -73,7 +75,9 @@ internal class BangumiUploadViewModel @JvmOverloads constructor(
 
     fun refreshSession() = manager.refreshSession()
     fun chooseKind(kind: BangumiUploadKind) = manager.chooseKind(kind)
-    fun read() = manager.read()
+    fun read() = manager.read(allowAuto = true)
+    fun compareOnly() = manager.read(allowAuto = false)
+    fun checkUncertain() = manager.checkUncertain()
     fun cancelRead() = manager.cancelRead()
     fun select(id: Long, choice: BangumiUploadChoice) = manager.select(id, choice)
     fun selectRows(ids: Set<Long>, localOnly: Boolean) = manager.selectRows(ids, localOnly)
@@ -87,8 +91,11 @@ internal class BangumiUploadViewModel @JvmOverloads constructor(
     fun proposeAssociation(id: Long, rawSubjectId: String) = manager.proposeAssociation(id, rawSubjectId)
     fun dismissAssociation() = manager.dismissAssociation()
     fun confirmAssociation() = manager.confirmAssociation()
-    fun importRemote(subjectId: Long, includeProgress: Boolean) = manager.importRemote(subjectId, includeProgress)
+    fun importRemote(subjectIds: Set<Long>, includeProgress: Boolean) = manager.importRemote(subjectIds, includeProgress)
+    fun restoreLatest() = manager.restoreLatest()
+    fun selectPlan(ids: Set<Long>, mode: String) = manager.selectPlan(ids, mode)
     fun upload(privateNew: Boolean) = manager.upload(privateNew)
+    fun togglePause() = manager.togglePause()
     fun stopAfterCurrent() = manager.stopAfterCurrent()
     fun export(uri: Uri) = manager.export(uri)
 }

@@ -38,6 +38,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.animeow.app.ui.visual.LocalVisual
+import com.animeow.app.ui.visual.Part
+import com.animeow.app.ui.visual.VisualScroll
+import com.animeow.app.ui.visual.visual
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
@@ -108,7 +114,10 @@ import com.animeow.app.ui.theme.AppearanceSettings
 import com.animeow.app.ui.theme.CharacterLayout
 import com.animeow.app.ui.theme.CharacterImageAlignment
 import kotlinx.coroutines.launch
-import org.json.JSONArray
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.Saver
 
 private enum class CharacterDetailTab(val label: String) {
     PROFILE("资料"),
@@ -130,12 +139,22 @@ fun CharacterManagementScreen(
     initialCharacterId: Long? = null,
     viewModel: CharacterManagementViewModel = viewModel(),
 ) {
+    val visual = LocalVisual.current
+    val settings = visual?.draft?.appearance ?: settings
     val characters by viewModel.characters.collectAsStateWithLifecycle()
     val allCharacters by viewModel.allCharacterItems.collectAsStateWithLifecycle()
-    val selected by viewModel.selectedCharacter.collectAsStateWithLifecycle()
-    val selectedTags by viewModel.selectedTags.collectAsStateWithLifecycle()
-    val selectedWorks by viewModel.selectedWorks.collectAsStateWithLifecycle()
-    val selectedRelations by viewModel.selectedRelations.collectAsStateWithLifecycle()
+    val requestedId by viewModel.selectedCharacterId.collectAsStateWithLifecycle()
+    val details by viewModel.selectedDetails.collectAsStateWithLifecycle()
+    val current = details?.takeIf { it.id == requestedId }
+    val selected = current?.item
+    val detailPlaceholder = when {
+        requestedId == null -> "选择一位角色查看完整资料"
+        current == null -> "正在加载角色资料…"
+        else -> "角色不存在或已删除"
+    }
+    val selectedTags = current?.tags.orEmpty()
+    val selectedWorks = current?.works.orEmpty()
+    val selectedRelations = current?.relations.orEmpty()
     val tags by viewModel.tags.collectAsStateWithLifecycle()
     val remoteSearch by viewModel.remoteSearch.collectAsStateWithLifecycle()
     val tools by viewModel.tools.collectAsStateWithLifecycle()
@@ -143,18 +162,26 @@ fun CharacterManagementScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var searchText by rememberSaveable { mutableStateOf("") }
-    var compactDetailVisible by rememberSaveable { mutableStateOf(false) }
+    var compactDetailVisible by rememberSaveable(initialCharacterId) { mutableStateOf(initialCharacterId != null) }
+    var lastOpenedId by rememberSaveable(initialCharacterId) { mutableStateOf(initialCharacterId) }
+    fun openCharacter(id: Long) {
+        lastOpenedId = id
+        viewModel.selectCharacter(id)
+    }
     var showRemoteSearch by rememberSaveable { mutableStateOf(false) }
     var showManualEditor by remember { mutableStateOf<CharacterEntity?>(null) }
     var creatingManualCharacter by remember { mutableStateOf(false) }
     var showCustomization by rememberSaveable { mutableStateOf(false) }
     var showReviewEditor by rememberSaveable { mutableStateOf(false) }
     var showTagEditor by rememberSaveable { mutableStateOf(false) }
-    var showWorkLinker by rememberSaveable { mutableStateOf(false) }
-    var editingVoiceActor by remember { mutableStateOf<Pair<Long, CharacterWorkItem>?>(null) }
+    var linkTargetId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var editingVoiceActor by rememberSaveable { mutableStateOf<LongArray?>(null) }
+    fun editVoiceActor(work: CharacterWorkItem) {
+        selected?.character?.id?.let { editingVoiceActor = longArrayOf(it, work.anime.id) }
+    }
     var editingRelation by remember { mutableStateOf<CharacterRelationItem?>(null) }
     var showRelationEditor by rememberSaveable { mutableStateOf(false) }
-    var showDeleteConfirm by rememberSaveable { mutableStateOf(false) }
+    var deleteTargetId by rememberSaveable { mutableStateOf<Long?>(null) }
     var duplicateDeleteTarget by remember { mutableStateOf<CharacterListItem?>(null) }
     var duplicateMergeTarget by remember {
         mutableStateOf<Pair<List<CharacterListItem>, CharacterListItem>?>(null)
@@ -163,20 +190,23 @@ fun CharacterManagementScreen(
     LaunchedEffect(Unit) {
         viewModel.events.collect { message -> snackbarHostState.showSnackbar(message) }
     }
-    LaunchedEffect(showWorkLinker) {
-        if (showWorkLinker) viewModel.prepareLinkWorks()
+    LaunchedEffect(linkTargetId, selected?.character?.id) {
+        if (selected != null && selected.character.id == linkTargetId) viewModel.prepareLinkWorks(selected.character.id)
     }
     LaunchedEffect(initialCharacterId) {
-        initialCharacterId?.let { characterId ->
-            viewModel.selectCharacter(characterId)
-            compactDetailVisible = true
+        viewModel.setQuery(searchText)
+        lastOpenedId?.let(viewModel::selectCharacter)
+    }
+    LaunchedEffect(selected?.character?.id) {
+        if (selected != null && selected.character.id == viewModel.selectedCharacterId.value) {
+            lastOpenedId = selected.character.id
         }
     }
 
     BoxWithConstraints(modifier.fillMaxSize()) {
         val wide = maxWidth >= 840.dp
         val masterDetail = wide && settings.characterLayout == CharacterLayout.ADAPTIVE
-        val showingCompactDetail = !masterDetail && compactDetailVisible && selected != null
+        val showingCompactDetail = !masterDetail && compactDetailVisible && requestedId != null
         BackHandler(showingCompactDetail && initialCharacterId == null) { compactDetailVisible = false }
 
         Scaffold(
@@ -185,7 +215,7 @@ fun CharacterManagementScreen(
                 TopAppBar(
                     title = {
                         Text(
-                            if (showingCompactDetail) selected?.character?.displayName.orEmpty()
+                            if (showingCompactDetail) selected?.character?.displayName ?: "角色资料"
                             else "角色中心",
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -217,9 +247,9 @@ fun CharacterManagementScreen(
                                 Icon(AppIcons.PersonAdd, contentDescription = "添加角色")
                             }
                             Spacer(Modifier.width(6.dp))
-                        } else {
+                        } else if (selected != null) {
                             IconButton(onClick = {
-                                showManualEditor = selected?.character
+                                showManualEditor = selected.character
                                 creatingManualCharacter = false
                             }) {
                                 Icon(AppIcons.Edit, contentDescription = "编辑角色")
@@ -251,7 +281,7 @@ fun CharacterManagementScreen(
                             searchText = it
                             viewModel.setQuery(it)
                         },
-                        onCharacterClick = viewModel::selectCharacter,
+                        onCharacterClick = ::openCharacter,
                         onAddCharacter = { showRemoteSearch = true },
                         modifier = Modifier.width(380.dp).fillMaxHeight(),
                     )
@@ -260,6 +290,7 @@ fun CharacterManagementScreen(
                     )
                     CharacterDetailPane(
                         selected = selected,
+                        placeholder = detailPlaceholder,
                         tags = selectedTags,
                         works = selectedWorks,
                         relations = selectedRelations,
@@ -270,14 +301,14 @@ fun CharacterManagementScreen(
                         },
                         onEditReview = { showReviewEditor = true },
                         onEditTags = { showTagEditor = true },
-                        onLinkWork = { showWorkLinker = true },
-                        onUnlinkWork = viewModel::unlinkWork,
-                        onEditVoiceActor = { work -> selected?.character?.id?.let { editingVoiceActor = it to work } },
+                        onLinkWork = { linkTargetId = selected?.character?.id },
+                        onUnlinkWork = { workId -> selected?.character?.id?.let { viewModel.unlinkWork(it, workId) } },
+                        onEditVoiceActor = ::editVoiceActor,
                         onAddRelation = { editingRelation = null; showRelationEditor = true },
                         onEditRelation = { editingRelation = it; showRelationEditor = true },
                         onDeleteRelation = viewModel::deleteRelation,
-                        onCharacterClick = { id -> viewModel.selectCharacter(id) },
-                        onDeleteCharacter = { showDeleteConfirm = true },
+                        onCharacterClick = ::openCharacter,
+                        onDeleteCharacter = { deleteTargetId = selected?.character?.id },
                         modifier = Modifier.weight(1f).fillMaxHeight(),
                     )
                 }
@@ -293,6 +324,7 @@ fun CharacterManagementScreen(
                     if (detailVisible) {
                         CharacterDetailPane(
                             selected = selected,
+                            placeholder = detailPlaceholder,
                             tags = selectedTags,
                             works = selectedWorks,
                             relations = selectedRelations,
@@ -303,17 +335,17 @@ fun CharacterManagementScreen(
                             },
                             onEditReview = { showReviewEditor = true },
                             onEditTags = { showTagEditor = true },
-                            onLinkWork = { showWorkLinker = true },
-                            onUnlinkWork = viewModel::unlinkWork,
-                            onEditVoiceActor = { work -> selected?.character?.id?.let { editingVoiceActor = it to work } },
+                            onLinkWork = { linkTargetId = selected?.character?.id },
+                            onUnlinkWork = { workId -> selected?.character?.id?.let { viewModel.unlinkWork(it, workId) } },
+                            onEditVoiceActor = ::editVoiceActor,
                             onAddRelation = { editingRelation = null; showRelationEditor = true },
                             onEditRelation = { editingRelation = it; showRelationEditor = true },
                             onDeleteRelation = viewModel::deleteRelation,
                             onCharacterClick = { id ->
-                                viewModel.selectCharacter(id)
+                                openCharacter(id)
                                 compactDetailVisible = true
                             },
-                            onDeleteCharacter = { showDeleteConfirm = true },
+                            onDeleteCharacter = { deleteTargetId = selected?.character?.id },
                         )
                     } else {
                         CharacterCatalog(
@@ -330,7 +362,7 @@ fun CharacterManagementScreen(
                                 viewModel.setQuery(it)
                             },
                             onCharacterClick = { characterId ->
-                                viewModel.selectCharacter(characterId)
+                                openCharacter(characterId)
                                 compactDetailVisible = true
                             },
                             onAddCharacter = { showRemoteSearch = true },
@@ -350,6 +382,7 @@ fun CharacterManagementScreen(
                 showRemoteSearch = false
             },
             onManualCreate = {
+                viewModel.clearRemoteSearch()
                 showRemoteSearch = false
                 creatingManualCharacter = true
                 showManualEditor = CharacterEntity(name = "")
@@ -385,12 +418,13 @@ fun CharacterManagementScreen(
             onImageAlignmentSelected = onImageAlignmentSelected,
             onShowMetadataChanged = onShowMetadataChanged,
             onShowRatingChanged = onShowRatingChanged,
+            onVisualEdit = if (visual != null) ({ showCustomization = false; visual.open() }) else null,
             onDismiss = { showCustomization = false },
         )
     }
     if (showReviewEditor && selected != null) {
         CharacterReviewDialog(
-            character = selected!!.character,
+            character = selected.character,
             onSave = { rating, review ->
                 viewModel.updateReview(rating, review)
                 showReviewEditor = false
@@ -410,29 +444,39 @@ fun CharacterManagementScreen(
             onDismiss = { showTagEditor = false },
         )
     }
-    editingVoiceActor?.let { (characterId, work) ->
-        VoiceActorBindingDialog(
-            characterName = selected?.character?.displayName.orEmpty(), workTitle = work.anime.title,
-            initialValue = work.voiceActor,
-            onSave = { viewModel.setVoiceActor(characterId, work.anime.id, it) },
-            onDismiss = { editingVoiceActor = null },
-        )
+    editingVoiceActor?.let { target ->
+        val work = selectedWorks.firstOrNull { it.anime.id == target[1] }
+        if (selected != null && selected.character.id == target[0] && work != null) {
+            key(target[0], target[1]) {
+                VoiceActorBindingDialog(
+                    characterName = selected.character.displayName,
+                    workTitle = work.anime.title,
+                    originalName = selected.character.name,
+                    roleName = work.roleName,
+                    initialValue = work.voiceActor,
+                    onSave = { viewModel.setVoiceActor(target[0], target[1], it) },
+                    onDismiss = { editingVoiceActor = null },
+                )
+            }
+        }
     }
-    if (showWorkLinker && selected != null) {
-        WorkLinkDialog(
-            isLoading = tools.isLoadingWorks,
-            works = tools.linkableWorks,
-            onConfirm = { ids, role ->
-                viewModel.linkWorks(ids, role)
-                showWorkLinker = false
-            },
-            onDismiss = { showWorkLinker = false },
-        )
+    if (selected != null && selected.character.id == linkTargetId) {
+        key(selected.character.id) {
+            WorkLinkDialog(
+                isLoading = tools.isLoadingWorks || tools.linkTargetId != linkTargetId,
+                works = tools.linkableWorks.takeIf { tools.linkTargetId == linkTargetId }.orEmpty(),
+                onConfirm = { ids, role ->
+                    viewModel.linkWorks(selected.character.id, ids, role)
+                    linkTargetId = null
+                },
+                onDismiss = { linkTargetId = null },
+            )
+        }
     }
     if (showRelationEditor && selected != null) {
         RelationEditorDialog(
-            sourceCharacterId = selected!!.character.id,
-            sourceName = selected!!.character.displayName,
+            sourceCharacterId = selected.character.id,
+            sourceName = selected.character.displayName,
             existingRelations = selectedRelations,
             initialRelation = editingRelation,
             candidates = allCharacters,
@@ -443,15 +487,15 @@ fun CharacterManagementScreen(
             onDismiss = { showRelationEditor = false },
         )
     }
-    if (showDeleteConfirm && selected != null) {
+    if (selected != null && selected.character.id == deleteTargetId) {
         DeleteCharacterDialog(
-            character = selected!!,
+            character = selected,
             onConfirm = {
-                viewModel.deleteCharacter(selected!!.character.id)
-                showDeleteConfirm = false
+                viewModel.deleteCharacter(selected.character.id)
+                deleteTargetId = null
                 compactDetailVisible = false
             },
-            onDismiss = { showDeleteConfirm = false },
+            onDismiss = { deleteTargetId = null },
         )
     }
     if (tools.duplicateGroups.isNotEmpty()) {
@@ -530,7 +574,7 @@ private fun CharacterImageAlignment.toAlignment(): Alignment = when (this) {
 
 @Composable
 private fun CharacterCatalog(
-    characters: List<CharacterListItem>,
+    characters: List<CharacterCatalogEntry>,
     selectedId: Long?,
     searchText: String,
     layout: CharacterLayout,
@@ -554,7 +598,7 @@ private fun CharacterCatalog(
             value = searchText,
             onValueChange = onSearchTextChanged,
             modifier = Modifier.fillMaxWidth().padding(horizontal = (16 * pageScale).dp, vertical = (10 * pageScale).dp),
-            placeholder = { Text("搜索姓名或角色标签") },
+            placeholder = { Text("姓名、别名、作品或声优", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             leadingIcon = { Icon(AppIcons.Search, contentDescription = null) },
             trailingIcon = {
                 AnimatedVisibility(
@@ -578,39 +622,57 @@ private fun CharacterCatalog(
                 modifier = Modifier.weight(1f),
             )
         } else if (layout == CharacterLayout.GRID) {
+            val gridState = rememberLazyGridState()
+            val density = LocalDensity.current
+            val available = with(density) { androidx.compose.ui.platform.LocalWindowInfo.current.containerSize.width.toDp() }
+            val gap = (10 * pageScale).dp
+            val fit = ((available - (28 * pageScale).dp + gap) / ((88 * density.fontScale.coerceAtLeast(1f)).dp + gap)).toInt()
+            VisualScroll(gridState)
             LazyVerticalGrid(
-                columns = GridCells.Fixed(gridColumns.coerceIn(2, 5)),
+                state = gridState,
+                columns = GridCells.Fixed(minOf(gridColumns.coerceIn(2, 5), fit.coerceAtLeast(1))),
                 modifier = Modifier.weight(1f),
                 contentPadding = PaddingValues(start = (14 * pageScale).dp, end = (14 * pageScale).dp, bottom = 32.dp),
                 horizontalArrangement = Arrangement.spacedBy((10 * pageScale).dp),
                 verticalArrangement = Arrangement.spacedBy((10 * pageScale).dp),
             ) {
-                gridItems(characters, key = { it.character.id }) { item ->
+                gridItems(characters, key = { it.item.character.id }) { entry ->
+                    val item = entry.item
+                    Box(Modifier.visual(Part.CHARACTER_CARD)) {
                     CharacterGridCard(
                         item = item,
+                        match = entry.match,
                         selected = item.character.id == selectedId,
                         showMetadata = showMetadata,
                         showRating = showRating,
                         imageAlignment = imageAlignment,
                         onClick = { onCharacterClick(item.character.id) },
                     )
+                    }
                 }
             }
         } else {
+            val listState = rememberLazyListState()
+            VisualScroll(listState)
             LazyColumn(
+                state = listState,
                 modifier = Modifier.weight(1f),
                 contentPadding = PaddingValues(start = (12 * pageScale).dp, end = (12 * pageScale).dp, bottom = 32.dp),
                 verticalArrangement = Arrangement.spacedBy((8 * pageScale).dp),
             ) {
-                items(characters, key = { it.character.id }) { item ->
+                items(characters, key = { it.item.character.id }) { entry ->
+                    val item = entry.item
+                    Box(Modifier.visual(Part.CHARACTER_CARD)) {
                     CharacterListCard(
                         item = item,
+                        match = entry.match,
                         selected = item.character.id == selectedId,
                         showMetadata = showMetadata,
                         showRating = showRating,
                         imageAlignment = imageAlignment,
                         onClick = { onCharacterClick(item.character.id) },
                     )
+                    }
                 }
             }
         }
@@ -641,7 +703,7 @@ private fun EmptyCharacterState(
                 style = MaterialTheme.typography.titleMedium,
             )
             Text(
-                if (searching) "可以尝试姓名、中文名或标签" else "收藏喜欢的角色，整理他们的作品与关系。可以搜索添加，也可以手动创建。",
+                if (searching) "可用原名、别名、标签、作品名、作品内称谓或声优搜索" else "收藏喜欢的角色，整理他们的作品与关系。可以搜索添加，也可以手动创建。",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
                 style = MaterialTheme.typography.bodyMedium,
@@ -656,6 +718,7 @@ private fun EmptyCharacterState(
 @Composable
 private fun CharacterListCard(
     item: CharacterListItem,
+    match: String?,
     selected: Boolean,
     showMetadata: Boolean,
     showRating: Boolean,
@@ -686,9 +749,10 @@ private fun CharacterListCard(
         ) {
             CharacterPortrait(character, Modifier.size((68 * pageScale).dp), contentAlignment = imageAlignment.toAlignment())
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(character.displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                character.name.takeUnless { it == character.displayName }?.let {
-                    Text(it, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(character.displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                (match ?: character.name.takeUnless { it == character.displayName })?.let {
+                    Text(it, maxLines = 2, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (showMetadata) {
                     Text(
@@ -706,6 +770,7 @@ private fun CharacterListCard(
 @Composable
 private fun CharacterGridCard(
     item: CharacterListItem,
+    match: String?,
     selected: Boolean,
     showMetadata: Boolean,
     showRating: Boolean,
@@ -739,7 +804,9 @@ private fun CharacterGridCard(
                 }
             }
             Column(Modifier.padding((11 * pageScale).dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(character.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
+                Text(character.displayName, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
+                if (match != null) Text(match, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                 if (showMetadata) {
                     Text(
                         "${item.workCount} 作品 · ${item.relationCount} 关系",
@@ -792,8 +859,9 @@ private fun RatingBadge(rating: Int?) {
 }
 
 @Composable
-private fun CharacterDetailPane(
+internal fun CharacterDetailPane(
     selected: CharacterListItem?,
+    placeholder: String,
     tags: List<CharacterTagEntity>,
     works: List<CharacterWorkItem>,
     relations: List<CharacterRelationItem>,
@@ -813,30 +881,41 @@ private fun CharacterDetailPane(
 ) {
     if (selected == null) {
         Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("选择一位角色查看完整资料", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(placeholder, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         return
     }
     val character = selected.character
     var tabIndex by rememberSaveable(character.id) { mutableIntStateOf(0) }
     val tab = CharacterDetailTab.entries[tabIndex.coerceIn(0, CharacterDetailTab.entries.lastIndex)]
+    val window = androidx.compose.ui.platform.LocalWindowInfo.current.containerSize
+    val compact = with(LocalDensity.current) { fontScale > 1.2f || window.width.toDp() < 360.dp || window.height.toDp() < 440.dp }
+    var truncatedName by remember(character.id, character.displayName, window, LocalDensity.current) { mutableStateOf(false) }
+    var truncatedOriginal by remember(character.id, character.name, window, LocalDensity.current) { mutableStateOf(false) }
+    val original = character.name.takeIf { it.isNotBlank() && it != character.displayName }
+    val counts = "${selected.workCount} 部作品 · ${selected.relationCount} 条关系 · ${selected.tagCount} 个标签"
     Column(modifier.fillMaxSize()) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = if (compact) 6.dp else 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
         ) {
-            CharacterPortrait(character, Modifier.size(96.dp), contentAlignment = settings.characterImageAlignment.toAlignment())
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text(character.displayName, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                character.name.takeUnless { it == character.displayName }?.let {
-                    Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            CharacterPortrait(character, Modifier.size(if (compact) 52.dp else 80.dp),
+                contentAlignment = settings.characterImageAlignment.toAlignment())
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(character.displayName, style = if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold, maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis,
+                    onTextLayout = { layout ->
+                        truncatedName = layout.hasVisualOverflow || (0 until layout.lineCount).any(layout::isLineEllipsized)
+                    })
+                if (!compact) original?.let {
+                    Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, onTextLayout = { layout ->
+                            truncatedOriginal = layout.hasVisualOverflow || (layout.lineCount > 0 && layout.isLineEllipsized(0))
+                        })
                 }
-                if (settings.characterShowMetadata) {
-                    Text(
-                        "${selected.workCount} 部作品 · ${selected.relationCount} 条关系 · ${selected.tagCount} 个标签",
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+                if (settings.characterShowMetadata && !compact) {
+                    Text(counts, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
                 }
             }
             IconButton(onClick = onEdit) { Icon(AppIcons.Edit, contentDescription = "编辑角色资料") }
@@ -864,6 +943,10 @@ private fun CharacterDetailPane(
             when (currentTab) {
                 CharacterDetailTab.PROFILE -> CharacterProfileTab(
                     item = selected,
+                    showFullName = truncatedName,
+                    original = original.takeIf { compact || truncatedOriginal },
+                    counts = counts.takeIf { compact && settings.characterShowMetadata },
+                    onShowAllWorks = { tabIndex = CharacterDetailTab.WORKS.ordinal },
                     tags = tags,
                     settings = settings,
                     onEditReview = onEditReview,
@@ -895,6 +978,10 @@ private fun CharacterDetailPane(
 @Composable
 private fun CharacterProfileTab(
     item: CharacterListItem,
+    showFullName: Boolean,
+    original: String?,
+    counts: String?,
+    onShowAllWorks: () -> Unit,
     tags: List<CharacterTagEntity>,
     settings: AppearanceSettings,
     onEditReview: () -> Unit,
@@ -905,25 +992,44 @@ private fun CharacterProfileTab(
     onLinkWork: () -> Unit,
 ) {
     val character = item.character
-    val infoboxRows = remember(character.infoboxJson) { parseInfobox(character.infoboxJson) }
+    val (aliases, infoboxRows) = remember(character.infoboxJson, character.name, character.nameCn) {
+        characterInfoRows(character.infoboxJson)
+            .filterNot { it.isAlias && (it.value == character.name || it.value == character.displayName) }
+            .partition { it.isAlias }
+    }
     LazyColumn(
+        modifier = Modifier.testTag("character-profile"),
         contentPadding = PaddingValues(18.dp, 14.dp, 18.dp, 40.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (settings.characterShowMetadata) {
+        if (counts != null) item { Text(counts, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
+        if (settings.characterShowMetadata && (!character.gender.isNullOrBlank() || birthdayText(character) != null ||
+            !character.bloodType.isNullOrBlank() || character.bgmId != null || character.anilistId != null)
+        ) {
             item {
                 ElevatedCard(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge) {
                     LazyRow(
                         contentPadding = PaddingValues(14.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        character.gender?.let { gender ->
+                        character.gender?.takeIf(String::isNotBlank)?.let { gender ->
                             item { InfoChip(gender, if (gender.contains("女")) AppIcons.Female else AppIcons.Male) }
                         }
                         birthdayText(character)?.let { item { InfoChip(it, AppIcons.Birthday) } }
-                        character.bloodType?.let { item { InfoChip("$it 型", AppIcons.Blood) } }
+                        character.bloodType?.takeIf(String::isNotBlank)?.let { item { InfoChip("$it 型", AppIcons.Blood) } }
                         character.bgmId?.let { item { InfoChip("Bangumi #$it", AppIcons.MoreHorizontal) } }
                         character.anilistId?.let { item { InfoChip("AniList #$it", AppIcons.MoreHorizontal) } }
+                    }
+                }
+            }
+        }
+        if (showFullName || original != null || (settings.characterShowMetadata && aliases.isNotEmpty())) {
+            item {
+                DetailCard(title = if (showFullName || original != null) "角色姓名" else "角色别名") {
+                    if (showFullName) Text(character.displayName, fontWeight = FontWeight.Medium)
+                    original?.let { Text("原名 · $it", Modifier.padding(vertical = 2.dp)) }
+                    if (settings.characterShowMetadata) aliases.forEach { (label, value) ->
+                        Text("$label · $value", Modifier.padding(vertical = 2.dp))
                     }
                 }
             }
@@ -933,17 +1039,23 @@ private fun CharacterProfileTab(
                 Text("按作品绑定这位角色的声优", style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (works.isEmpty()) Text("先关联作品，再绑定声优。", Modifier.padding(top = 12.dp))
-                works.forEach { work ->
-                    Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(work.anime.title, fontWeight = FontWeight.Medium)
-                            Text(work.voiceActor?.let { "声优：$it" } ?: "尚未绑定声优",
+                works.take(3).forEach { work ->
+                    Column(Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                        Column {
+                            Text(work.anime.title, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            work.roleName?.takeIf(String::isNotBlank)?.let {
+                                Text("作品内称谓：$it", style = MaterialTheme.typography.bodySmall)
+                            }
+                            Text(work.voiceActor?.takeIf(String::isNotBlank)?.let { "声优：$it" } ?: "尚未绑定声优",
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         TextButton(onClick = { onEditVoiceActor(work) }) {
                             Text(if (work.voiceActor.isNullOrBlank()) "绑定声优" else "编辑声优")
                         }
                     }
+                }
+                if (works.size > 3) {
+                    TextButton(onClick = onShowAllWorks, modifier = Modifier.fillMaxWidth()) { Text("查看全部 ${works.size} 部作品") }
                 }
             }
         }
@@ -1044,6 +1156,7 @@ private fun CharacterWorksTab(
     onEditVoiceActor: (CharacterWorkItem) -> Unit,
 ) {
     LazyColumn(
+        modifier = Modifier.testTag("character-works"),
         contentPadding = PaddingValues(18.dp, 14.dp, 18.dp, 40.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -1066,6 +1179,14 @@ private fun CharacterWorksTab(
 
 @Composable
 internal fun WorkCard(item: CharacterWorkItem, onUnlink: () -> Unit, onEditVoiceActor: () -> Unit) {
+    var confirm by remember(item.anime.id, item.voiceActor, item.roleName) { mutableStateOf(false) }
+    if (confirm) AlertDialog(
+        onDismissRequest = { confirm = false },
+        title = { Text("解除与《${item.anime.title}》的关联？") },
+        text = { Text("该作品中的称谓与声优绑定会一并移除，角色档案和作品都保留。") },
+        confirmButton = { TextButton(onClick = { confirm = false; onUnlink() }) { Text("解除关联") } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } },
+    )
     ElevatedCard(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large) {
         Row(
             Modifier.fillMaxWidth().padding(10.dp),
@@ -1085,14 +1206,14 @@ internal fun WorkCard(item: CharacterWorkItem, onUnlink: () -> Unit, onEditVoice
                 Text(item.voiceActor?.takeIf(String::isNotBlank)?.let { "声优：$it" } ?: "尚未绑定声优",
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(
-                    item.roleName ?: subjectTypeDisplayName(item.anime.subjectType),
+                    item.roleName?.takeIf(String::isNotBlank)?.let { "作品内称谓：$it" } ?: subjectTypeDisplayName(item.anime.subjectType),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 TextButton(onClick = onEditVoiceActor, contentPadding = PaddingValues(0.dp)) {
                     Text(if (item.voiceActor.isNullOrBlank()) "绑定声优" else "编辑声优")
                 }
             }
-            IconButton(onClick = onUnlink) { Icon(AppIcons.Close, contentDescription = "移除关联") }
+            IconButton(onClick = { confirm = true }) { Icon(AppIcons.Close, contentDescription = "移除关联") }
         }
     }
 }
@@ -1138,10 +1259,16 @@ private fun CharacterRelationsTab(
                                 imageDisplayMode = relation.relatedImageDisplayMode),
                             Modifier.size(52.dp),
                         )
+                        val fromCenter = relation.relation.sourceCharacterId == center.id
+                        val first = if (fromCenter) center.displayName else relation.displayName
+                        val second = if (fromCenter) relation.displayName else center.displayName
+                        val edge = relation.relation
+                        val pair = if (edge.sourceRole == null && edge.targetRole == null) "$first ↔ $second" else "$first → $second"
                         Column(Modifier.weight(1f)) {
-                            Text(relation.displayName, fontWeight = FontWeight.SemiBold)
+                            Text(pair, fontWeight = FontWeight.SemiBold)
                             Text(
-                                listOf(relation.relation.roleOf(relation.relatedCharacterId).takeIf(String::isNotBlank), "强度 ${relation.relation.strength}/5").filterNotNull().joinToString(" · "),
+                                listOfNotNull(edge.roleOf(edge.sourceCharacterId).takeIf(String::isNotBlank),
+                                    edge.roleOf(edge.targetCharacterId).takeIf(String::isNotBlank), "强度 ${edge.strength}/5").distinct().joinToString(" · "),
                                 color = MaterialTheme.colorScheme.primary,
                             )
                             relation.relation.note?.let {
@@ -1152,7 +1279,15 @@ private fun CharacterRelationsTab(
                             IconButton(onClick = { onEditRelation(relation) }) {
                                 Icon(AppIcons.Edit, contentDescription = "编辑关系")
                             }
-                            IconButton(onClick = { onDeleteRelation(relation.relation.id) }) {
+                            var confirm by remember(relation) { mutableStateOf(false) }
+                            if (confirm) AlertDialog(
+                                onDismissRequest = { confirm = false },
+                                title = { Text("解除角色关系？") },
+                                text = { Text("$pair\n只删除这条关系及关系备注，保留两个角色与作品。") },
+                                confirmButton = { TextButton(onClick = { confirm = false; onDeleteRelation(relation.relation.id) }) { Text("解除关系") } },
+                                dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } },
+                            )
+                            IconButton(onClick = { confirm = true }) {
                                 Icon(AppIcons.Close, contentDescription = "删除关系")
                             }
                         }
@@ -1186,18 +1321,6 @@ private fun birthdayText(character: CharacterEntity): String? {
     }
 }
 
-private fun parseInfobox(raw: String?): List<Pair<String, String>> = runCatching {
-    val array = JSONArray(raw ?: "[]")
-    buildList {
-        for (index in 0 until array.length()) {
-            val row = array.optJSONObject(index) ?: continue
-            val key = row.optString("key").takeIf(String::isNotBlank) ?: continue
-            val value = row.opt("value")?.toString()?.takeIf(String::isNotBlank) ?: continue
-            add(key to value)
-        }
-    }
-}.getOrDefault(emptyList())
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CharacterCustomizationSheet(
@@ -1206,6 +1329,7 @@ private fun CharacterCustomizationSheet(
     onImageAlignmentSelected: (CharacterImageAlignment) -> Unit,
     onShowMetadataChanged: (Boolean) -> Unit,
     onShowRatingChanged: (Boolean) -> Unit,
+    onVisualEdit: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
@@ -1213,7 +1337,12 @@ private fun CharacterCustomizationSheet(
             Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 18.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("定制角色中心", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("定制角色中心", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                if (onVisualEdit != null) {
+                    TextButton(onClick = onVisualEdit) { Text("实景编辑") }
+                }
+            }
             Text("设置会即时生效并写入完整备份。", color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text("布局方式", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
             CharacterLayout.entries.filter { it != CharacterLayout.ADAPTIVE }.forEach { layout ->
@@ -1250,7 +1379,7 @@ private fun ToggleRow(title: String, checked: Boolean, onChanged: (Boolean) -> U
 }
 
 @Composable
-private fun RemoteCharacterSearchDialog(
+internal fun RemoteCharacterSearchDialog(
     state: RemoteCharacterSearchState,
     onSearch: (String) -> Unit,
     onImport: (RemoteCharacter) -> Unit,
@@ -1258,6 +1387,8 @@ private fun RemoteCharacterSearchDialog(
     onDismiss: () -> Unit,
 ) {
     var query by rememberSaveable { mutableStateOf(state.query) }
+    val matches = query.trim() == state.query
+    val maySearch = query.isNotBlank() && (!matches || !state.isSearching)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("从 Bangumi 添加角色") },
@@ -1269,7 +1400,7 @@ private fun RemoteCharacterSearchDialog(
                     label = { Text("角色姓名") },
                     leadingIcon = { Icon(AppIcons.Search, contentDescription = null) },
                     trailingIcon = {
-                        IconButton(onClick = { onSearch(query) }, enabled = query.isNotBlank() && !state.isSearching) {
+                        IconButton(onClick = { onSearch(query) }, enabled = maySearch) {
                             Icon(AppIcons.Search, contentDescription = "搜索")
                         }
                     },
@@ -1277,13 +1408,12 @@ private fun RemoteCharacterSearchDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 when {
-                    state.isSearching -> Box(Modifier.fillMaxWidth().height(220.dp), contentAlignment = Alignment.Center) {
+                    !matches || state.query.isEmpty() -> Text("输入中文、日文或英文姓名后搜索。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    state.isSearching -> Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator()
                     }
                     state.error != null -> Text(state.error, color = MaterialTheme.colorScheme.error)
-                    state.results.isEmpty() -> Box(Modifier.fillMaxWidth().height(150.dp), contentAlignment = Alignment.Center) {
-                        Text("输入姓名后搜索；中文、日文或英文均可。", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+                    state.results.isEmpty() -> Text("没有匹配的角色，可尝试原名或手动创建。", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     else -> LazyColumn(
                         Modifier.fillMaxWidth().heightIn(max = 360.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1310,6 +1440,12 @@ private fun RemoteCharacterSearchDialog(
                                         if (character.name != character.displayName) {
                                             Text(character.name, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
+                                        Text("${character.source.label} #${character.id}", style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary)
+                                        character.summary?.takeIf(String::isNotBlank)?.let {
+                                            Text(it, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
                                     }
                                     Icon(AppIcons.Add, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                                 }
@@ -1320,7 +1456,7 @@ private fun RemoteCharacterSearchDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { onSearch(query) }, enabled = query.isNotBlank() && !state.isSearching) { Text("搜索") }
+            Button(onClick = { onSearch(query) }, enabled = maySearch) { Text("搜索") }
         },
         dismissButton = {
             Row {
@@ -1554,16 +1690,26 @@ private fun CharacterTagsDialog(
 }
 
 @Composable
-private fun WorkLinkDialog(
+internal fun WorkLinkDialog(
     isLoading: Boolean,
     works: List<AnimeEntity>,
     onConfirm: (Set<Long>, String?) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var selection by remember { mutableStateOf(emptySet<Long>()) }
+    var selection by rememberSaveable(stateSaver = Saver<Set<Long>, LongArray>(
+        save = { it.toLongArray() }, restore = { it.toSet() },
+    )) { mutableStateOf(emptySet<Long>()) }
     var roleName by rememberSaveable { mutableStateOf("") }
     var query by rememberSaveable { mutableStateOf("") }
-    val filtered = remember(works, query) { works.filter { it.title.contains(query, ignoreCase = true) } }
+    val titles = remember(works) { works.associate { it.id to (characterSearchKey(it.title) to characterSearchKey(it.originalTitle.orEmpty())) } }
+    val filtered = remember(works, query) {
+        val term = characterSearchKey(query)
+        if (term.isEmpty()) works else works.filter {
+            val (title, original) = titles.getValue(it.id)
+            title.contains(term) || original.contains(term)
+        }
+    }
+    val activeSelection = remember(works, selection) { selection.intersect(titles.keys) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("关联作品") },
@@ -1573,10 +1719,11 @@ private fun WorkLinkDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 item {
-                    OutlinedTextField(query, { query = it }, label = { Text("搜索资料库") }, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(query, { query = it }, label = { Text("搜索作品名或原名") },
+                        singleLine = true, modifier = Modifier.fillMaxWidth().testTag("link-work-query"))
                 }
                 item {
-                    OutlinedTextField(roleName, { roleName = it }, label = { Text("角色定位（可选）") }, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(roleName, { roleName = it }, label = { Text("作品内称谓（可选）") }, modifier = Modifier.fillMaxWidth())
                 }
                 if (isLoading) {
                     item {
@@ -1584,21 +1731,31 @@ private fun WorkLinkDialog(
                             CircularProgressIndicator()
                         }
                     }
+                } else if (filtered.isEmpty()) {
+                    item { Text(if (works.isEmpty()) "暂无可关联的作品" else "没有匹配的作品") }
                 } else {
                     items(filtered, key = AnimeEntity::id) { anime ->
                         FilterChip(
-                            selected = anime.id in selection,
-                            onClick = { selection = if (anime.id in selection) selection - anime.id else selection + anime.id },
-                            label = { Text(anime.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            modifier = Modifier.fillMaxWidth(),
+                            selected = anime.id in activeSelection,
+                            onClick = { selection = if (anime.id in activeSelection) activeSelection - anime.id else activeSelection + anime.id },
+                            label = {
+                                Column(Modifier.padding(vertical = 6.dp)) {
+                                    Text(anime.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    val source = anime.originalTitle?.takeIf { it.isNotBlank() && it != anime.title }
+                                    val date = anime.airDate?.takeIf(String::isNotBlank)
+                                    Text(listOfNotNull(source, subjectTypeDisplayName(anime.subjectType), date).joinToString(" · "),
+                                        style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth().testTag("link-work-${anime.id}"),
                         )
                     }
                 }
             }
         },
         confirmButton = {
-            Button(onClick = { onConfirm(selection, roleName) }, enabled = selection.isNotEmpty()) {
-                Text("关联 ${selection.size} 部")
+            Button(onClick = { onConfirm(activeSelection, roleName) }, enabled = !isLoading && activeSelection.isNotEmpty()) {
+                Text("关联 ${activeSelection.size} 部")
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },

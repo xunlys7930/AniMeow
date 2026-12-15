@@ -9,7 +9,9 @@ import com.animeow.app.data.BangumiImportSummary
 import com.animeow.app.data.buildBangumiImportCandidates
 import com.animeow.app.data.bangumi.BangumiMergeRow
 import com.animeow.app.data.bangumi.buildBangumiMergePreview
+import com.animeow.app.data.local.AnimeEntity
 import com.animeow.app.data.local.AnimeTagEntity
+import com.animeow.app.data.local.normalizeSubjectType
 import com.animeow.app.data.local.AniMeowDatabase
 import com.animeow.app.data.local.TagEntity
 import com.animeow.app.data.local.isBookSubjectType
@@ -21,6 +23,14 @@ import com.animeow.app.data.toAnimeEntity
 import java.time.Instant
 import java.util.Locale
 
+data class VideoImportCoverage(val category: String, val read: Int, val reported: Int, val incomplete: Boolean) {
+    val label: String get() = when {
+        !incomplete -> "$category $read 项"
+        read == 1000 && reported > read -> "$category $read / $reported 项（已达上限）"
+        else -> "$category $read 项（读取不完整）"
+    }
+}
+
 data class BangumiCollectionPreview(
     val username: String,
     val candidates: List<BangumiImportCandidate>,
@@ -28,6 +38,8 @@ data class BangumiCollectionPreview(
     val truncated: Boolean,
     /** true = token 直连读取，含私密收藏；false = 公开收藏路径。 */
     val viaToken: Boolean = false,
+    val coverage: List<VideoImportCoverage> = emptyList(),
+    internal val matchedAtPreview: Map<Long, AnimeEntity> = emptyMap(),
 ) {
     val newCount: Int get() = candidates.count { it.matchKind == BangumiImportMatchKind.NEW }
     val duplicateCount: Int get() = candidates.size - newCount
@@ -46,7 +58,7 @@ class BangumiCollectionImporter(
 ) {
     private val service = BangumiService(context = context)
 
-    /** 本次仅比较动画；公开降级或分页截断都不能证明远端不存在某条收藏。 */
+    /** 本次比较动画与真人影视；公开降级或分页截断都不能证明远端不存在某条收藏。 */
     internal suspend fun compareAnime(preview: BangumiCollectionPreview): List<BangumiMergeRow> =
         buildBangumiMergePreview(
             localItems = database.libraryDao().getAllAnimesIncludingDeleted().filterNot { it.subjectType.isBookSubjectType() },
@@ -56,27 +68,14 @@ class BangumiCollectionImporter(
 
     suspend fun preview(username: String): BangumiCollectionPreview {
         val cleanUsername = normalizeBangumiUsername(username)
-        val fetched: BangumiCollectionFetchResult = service.fetchUserAnimeCollections(cleanUsername)
-        val existing = database.libraryDao().getAllAnimesIncludingDeleted()
-        return BangumiCollectionPreview(
-            username = cleanUsername,
-            candidates = buildBangumiImportCandidates(fetched.items, existing),
-            reportedTotal = fetched.reportedTotal,
-            truncated = fetched.truncated,
-        )
+        val fetched = fetchVideoCollections { service.fetchUserAnimeCollections(cleanUsername, subjectType = it) }
+        return preparePreview(cleanUsername, fetched, viaToken = false)
     }
 
     /** token 直连预检：免输用户名并包含私密收藏，候选构建与 [preview] 完全一致。 */
     suspend fun previewSelf(accessToken: String, username: String): BangumiCollectionPreview {
-        val fetched: BangumiCollectionFetchResult = service.fetchMyAnimeCollections(accessToken)
-        val existing = database.libraryDao().getAllAnimesIncludingDeleted()
-        return BangumiCollectionPreview(
-            username = username,
-            candidates = buildBangumiImportCandidates(fetched.items, existing),
-            reportedTotal = fetched.reportedTotal,
-            truncated = fetched.truncated,
-            viaToken = true,
-        )
+        val fetched = fetchVideoCollections { service.fetchMyAnimeCollections(accessToken, username = username, subjectType = it) }
+        return preparePreview(username, fetched, viaToken = true)
     }
 
     /**
@@ -85,25 +84,79 @@ class BangumiCollectionImporter(
      */
     suspend fun previewSelfVia(
         username: String,
-        pageLoader: suspend (offset: Int, limit: Int) -> String,
+        pageLoader: suspend (subjectType: Int, offset: Int, limit: Int) -> String,
     ): BangumiCollectionPreview {
-        val fetched: BangumiCollectionFetchResult = service.fetchCollectionPages(pageLoader = pageLoader)
+        val fetched = fetchVideoCollections { subjectType ->
+            service.fetchCollectionPages(subjectType = subjectType) { offset, limit -> pageLoader(subjectType, offset, limit) }
+        }
+        return preparePreview(username, fetched, viaToken = true)
+    }
+
+    private suspend fun preparePreview(
+        username: String,
+        fetched: VideoCollections,
+        viaToken: Boolean,
+    ): BangumiCollectionPreview {
         val existing = database.libraryDao().getAllAnimesIncludingDeleted()
+        val candidates = buildBangumiImportCandidates(fetched.items, existing)
+        val matched = candidates.mapNotNullTo(hashSetOf()) { it.existingAnimeId }
         return BangumiCollectionPreview(
             username = username,
-            candidates = buildBangumiImportCandidates(fetched.items, existing),
+            candidates = candidates,
             reportedTotal = fetched.reportedTotal,
             truncated = fetched.truncated,
-            viaToken = true,
+            viaToken = viaToken,
+            coverage = fetched.coverage,
+            matchedAtPreview = existing.filter { it.id in matched }.associateBy { it.id },
         )
+    }
+
+    private data class VideoCollections(
+        val items: List<com.animeow.app.data.remote.BangumiCollectionItem>,
+        val coverage: List<VideoImportCoverage>,
+    ) {
+        val reportedTotal = coverage.sumOf { it.reported.toLong() }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val truncated = coverage.any { it.incomplete }
+    }
+
+    private suspend fun fetchVideoCollections(
+        fetch: suspend (subjectType: Int) -> BangumiCollectionFetchResult,
+    ): VideoCollections {
+        val animation = fetch(2)
+        val liveAction = fetch(6)
+        val items = animation.items + liveAction.items
+        require(items.distinctBy { it.subjectId }.size == items.size) {
+            "动画与真人影视返回了相同的作品编号，请重新预检"
+        }
+        fun BangumiCollectionFetchResult.coverage(name: String) =
+            VideoImportCoverage(name, this.items.size, reportedTotal, truncated)
+        return VideoCollections(items, listOf(animation.coverage("动画"), liveAction.coverage("真人影视")))
     }
 
     suspend fun applyImport(
         preview: BangumiCollectionPreview,
         strategy: BangumiImportConflictStrategy,
         importTags: Boolean = true,
+        importPersonalRating: Boolean = preview.viaToken,
     ): BangumiImportSummary = database.withTransaction {
         val dao = database.libraryDao()
+        // The preview may have been left open while the library changed. Rebuild identity
+        // matches inside the same transaction, before any insert, restore or tag write.
+        val current = dao.getAllAnimesIncludingDeleted()
+        val byId = current.associateBy { it.id }
+        val matches = buildBangumiImportCandidates(preview.candidates.map { it.item }, current)
+        check(matches == preview.candidates) { "本机作品匹配已变化，请重新预检" }
+        val targets = mutableSetOf<Long>()
+        for (candidate in matches) {
+            if (strategy == BangumiImportConflictStrategy.SKIP) continue
+            val id = candidate.existingAnimeId ?: continue
+            val local = byId.getValue(id)
+            check(targets.add(id)) { "多条收藏对应同一本机作品，请分开核对后导入" }
+            check(preview.matchedAtPreview[id]?.let { it == local } != false) { "预检后作品已修改，请重新预检" }
+            check(normalizeSubjectType(local.subjectType) == candidate.item.subjectType) {
+                "同一编号对应不同作品类型，请核对或取消勾选"
+            }
+        }
         val existingTags = dao.getTags().associateBy { it.name.trim().lowercase(Locale.ROOT) }.toMutableMap()
         var added = 0
         var merged = 0
@@ -113,10 +166,12 @@ class BangumiCollectionImporter(
         val now = Instant.now().toString()
 
         preview.candidates.forEach { candidate ->
+            // Public lists may belong to another person. Never copy their prose into the user's own review.
+            val item = if (preview.viaToken) candidate.item else candidate.item.copy(comment = null)
             val animeId = when {
                 candidate.matchKind == BangumiImportMatchKind.NEW -> {
                     added += 1
-                    dao.insertAnime(candidate.item.toAnimeEntity(now))
+                    dao.insertAnime(item.toAnimeEntity(now, importOwnRating = importPersonalRating))
                 }
 
                 strategy == BangumiImportConflictStrategy.SKIP -> {
@@ -125,17 +180,19 @@ class BangumiCollectionImporter(
                 }
 
                 else -> {
-                    val existingId = candidate.existingAnimeId
-                    val existing = if (existingId != null) dao.getAnime(existingId) else null
-                    if (existing == null) {
-                        added += 1
-                        dao.insertAnime(candidate.item.toAnimeEntity(now))
-                    } else {
-                        if (candidate.matchKind == BangumiImportMatchKind.TRASHED) restored += 1
-                        else merged += 1
-                        dao.updateAnime(mergeBangumiCollection(existing, candidate.item, now))
-                        existing.id
+                    val existing = byId.getValue(requireNotNull(candidate.existingAnimeId))
+                    if (candidate.matchKind == BangumiImportMatchKind.TRASHED) restored += 1
+                    else merged += 1
+                    val result = mergeBangumiCollection(existing, item, now, importOwnRating = importPersonalRating,
+                        preferMine = preview.viaToken && strategy == BangumiImportConflictStrategy.PREFER_MINE)
+                    if (result != existing) {
+                        val changedAt = System.currentTimeMillis()
+                        dao.updateAnime(result.copy(
+                            updatedAt = changedAt,
+                            statusChangedAt = if (result.status != existing.status) changedAt else existing.statusChangedAt,
+                        ))
                     }
+                    existing.id
                 }
             }
 

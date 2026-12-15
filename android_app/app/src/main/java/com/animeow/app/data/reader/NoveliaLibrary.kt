@@ -25,6 +25,8 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.zip.ZipFile
@@ -66,6 +68,7 @@ data class NoveliaVolume(
             "gpt" -> "GPT"
             "youdao" -> "有道"
             "baidu" -> "百度"
+            "remastered" -> "Mojimoon · 重制 EPUB"
             else -> translator
         }
 
@@ -163,11 +166,36 @@ internal data class SavedNoveliaVolume(
 
 internal class NoveliaBookUnavailableException(message: String) : IOException(message)
 
+/** Only cache successful directory-list checks. Opening and replacing a book still validate its bytes. */
+internal class VolumeReadabilityCache {
+    private data class Stamp(val length: Long, val modified: FileTime, val key: Any?)
+    private val entries = object : LinkedHashMap<String, Stamp>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Stamp>?) = size > 256
+    }
+
+    private fun stamp(file: File): Stamp? = try {
+        val info = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        if (info.isRegularFile) Stamp(info.size(), info.lastModifiedTime(), info.fileKey()) else null
+    } catch (_: IOException) {
+        null
+    }
+
+    fun check(file: File, validate: () -> Boolean): Boolean {
+        val before = stamp(file) ?: return false
+        val path = file.path
+        if (synchronized(entries) { entries[path] == before }) return true
+        if (!validate() || stamp(file) != before) return false
+        synchronized(entries) { entries[path] = before }
+        return true
+    }
+}
+
 internal class NoveliaLibrary(
     context: Context,
     private val database: AniMeowDatabase = AniMeowDatabase.getInstance(context),
-    private val downloadFile: suspend (String, NoveliaFile, NoveliaEdition, File) -> Unit = NoveliaClient(context)::download,
+    private val downloadFile: suspend (String, NoveliaFile, NoveliaEdition, File) -> Unit = novelDownloader(context),
 ) {
+    private val verifiedVolumes = VolumeReadabilityCache()
     private val directory = File(context.noBackupFilesDir, "novelia")
     private val dao = database.noveliaDao()
     private val works = database.libraryDao()
@@ -175,14 +203,14 @@ internal class NoveliaLibrary(
 
     fun observeSavedVolumes(): Flow<List<SavedNoveliaVolume>> =
         combine(dao.observeAllVolumes(), works.observeAnimes(), changes) { volumes, books, _ ->
-            val bookByNoveliaId = buildMap {
+            val bookByDownloadId = buildMap {
                 books.filter { it.subjectType.isBookSubjectType() }.sortedBy(AnimeEntity::id).forEach { book ->
-                    book.noveliaIds().forEach { id -> putIfAbsent(id, book) }
+                    book.downloadedNovelIds().forEach { id -> putIfAbsent(id, book) }
                 }
             }
             volumes.map { volume ->
                 val file = fileFor(volume)
-                SavedNoveliaVolume(volume, bookByNoveliaId[volume.novelId], file.takeIf(File::isFile)?.length())
+                SavedNoveliaVolume(volume, bookByDownloadId[volume.novelId], file.takeIf(File::isFile)?.length())
             }
         }.flowOn(Dispatchers.IO)
 
@@ -197,7 +225,14 @@ internal class NoveliaLibrary(
 
     fun fileFor(volume: NoveliaVolume): File {
         val key = listOf(volume.novelId, volume.remoteName, volume.translator).joinToString("\u0000")
-        val hash = MessageDigest.getInstance("SHA-256").digest(key.toByteArray()).joinToString("") { "%02x".format(it) }
+        val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray())
+        val hash = buildString(64) {
+            for (byte in digest) {
+                val value = byte.toInt() and 0xff
+                append("0123456789abcdef"[value ushr 4])
+                append("0123456789abcdef"[value and 15])
+            }
+        }
         return File(directory, "$hash.epub")
     }
 
@@ -205,13 +240,14 @@ internal class NoveliaLibrary(
         buildSet {
             volumes.forEach { volume ->
                 currentCoroutineContext().ensureActive()
-                if (isReadable(volume)) add(volume.id)
+                val file = fileFor(volume)
+                if (verifiedVolumes.check(file) { isReadable(volume, file) }) add(volume.id)
             }
         }
     }
 
-    private fun isReadable(volume: NoveliaVolume): Boolean = try {
-        validateEpub(fileFor(volume), volume.title)
+    private fun isReadable(volume: NoveliaVolume, file: File): Boolean = try {
+        validateEpub(file, volume.title)
         true
     } catch (_: IOException) {
         false
@@ -229,19 +265,21 @@ internal class NoveliaLibrary(
     ): Pair<Long, Long> =
         withContext(Dispatchers.IO) {
             downloadLock.withLock {
-                val volumes = dao.getWorkVolumes(detail.book.id)
+                val book = detail.book
+                val sourceKey = book.source.key
+                val volumes = dao.getWorkVolumes(book.storageId)
                 val existing = volumes.find { it.remoteName == file.volumeId && it.translator == edition.id }
-                val parent = downloadWork(detail.book.id, bookId)
+                val parent = downloadWork(book, bookId)
 
                 val volume = existing ?: NoveliaVolume(
-                    novelId = detail.book.id,
+                    novelId = book.storageId,
                     remoteName = file.volumeId,
                     title = file.title,
                     translator = edition.id,
                 )
                 val destination = fileFor(volume)
-                val needsDownload = existing == null || !isReadable(existing)
-                if (!needsDownload && parent?.matchesExternalReference(NOVELIA_SOURCE, detail.book.id) == true) {
+                val needsDownload = existing == null || !isReadable(existing, destination)
+                if (!needsDownload && parent?.matchesExternalReference(sourceKey, book.id) == true) {
                     return@withLock parent.id to requireNotNull(existing).id
                 }
 
@@ -249,7 +287,7 @@ internal class NoveliaLibrary(
                 val partial = File(directory, destination.name + ".part")
                 try {
                     if (needsDownload) {
-                        downloadFile(detail.book.id, file, edition, partial)
+                        downloadFile(book.storageId, file, edition, partial)
                         validateEpub(partial, volume.title)
                     }
                     currentCoroutineContext().ensureActive()
@@ -259,14 +297,14 @@ internal class NoveliaLibrary(
                         }
                         try {
                             database.withTransaction {
-                                val linked = downloadWork(detail.book.id, bookId)
+                                val linked = downloadWork(book, bookId)
                                 val source = AnimeSourceReference(
                                     title = detail.book.title,
                                     originalTitle = detail.book.originalTitle.takeIf { it.isNotBlank() && it != detail.book.title },
-                                    source = NOVELIA_SOURCE,
-                                    externalId = detail.book.id,
+                                    source = sourceKey,
+                                    externalId = book.id,
                                 )
-                                if (linked != null && !linked.matchesExternalReference(NOVELIA_SOURCE, detail.book.id)) {
+                                if (linked != null && !linked.matchesExternalReference(sourceKey, book.id)) {
                                     val references = parseAnimeSourceReferences(linked.mergedSourcesJson) + source
                                     works.updateAnime(linked.copy(mergedSourcesJson = encodeAnimeSourceReferences(references)))
                                 }
@@ -299,9 +337,9 @@ internal class NoveliaLibrary(
             }
         }
 
-    private suspend fun downloadWork(novelId: String, bookId: Long?): AnimeEntity? {
+    private suspend fun downloadWork(work: NoveliaTitle, bookId: Long?): AnimeEntity? {
         val book = if (bookId == null) {
-            dao.findWorkCandidates(novelId).firstOrNull { it.matchesExternalReference(NOVELIA_SOURCE, novelId) }
+            dao.findWorkCandidates(work.id).firstOrNull { it.matchesExternalReference(work.source.key, work.id) }
         } else {
             works.getAnime(bookId)?.takeIf { it.subjectType.isBookSubjectType() }
                 ?: throw NoveliaBookUnavailableException("找不到原书籍，请返回后重试。")
@@ -335,9 +373,17 @@ internal class NoveliaLibrary(
 }
 
 // Source references survive native backup merges and leave the primary Bangumi link available.
-internal const val NOVELIA_SOURCE = "novelia"
+internal fun AnimeEntity.downloadedNovelIds(): List<String> = sourceReferences().mapNotNull { reference ->
+    val source = NovelSource.entries.firstOrNull { it.key == reference.source } ?: return@mapNotNull null
+    reference.externalId?.let(source::storageId)
+}.distinct()
 
-internal fun AnimeEntity.noveliaIds(): List<String> = sourceReferences()
-    .filter { it.source == NOVELIA_SOURCE }
-    .mapNotNull { it.externalId }
-    .distinct()
+private fun novelDownloader(context: Context): suspend (String, NoveliaFile, NoveliaEdition, File) -> Unit {
+    val novelia = NoveliaClient(context)
+    return { id, file, edition, target ->
+        when (NovelSource.forStorageId(id)) {
+            NovelSource.NOVELIA -> novelia.download(id, file, edition, target)
+            NovelSource.MOJIMOON -> downloadMojimoonVolume(file, target)
+        }
+    }
+}

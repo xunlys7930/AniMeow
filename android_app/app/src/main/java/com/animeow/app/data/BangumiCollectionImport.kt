@@ -1,15 +1,23 @@
 package com.animeow.app.data
 
 import com.animeow.app.data.local.AnimeEntity
+import com.animeow.app.data.local.normalizeSubjectType
 import com.animeow.app.data.local.normalizeAnimeRatingGrade
 import com.animeow.app.data.remote.BangumiCollectionItem
+import com.animeow.app.data.remote.RemoteAnime
+import com.animeow.app.data.remote.RemoteCatalogSource
+import com.animeow.app.data.remote.publicRating
+import com.animeow.app.data.remote.sourceRatingSnapshot
 import java.util.Locale
-import kotlin.math.roundToInt
 
 enum class BangumiImportConflictStrategy(
     val displayName: String,
     val description: String,
 ) {
+    PREFER_MINE(
+        displayName = "采用本人收藏",
+        description = "同一编号的作品将采用本人状态、非空短评及已勾选的有效评分，覆盖原感想和评分。清空或回退请用对比并合并收藏。",
+    ),
     SKIP(
         displayName = "跳过已有",
         description = "只新增资料库中不存在的作品，现有条目保持不变",
@@ -58,8 +66,10 @@ internal fun buildBangumiImportCandidates(
                 ?: matches.maxBy(AnimeEntity::id)
         }
     val activeTitleMatches = buildMap<String, AnimeEntity> {
-        existingAnimes.asSequence().filter { it.deletedAt == null }.sortedByDescending(AnimeEntity::id).forEach { anime ->
-            animeMatchKeys(anime).forEach { key -> putIfAbsent(key, anime) }
+        existingAnimes.asSequence().filter {
+            it.deletedAt == null && !(it.externalSource.equals(BANGUMI_SOURCE, ignoreCase = true) && !it.externalId.isNullOrBlank())
+        }.sortedByDescending(AnimeEntity::id).forEach { anime ->
+            animeMatchKeys(anime).forEach { key -> putIfAbsent("${normalizeSubjectType(anime.subjectType)}:$key", anime) }
         }
     }
 
@@ -77,7 +87,7 @@ internal fun buildBangumiImportCandidates(
                 existingTitle = external.title,
             )
         } else {
-            val titleMatch = collectionMatchKeys(item).firstNotNullOfOrNull(activeTitleMatches::get)
+            val titleMatch = collectionMatchKeys(item).firstNotNullOfOrNull { activeTitleMatches["${item.subjectType}:$it"] }
             BangumiImportCandidate(
                 item = item,
                 matchKind = if (titleMatch == null) BangumiImportMatchKind.NEW else BangumiImportMatchKind.TITLE,
@@ -88,21 +98,32 @@ internal fun buildBangumiImportCandidates(
     }
 }
 
-internal fun BangumiCollectionItem.toAnimeEntity(createdAt: String): AnimeEntity = normalizeCompletionProgress(AnimeEntity(
+internal fun BangumiCollectionItem.toAnimeEntity(
+    createdAt: String,
+    importOwnRating: Boolean = false,
+): AnimeEntity = normalizeCompletionProgress(AnimeEntity(
     title = title,
     coverUrl = coverUrl,
     status = status,
-    rating = subjectScore?.times(10)?.roundToInt()?.coerceIn(0, 100),
-    review = importedReview,
+    rating = userRate?.takeIf { importOwnRating && it in 1..10 }?.times(10),
+    review = comment?.trim()?.takeIf(String::isNotEmpty),
     createdAt = createdAt,
     airDate = airDate,
     watchedEpisodes = cappedWatchedEpisodes,
     totalEpisodes = totalEpisodes,
     tvEpisodes = totalEpisodes,
-    subjectType = "anime",
+    subjectType = subjectType,
     externalSource = BANGUMI_SOURCE,
     externalId = subjectId.toString(),
     externalUrl = "https://bgm.tv/subject/$subjectId",
+    sourceRatingJson = RemoteAnime(
+        source = RemoteCatalogSource.BANGUMI,
+        id = subjectId.toString(),
+        title = title,
+        score = subjectScore?.takeIf { it > 0.0 && it <= 10.0 },
+        ratingCount = subjectRatingCount,
+        sourceRank = subjectRank,
+    ).sourceRatingSnapshot(),
     originalTitle = originalTitle.takeUnless { it.equals(title, ignoreCase = true) },
     synopsis = summary,
     mediaFormat = format,
@@ -112,9 +133,11 @@ internal fun mergeBangumiCollection(
     existing: AnimeEntity,
     item: BangumiCollectionItem,
     now: String,
+    importOwnRating: Boolean = false,
+    preferMine: Boolean = false,
 ): AnimeEntity {
-    val imported = item.toAnimeEntity(existing.createdAt ?: now)
-    val importedHasAtLeastAsMuchProgress = imported.watchedEpisodes >= existing.watchedEpisodes
+    val imported = item.toAnimeEntity(existing.createdAt ?: now, importOwnRating)
+
     val mergedStatus = when {
         imported.watchedEpisodes > existing.watchedEpisodes -> imported.status
         imported.watchedEpisodes < existing.watchedEpisodes -> existing.status
@@ -125,26 +148,32 @@ internal fun mergeBangumiCollection(
         existing.externalId == item.subjectId.toString()
     val existingHasCompleteIdentity = !existing.externalSource.isNullOrBlank() && !existing.externalId.isNullOrBlank()
     val useImportedIdentity = !existingHasCompleteIdentity
-    val existingGrade = normalizeAnimeRatingGrade(existing.ratingGrade)
+    val replace = preferMine && sameBangumiItem
+    val replaceRating = replace && imported.rating != null
+    val existingGrade = normalizeAnimeRatingGrade(existing.ratingGrade).takeUnless { replaceRating }
 
     return normalizeCompletionProgress(existing.copy(
         coverUrl = existing.coverUrl?.takeIf(String::isNotBlank) ?: imported.coverUrl,
-        status = if (importedHasAtLeastAsMuchProgress) mergedStatus else existing.status,
-        rating = if (existingGrade != null) {
-            null
-        } else if (sameBangumiItem) {
-            imported.rating ?: existing.rating
-        } else {
-            existing.rating ?: imported.rating
+        status = if (replace || sameBangumiItem && imported.status == "看完") imported.status else mergedStatus,
+        rating = when {
+            replaceRating -> imported.rating
+            existingGrade != null -> null
+            sameBangumiItem || useImportedIdentity -> existing.rating ?: imported.rating
+            else -> existing.rating
         },
         ratingGrade = existingGrade,
-        review = mergeBangumiReview(existing.review, imported.review),
+        sourceRatingJson = when {
+            useImportedIdentity -> imported.sourceRatingJson ?: existing.sourceRatingJson
+            sameBangumiItem -> fillBangumiRatingDetails(existing, imported, item)
+            else -> existing.sourceRatingJson
+        },
+        review = if (replace && !imported.review.isNullOrBlank()) imported.review else mergeBangumiReview(existing.review, imported.review),
         createdAt = existing.createdAt ?: now,
         airDate = existing.airDate?.takeIf(String::isNotBlank) ?: imported.airDate,
         watchedEpisodes = maxOf(existing.watchedEpisodes, imported.watchedEpisodes),
         totalEpisodes = maxOf(existing.totalEpisodes, imported.totalEpisodes),
         tvEpisodes = maxOf(existing.tvEpisodes, imported.tvEpisodes),
-        subjectType = "anime",
+        subjectType = if (sameBangumiItem || useImportedIdentity) imported.subjectType else existing.subjectType,
         deletedAt = null,
         externalSource = if (useImportedIdentity) imported.externalSource else existing.externalSource,
         externalId = if (useImportedIdentity) imported.externalId else existing.externalId,
@@ -159,14 +188,21 @@ internal fun mergeBangumiCollection(
     ))
 }
 
-internal fun mergeBangumiReview(existing: String?, imported: String?): String? {
-    val current = existing?.trim().orEmpty()
-    val incoming = imported?.trim().orEmpty()
-    return when {
-        current.isEmpty() -> incoming.takeIf(String::isNotEmpty)
-        incoming.isEmpty() || current == incoming || current.contains(incoming) -> current
-        else -> "$current\n$incoming"
+private fun fillBangumiRatingDetails(existing: AnimeEntity, imported: AnimeEntity, item: BangumiCollectionItem): String? {
+    val incoming = imported.sourceRatingJson ?: return existing.sourceRatingJson
+    val current = existing.publicRating()?.takeIf {
+        it.optString("source") == BANGUMI_SOURCE && it.optString("id") == existing.externalId
+    } ?: return incoming
+    if (current.optDouble("score").let { !(it > 0.0 && it <= 10.0) }) {
+        item.subjectScore?.takeIf { it > 0.0 && it <= 10.0 }?.let { current.put("score", it) }
     }
+    if (current.isNull("count")) item.subjectRatingCount?.let { current.put("count", it) }
+    if (current.isNull("rank")) item.subjectRank?.let { current.put("rank", it) }
+    return current.toString()
+}
+
+internal fun mergeBangumiReview(existing: String?, imported: String?): String? {
+    return existing?.takeIf(String::isNotBlank) ?: imported?.trim()?.takeIf(String::isNotEmpty)
 }
 
 internal fun collectionMatchKeys(item: BangumiCollectionItem): List<String> = listOf(

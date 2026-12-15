@@ -39,7 +39,6 @@ import com.animeow.app.ui.community.CommunityStylePicker
 import com.animeow.app.ui.preferences.AppearanceViewModel
 import com.animeow.app.ui.theme.AppearanceSettings
 import com.animeow.app.ui.theme.ExitBehavior
-import com.animeow.app.ui.theme.FrontendMode
 import com.animeow.app.ui.theme.ThemeMode
 import com.animeow.app.ui.theme.canSetNavigationDestinationVisible
 
@@ -47,7 +46,6 @@ import com.animeow.app.ui.theme.canSetNavigationDestinationVisible
 fun SettingsScreen(
     settings: AppearanceSettings,
     onThemeModeSelected: (ThemeMode) -> Unit,
-    onFrontendModeSelected: (FrontendMode) -> Unit,
     onPredictiveBackEnabledChanged: (Boolean) -> Unit,
     onExitBehaviorChanged: (ExitBehavior) -> Unit,
     onShowDiscoveryChanged: (Boolean) -> Unit,
@@ -80,9 +78,9 @@ fun SettingsScreen(
     onHelpRequested: () -> Unit = {},
     onDiagnosticsRequested: () -> Unit = {},
     onFeedbackPoolRequested: () -> Unit = {},
+    onControlRequested: (String, String) -> Unit = { _, key -> onCustomizationSectionRequested(key) },
 ) {
     // Categories use the existing settings route; old section links remain reachable.
-    var pendingFrontend by rememberSaveable { mutableStateOf<FrontendMode?>(null) }
     var showWidgetSetup by rememberSaveable { mutableStateOf(false) }
     var communityExpanded by rememberSaveable(initialSection) { mutableStateOf(initialSection == "community") }
     val normalizedSection = when (initialSection?.trim()) {
@@ -148,6 +146,12 @@ fun SettingsScreen(
                         }
                     }
                 }
+                item(key = "shortcuts") {
+                    SettingsShortcutBar { target ->
+                        if (target.section == "data") onSectionRequested("data")
+                        else onControlRequested(target.query, target.section)
+                    }
+                }
                 item(key = "categories") {
                     SettingsSurface {
                         PreferenceRow(AppIcons.Palette, "外观与阅读", "${settings.themeMode.displayName} · 文字 ${(settings.fontScale * 100).toInt()}%", onClick = onCustomizationRequested)
@@ -170,7 +174,6 @@ fun SettingsScreen(
                     SettingsDivider()
                     PreferenceRow(AppIcons.Palette, "外观与阅读", "主题、字体、页面、卡片与底栏外形", onClick = onCustomizationRequested)
                     SettingsDivider()
-                    PreferenceRow(AppIcons.SwapVertical, "界面版本与版本号", "已归入帮助与维护，原有选择保持不变", onClick = { onSectionRequested("help") })
                 }
             }
             "navigation" -> {
@@ -322,10 +325,6 @@ fun SettingsScreen(
                 }
                 item(key = "interface") {
                     SettingsSurface {
-                        PreferenceRow(AppIcons.SwapVertical, "界面版本", "当前为${settings.frontendMode.displayName}，点击切换", "切换") {
-                            pendingFrontend = if (settings.frontendMode == FrontendMode.LEGACY) FrontendMode.MODERN else FrontendMode.LEGACY
-                        }
-                        SettingsDivider()
                         TogglePreferenceRow("显示版本号", "显示在「我的」页面底部", settings.showVersionInProfile, onShowVersionInProfileChanged)
                     }
                 }
@@ -335,15 +334,6 @@ fun SettingsScreen(
     }
     if (showWidgetSetup) {
         com.animeow.app.ui.components.TrackerWidgetSetupDialog { showWidgetSetup = false }
-    }
-    pendingFrontend?.let { target ->
-        ConfirmationDialog(
-            title = "切换到${target.displayName}？",
-            message = "切换后，首页与部分页面的布局会改变，资料库和账号将保留。",
-            confirmLabel = "切换界面",
-            onConfirm = { pendingFrontend = null; onFrontendModeSelected(target) },
-            onDismiss = { pendingFrontend = null },
-        )
     }
 }
 

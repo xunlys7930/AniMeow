@@ -1,3 +1,4 @@
+import { formatArchiveCode } from '../api'
 import { describe, expect, it } from 'vitest'
 import type { CuratorItem, TagManageItem, WatchStatusItem } from '../types'
 import {
@@ -307,4 +308,27 @@ describe('curatorFilters', () => {
       })
     ).toBe('类型:book:novel / 状态:在看 / 系列:物语 / 标签:奇幻 / 关键词:化')
   })
+})
+
+it('keeps live-action archive codes distinct from games with the same id', () => {
+  expect(formatArchiveCode(makeItem(7, { kind: 'live_action' }))).toBe('LIV-007')
+  expect(formatArchiveCode(makeItem(7, { kind: 'game' }))).toBe('GAM-007')
+})
+
+it('影视分组可重叠，按作品计总数，筛选与搜索共用识别结果', () => {
+  const movie = makeItem(1, { kind: 'live_action', filmGroups: ['movie', 'tokusatsu'], tags: ['收藏'] })
+  const series = makeItem(2, { kind: 'live_action', filmGroups: ['series'], status: '看完' })
+  const unknown = makeItem(3, { kind: 'live_action' })
+  const items = [movie, series, unknown, makeItem(4, { tags: ['特摄'] })]
+  const counts = computeLibraryCounts(items, 'tokusatsu', [], [])
+  expect(counts.liveAction).toBe(3)
+  expect(counts.filmCounts).toEqual({ movie: 1, series: 1, tokusatsu: 1 })
+  expect(counts.availableStatuses).toEqual([['在看', 1]])
+  expect(counts.availableTags).toEqual([['收藏', 1]])
+  expect(matchesCarrierFilter(movie, 'movie')).toBe(true)
+  expect(matchesCarrierFilter(series, 'series')).toBe(true)
+  expect(matchesCarrierFilter(unknown, 'live_action')).toBe(true)
+  expect(filterCuratorItems(items, { ...DEFAULT_CRITERIA, carrierFilter: 'tokusatsu' })).toEqual([movie])
+  expect(filterCuratorItems(items, { ...DEFAULT_CRITERIA, carrierFilter: 'live_action', searchQuery: '特摄' })).toEqual([movie])
+  expect(filterCuratorItems(items, { ...DEFAULT_CRITERIA, carrierFilter: 'tokusatsu', statusFilter: '看完' })).toEqual([])
 })

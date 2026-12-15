@@ -11,6 +11,19 @@ import org.json.JSONObject
 
 private val Context.collectionFiltersStore by preferencesDataStore(name = "collection_filters")
 
+enum class AudioSortOption(val storageKey: String, val label: String) {
+    RECENT("recent", "最近更新"),
+    RATING("rating", "我的评分"),
+    RELEASE_DATE("release_date", "发行日期"),
+    LISTENED("listened", "已听时长"),
+    TITLE("title", "作品名称");
+
+    companion object {
+        fun fromStorage(key: String) = entries.firstOrNull { it.storageKey == key }
+            ?: throw IllegalArgumentException("此音声方案的排序方式暂不支持")
+    }
+}
+
 /** Names, rather than device-local IDs, keep restored conditions from selecting unrelated tags. */
 data class CollectionFilterConditions(
     val query: String = "",
@@ -21,6 +34,7 @@ data class CollectionFilterConditions(
     val years: List<String> = emptyList(),
     val sort: String = "recent",
     val ascending: Boolean = false,
+    val filmGroup: String = "all",
 ) {
     fun normalized() = copy(query = query.trim(), tags = tags.distinct().sorted(), years = years.distinct().sorted())
 
@@ -37,7 +51,8 @@ internal fun collectionFilterPlansToJson(plans: List<CollectionFilterPlan>): JSO
         put(JSONObject().put("id", plan.id).put("name", plan.name).put("module", plan.module)
             .put("query", value.query).put("status", value.status).put("subjectType", value.subjectType)
             .put("tags", JSONArray(value.tags)).put("matchAllTags", value.matchAllTags)
-            .put("years", JSONArray(value.years)).put("sort", value.sort).put("ascending", value.ascending))
+            .put("years", JSONArray(value.years)).put("sort", value.sort).put("ascending", value.ascending)
+            .apply { if (value.filmGroup != "all") put("filmGroup", value.filmGroup) })
     }
 }
 
@@ -55,11 +70,22 @@ internal fun collectionFilterPlansFromJson(json: JSONArray): List<CollectionFilt
         val query = row.optString("query"); val status = row.optString("status", "全部")
         val subjectType = row.optString("subjectType", "all"); val sort = row.optString("sort", "recent")
         require(query.length <= 200 && status.length <= 200) { "查找或状态文字过长" }
-        require(subjectType in listOf("all", "anime", "book")) { "此筛选方案的作品类型暂不支持" }
-        require(sort in listOf("recent", "updated", "air_date", "finish_date", "rating", "title", "progress")) { "此筛选方案的排序方式暂不支持" }
-        val conditions = CollectionFilterConditions(query, status, subjectType, strings("tags"), row.optBoolean("matchAllTags"), strings("years"), sort, row.optBoolean("ascending")).normalized()
-        if (module != "library") require(subjectType == "all" && sort == "recent" && !conditions.ascending && conditions.years.isEmpty() && !conditions.matchAllTags &&
-            (if (module == "game") conditions.tags.size <= 1 else conditions.tags.isEmpty())) { "该分类暂不支持方案中的部分筛选条件" }
+        require(subjectType in listOf("all", "anime", "book", "live_action")) { "此筛选方案的作品类型暂不支持" }
+        val group = row.optString("filmGroup", "all")
+        require(group == "all" || (subjectType == "live_action" && group in listOf("series", "movie", "tokusatsu"))) {
+            "此筛选方案的影视分组暂不支持"
+        }
+        val conditions = CollectionFilterConditions(query, status, subjectType, strings("tags"), row.optBoolean("matchAllTags"),
+            strings("years"), sort, row.optBoolean("ascending"), group).normalized()
+        when (module) {
+            "library" -> require(sort in listOf("recent", "updated", "air_date", "finish_date", "rating", "title", "progress")) {
+                "此筛选方案的排序方式暂不支持"
+            }
+            "audio" -> AudioSortOption.fromStorage(sort)
+            "game" -> require(sort == "recent") { "此游戏方案的排序方式暂不支持" }
+        }
+        if (module != "library") require(subjectType == "all" && !conditions.ascending && conditions.years.isEmpty() &&
+            !conditions.matchAllTags && conditions.tags.size <= 1) { "该分类暂不支持方案中的部分筛选条件" }
         CollectionFilterPlan(id, name, module, conditions)
     }.also { plans ->
         require(plans.map { it.id }.distinct().size == plans.size) { "筛选方案编号重复" }
@@ -76,7 +102,10 @@ class CollectionFilterPreferences(context: Context) {
     suspend fun save(plan: CollectionFilterPlan) {
         store.edit { values ->
             val current = collectionFilterPlansFromJson(JSONArray(values[key] ?: "[]"))
-            require(current.none { it.id != plan.id && it.module == plan.module && it.name == plan.name.trim() }) { "已有同名方案，请改名或选择该方案更新" }
+            require(current.none { it.id != plan.id && it.module == plan.module && it.name == plan.name.trim() }) {
+                if (plan.module == "library") "已有同名方案，请改名或前往总览管理已有方案"
+                else "已有同名方案，请改名或选择该方案更新"
+            }
             val next = current.filterNot { it.id == plan.id } + plan.copy(name = plan.name.trim(), conditions = plan.conditions.normalized())
             val encoded = collectionFilterPlansToJson(next)
             collectionFilterPlansFromJson(encoded)

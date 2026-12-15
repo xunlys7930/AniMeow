@@ -29,7 +29,6 @@ import com.animeow.app.data.preferences.AnimeEditorPreferences
 import com.animeow.app.data.preferences.AnimeEditorPreset
 import com.animeow.app.data.preferences.AnimeEditorSettings
 import com.animeow.app.data.preferences.EditorExitBehavior
-import com.animeow.app.data.preferences.TrackerPreferences
 import com.animeow.app.data.preferences.animeEditorPresetSettings
 import com.animeow.app.data.remote.DiscoverySourceFilter
 import com.animeow.app.data.remote.RemoteAnime
@@ -47,7 +46,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
 
 data class AnimeEditorState(
     val isLoading: Boolean = true,
@@ -117,7 +115,6 @@ class AnimeEditorViewModel(
     private val discoveryRepository = (application as AniMeowApplication).discoveryRepository
     private val coverImageStore = CoverImageStore(application)
     private val editorPreferences = AnimeEditorPreferences(application)
-    private val trackerPreferences = TrackerPreferences(application)
     private val animeId = savedStateHandle.get<Long>("animeId")?.takeIf { it > 0 }
     private val initialSubjectType = normalizeSubjectType(savedStateHandle.get<String>("subjectType"))
     private var loadedAnime: AnimeEntity? = null
@@ -210,7 +207,13 @@ class AnimeEditorViewModel(
     fun updateTotalEpisodes(value: String) = update { it.copy(totalEpisodes = value.filter(Char::isDigit)) }
     fun updateTvEpisodes(value: String) = update { it.copy(tvEpisodes = value.filter(Char::isDigit)) }
     fun updateSpEpisodes(value: String) = update { it.copy(spEpisodes = value.filter(Char::isDigit)) }
-    fun updateSubjectType(value: String) = update { it.copy(subjectType = normalizeSubjectType(value)) }
+    fun updateSubjectType(value: String) {
+        val type = normalizeSubjectType(value)
+        if (type == state.value.subjectType) return
+        remoteSearchJob?.cancel()
+        dismissRemoteResults()
+        update { it.copy(subjectType = type, isSearching = false, error = null) }
+    }
     fun updateReminderDay(value: String) = update { it.copy(reminderDay = value.filter(Char::isDigit)) }
     fun updateReminderTime(value: String) = update { it.copy(reminderTime = value) }
     fun updateOriginalTitle(value: String) = update { it.copy(originalTitle = value) }
@@ -305,7 +308,8 @@ class AnimeEditorViewModel(
             _state.update { it.copy(error = "以图搜番目前仅支持动画截图") }
             return
         }
-        viewModelScope.launch {
+        remoteSearchJob?.cancel()
+        remoteSearchJob = viewModelScope.launch {
             _state.update { it.copy(isSearching = true, error = null, remoteResults = emptyList(), remoteBatchSucceeded = emptySet(), remoteBatchErrors = emptyMap(), remoteBatchMessage = null) }
             runCatchingCancellable { discoveryRepository.searchByImage(uri) }
                 .onSuccess { matches ->
@@ -324,56 +328,15 @@ class AnimeEditorViewModel(
         }
     }
 
+    private var pendingMetadata: RemoteAnime? = null
+    private var pendingCover: String? = null
+
     fun applyRemoteAnime(remote: RemoteAnime, overwrite: Boolean) {
-        com.animeow.app.data.remote.CatalogContributionWorker.enqueue(getApplication(), remote)
         val current = state.value
-        val normalizedScore = remote.score?.let { score ->
-            val stored = (if (score <= 10.0) score * 10.0 else score).roundToInt().coerceIn(0, 100)
-            formatAnimeRating(stored)
-        }.orEmpty()
-        val shouldApplyRemoteRating = normalizedScore.isNotBlank() && (
-            overwrite || (current.rating.isBlank() && current.ratingGrade.isBlank())
-        )
-        val matchingTagIds = current.tags.filter { tag ->
-            remote.tags.any { normalizeTagKey(it) == normalizeTagKey(tag.name) }
-        }.mapTo(mutableSetOf(), TagEntity::id)
-        val remoteSubjectType = normalizeSubjectType(remote.subjectType)
-        val next = current.copy(
-            sourceRatingJson = remote.sourceRatingSnapshot() ?: current.sourceRatingJson,
-            title = mergeEditorValue(current.title, remote.title, overwrite),
-            coverUrl = mergeEditorValue(current.coverUrl, remote.coverUrl.orEmpty(), overwrite),
-            ratingMode = if (shouldApplyRemoteRating) RATING_MODE_SCORE else current.ratingMode,
-            rating = if (shouldApplyRemoteRating) normalizedScore else current.rating,
-            ratingGrade = if (shouldApplyRemoteRating && overwrite) "" else current.ratingGrade,
-            totalEpisodes = mergeEditorValue(current.totalEpisodes.takeUnless { it == "0" }.orEmpty(), remote.episodes?.toString().orEmpty(), overwrite).ifBlank { "0" },
-            airDate = mergeEditorValue(current.airDate, remote.airDate.orEmpty(), overwrite),
-            studio = mergeEditorValue(current.studio, remote.studio.orEmpty(), overwrite),
-            subjectType = if (overwrite || current.subjectType.isBlank()) {
-                remoteSubjectType
-            } else {
-                normalizeSubjectType(current.subjectType)
-            },
-            externalSource = remote.importSource,
-            externalId = remote.importId,
-            externalUrl = remote.siteUrl,
-            originalTitle = mergeEditorValue(current.originalTitle, remote.originalTitle.orEmpty(), overwrite),
-            synopsis = mergeEditorValue(current.synopsis, remote.summary.orEmpty(), overwrite),
-            mediaFormat = mergeEditorValue(current.mediaFormat, remote.format.orEmpty(), overwrite),
-            selectedTagIds = current.selectedTagIds + matchingTagIds,
-            remoteResults = emptyList(),
-            remoteWarnings = emptyList(),
-        )
-        _state.value = next.copy(isDirty = true)
-        val remoteCover = remote.coverUrl?.trim().orEmpty()
-        val coverWasApplied = remoteCover.isNotBlank() && next.coverUrl.trim() == remoteCover &&
-            (overwrite || current.coverUrl.isBlank())
-        if (coverWasApplied) {
-            viewModelScope.launch {
-                if (trackerPreferences.snapshot().autoSyncNetworkCovers) {
-                    repository.syncCoverUrlToServer(next.title, remoteCover)
-                }
-            }
-        }
+        val next = current.withPublicMetadata(remote, overwrite)
+        if (current.coverUrl != next.coverUrl) pendingCover = next.coverUrl
+        pendingMetadata = remote
+        _state.value = next.copy(isDirty = true, remoteResults = emptyList(), remoteWarnings = emptyList())
     }
 
     fun dismissRemoteResults() {
@@ -470,7 +433,7 @@ class AnimeEditorViewModel(
         val current = state.value
         val title = current.title.trim()
         if (title.isEmpty()) {
-            _state.update { it.copy(error = if (current.subjectType.isBookSubjectType()) "请先填写书籍标题" else "请先填写番剧标题") }
+            _state.update { it.copy(error = if (current.subjectType.isBookSubjectType()) "请先填写书籍标题" else if (current.subjectType == "live_action") "请先填写片名" else "请先填写番剧标题") }
             return
         }
         if (listOf(current.watchedEpisodes, current.totalEpisodes, current.tvEpisodes, current.spEpisodes)
@@ -484,7 +447,7 @@ class AnimeEditorViewModel(
         }
         if (!forceDuplicate && animeId == null) {
             val duplicates = current.libraryAnimes.filter {
-                it.title.trim().equals(title, ignoreCase = true)
+                normalizeSubjectType(it.subjectType) == normalizeSubjectType(current.subjectType) && it.title.trim().equals(title, ignoreCase = true)
             }
             if (duplicates.isNotEmpty()) {
                 _state.update { it.copy(duplicateCandidates = duplicates) }
@@ -619,6 +582,14 @@ class AnimeEditorViewModel(
             try {
                 val savedAnime = persist(draft)
                 val app = getApplication<AniMeowApplication>()
+                val source = pendingMetadata
+                val appliedCover = pendingCover
+                if (source != null && !loadedAnime?.externalSource.equals("bilibili", true) &&
+                    !savedAnime.externalSource.equals("bilibili", true)) {
+                    app.publishSavedMetadata(savedAnime, source, appliedCover)
+                }
+                pendingMetadata = null
+                pendingCover = null
                 val reminderWarning = try {
                     app.reminderScheduler.schedule(savedAnime)
                     null
@@ -766,7 +737,7 @@ internal fun AnimeEditorState.toAnime(existingId: Long?, original: AnimeEntity?)
     title = title.trim(),
     coverUrl = coverUrl.trim().takeIf(String::isNotBlank),
     coverOrientation = coverOrientation,
-    sourceRatingJson = sourceRatingJson ?: original?.sourceRatingJson,
+    sourceRatingJson = sourceRatingJson ?: original?.sourceRatingJson?.takeIf { original.externalId == externalId && original.externalSource == externalSource },
     voiceActors = voiceActors.trim().takeIf(String::isNotBlank),
     status = status.ifBlank { "想看" },
     rating = if (ratingMode == RATING_MODE_SCORE) parseAnimeRatingInput(rating) else null,
@@ -789,7 +760,7 @@ internal fun AnimeEditorState.toAnime(existingId: Long?, original: AnimeEntity?)
     reminderTime = reminderTime.trim().takeIf(String::isNotBlank),
     externalSource = externalSource ?: original?.externalSource,
     externalId = externalId ?: original?.externalId,
-    externalUrl = externalUrl ?: original?.externalUrl,
+    externalUrl = externalUrl ?: original?.externalUrl?.takeIf { original.externalId == externalId && original.externalSource == externalSource },
     originalTitle = originalTitle.trim().takeIf(String::isNotBlank) ?: original?.originalTitle,
     synopsis = synopsis.trim().takeIf(String::isNotBlank) ?: original?.synopsis,
     mediaFormat = mediaFormat.trim().takeIf(String::isNotBlank) ?: original?.mediaFormat,
@@ -806,4 +777,26 @@ private const val RATING_MODE_GRADE = "grade"
 private val RATING_MODES = setOf(RATING_MODE_SCORE, RATING_MODE_GRADE)
 
 private fun mergeEditorValue(current: String, incoming: String, overwrite: Boolean): String =
-    if (overwrite || current.isBlank()) incoming.trim() else current
+    if (incoming.isNotBlank() && (overwrite || current.isBlank())) incoming.trim() else current
+
+internal fun AnimeEditorState.withPublicMetadata(remote: RemoteAnime, overwrite: Boolean): AnimeEditorState {
+    if (normalizeSubjectType(remote.subjectType) != normalizeSubjectType(subjectType)) return this
+    val sameSource = externalSource == remote.importSource && externalId == remote.importId
+    val takeSource = sameSource || externalId.isNullOrBlank() || overwrite
+    val total = remote.episodes?.takeIf { it > 0 && it >= (watchedEpisodes.toIntOrNull() ?: 0) &&
+        (status.trim() !in com.animeow.app.data.COMPLETED_STATUSES || it == watchedEpisodes.toIntOrNull()) }
+    return copy(
+        title = mergeEditorValue(title, remote.title, overwrite),
+        coverUrl = mergeEditorValue(coverUrl, remote.coverUrl.orEmpty(), overwrite),
+        totalEpisodes = mergeEditorValue(totalEpisodes.takeUnless { it == "0" }.orEmpty(), total?.toString().orEmpty(), overwrite).ifBlank { "0" },
+        airDate = mergeEditorValue(airDate, remote.airDate.orEmpty(), overwrite),
+        studio = mergeEditorValue(studio, remote.studio.orEmpty(), overwrite),
+        originalTitle = mergeEditorValue(originalTitle, remote.originalTitle.orEmpty(), overwrite),
+        synopsis = mergeEditorValue(synopsis, remote.summary.orEmpty(), overwrite),
+        mediaFormat = mergeEditorValue(mediaFormat, remote.format.orEmpty(), overwrite),
+        externalSource = if (takeSource) remote.importSource else externalSource,
+        externalId = if (takeSource) remote.importId else externalId,
+        externalUrl = if (takeSource) remote.siteUrl ?: externalUrl.takeIf { sameSource } else externalUrl,
+        sourceRatingJson = if (takeSource) remote.sourceRatingSnapshot() ?: sourceRatingJson.takeIf { sameSource } else sourceRatingJson,
+    )
+}

@@ -5,12 +5,14 @@ import com.animeow.app.data.games.gameCollectionType
 import com.animeow.app.data.games.gameStatuses
 import com.animeow.app.data.local.AnimeEntity
 import com.animeow.app.data.local.sourceReferences
-import com.animeow.app.data.local.isBookSubjectType
+import com.animeow.app.data.local.normalizeSubjectType
+import com.animeow.app.data.local.SUBJECT_TYPE_BOOK
+import com.animeow.app.data.local.SUBJECT_TYPE_LIVE_ACTION
 import org.json.JSONObject
 import com.animeow.app.data.cloud.safeCloudMessage
 
 internal enum class BangumiUploadKind(val id: Int, val label: String) {
-    ANIME(2, "动画"), BOOK(1, "书籍"), GAME(4, "游戏"),
+    ANIME(2, "动画"), BOOK(1, "书籍"), GAME(4, "游戏"), LIVE_ACTION(6, "真人影视"),
 }
 
 internal data class BangumiUploadAccount(val userId: Long, val bangumiId: Long, val username: String)
@@ -53,7 +55,11 @@ internal data class BangumiUploadRemote(
 
 internal data class BangumiUploadLocal(val anime: AnimeEntity? = null, val game: GameEntity? = null, val animeTags: List<String> = emptyList()) {
     val id get() = anime?.id ?: game!!.id
-    val kind get() = if (game != null) BangumiUploadKind.GAME else if (anime!!.subjectType.isBookSubjectType()) BangumiUploadKind.BOOK else BangumiUploadKind.ANIME
+    val kind get() = if (game != null) BangumiUploadKind.GAME else when (normalizeSubjectType(requireNotNull(anime).subjectType)) {
+        SUBJECT_TYPE_BOOK -> BangumiUploadKind.BOOK
+        SUBJECT_TYPE_LIVE_ACTION -> BangumiUploadKind.LIVE_ACTION
+        else -> BangumiUploadKind.ANIME
+    }
     val title get() = anime?.title ?: game!!.title
     val subjectId = anime?.sourceReferences()?.filter { it.source?.trim()?.lowercase(java.util.Locale.ROOT) == "bangumi" }
         ?.mapNotNull { it.externalId?.toLongOrNull()?.takeIf { id -> id > 0 } }?.distinct()?.singleOrNull() ?: game?.bangumiId
@@ -88,7 +94,8 @@ internal data class BangumiUploadChoice(val status: Boolean = false, val rating:
     val selectedFieldCount get() = uploadFieldCount + downloadFieldCount
 }
 
-internal data class BangumiUploadRow(val local: BangumiUploadLocal, val remote: BangumiUploadRemote?, val blocked: String? = null) {
+internal data class BangumiUploadRow(val local: BangumiUploadLocal, val remote: BangumiUploadRemote?, val blocked: String? = null,
+    val changes: List<Change> = emptyList()) {
     val isUnlinked get() = local.subjectId == null
     val isNewRemote get() = blocked == null && remote == null
     val downloadable get() = if (blocked != null || remote == null) BangumiUploadChoice() else BangumiUploadChoice(

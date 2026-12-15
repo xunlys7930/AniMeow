@@ -14,7 +14,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -33,6 +32,10 @@ import com.animeow.app.ui.theme.LocalMotionLevel
 import kotlinx.coroutines.isActive
 import kotlin.math.PI
 import kotlin.math.sin
+
+private class IconPlayback(var active: Boolean, var trigger: Int) {
+    var progress by mutableStateOf<Animatable<Float, androidx.compose.animation.core.AnimationVector1D>?>(null)
+}
 
 /**
  * The single renderer for application icons. VectorDrawable XML is also usable outside Compose.
@@ -71,41 +74,45 @@ fun AppIcon(
         colorMode == IconColorMode.CUSTOM -> Color(resolved.color.customColor).copy(alpha = tint.alpha)
         else -> tint
     }
-    val progress = remember(icon.id) { Animatable(1f) }
-    var previousActive by remember(icon.id) { mutableStateOf(icon.active) }
-    var previousTrigger by remember(icon.id) { mutableIntStateOf(animationTrigger) }
-
+    val playback = remember(icon.id) { IconPlayback(icon.active, animationTrigger) }
     LaunchedEffect(icon.id, icon.active, animationTrigger, running, allowed) {
-        val shouldPlay = (icon.active && !previousActive) || previousTrigger != animationTrigger
-        previousActive = icon.active
-        previousTrigger = animationTrigger
-        if (!allowed) {
-            progress.snapTo(1f)
-        } else if (running && icon.id.motion == IconMotion.ROTATE) {
-            // The system check also guards a duration scale change during a running animation.
-            while (isActive && ValueAnimator.areAnimatorsEnabled()) {
-                progress.snapTo(0f)
-                progress.animateTo(1f, tween(900, easing = LinearEasing))
+        val shouldPlay = (icon.active && !playback.active) || playback.trigger != animationTrigger
+        playback.active = icon.active
+        playback.trigger = animationTrigger
+        val spin = running && icon.id.motion == IconMotion.ROTATE
+        if (!allowed || (!spin && !shouldPlay)) {
+            playback.progress = null
+            return@LaunchedEffect
+        }
+        val progress = Animatable(0f)
+        playback.progress = progress
+        try {
+            if (spin) {
+                while (isActive && ValueAnimator.areAnimatorsEnabled()) {
+                    progress.animateTo(1f, tween(900, easing = LinearEasing))
+                    progress.snapTo(0f)
+                }
+            } else {
+                progress.animateTo(1f, tween(if (icon.id.motion == IconMotion.ROTATE) 600 else 360, easing = LinearEasing))
             }
-        } else if (shouldPlay) {
-            progress.snapTo(0f)
-            progress.animateTo(1f, tween(if (icon.id.motion == IconMotion.ROTATE) 600 else 360, easing = LinearEasing))
-        } else {
-            progress.snapTo(1f)
+        } finally {
+            if (playback.progress === progress) playback.progress = null
         }
     }
 
+    // Static, solid glyphs need neither a graphics layer nor an animation clock.
+    val progress = playback.progress
     androidx.compose.material3.Icon(
         painter = painterResource(resource),
         contentDescription = contentDescription,
-        modifier = modifier.graphicsLayer {
+        modifier = modifier.then(if (!gradient && progress == null) Modifier else Modifier.graphicsLayer {
             compositingStrategy = if (gradient) CompositingStrategy.Offscreen else CompositingStrategy.Auto
             scaleX = 1f
             scaleY = 1f
             rotationZ = 0f
             translationX = 0f
             transformOrigin = TransformOrigin.Center
-            if (allowed) {
+            if (allowed && progress != null) {
                 val phase = progress.value
                 val pulse = sin(phase * PI).toFloat()
                 when (icon.id.motion) {
@@ -121,10 +128,11 @@ fun AppIcon(
                     IconMotion.NUDGE -> translationX = pulse * 2.dp.toPx()
                 }
             }
-        }.then(if (gradient) Modifier.drawWithCache {
+        }).then(if (gradient) Modifier.drawWithCache {
+            val brush = accent.cachedBrush(size, animate = allowed)
             onDrawWithContent {
                 drawContent()
-                drawRect(accent.brush(size, animate = allowed), blendMode = BlendMode.SrcIn)
+                drawRect(brush(), blendMode = BlendMode.SrcIn)
             }
         } else Modifier),
         tint = iconTint,

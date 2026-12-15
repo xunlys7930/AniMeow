@@ -41,8 +41,12 @@ data class GameEntity(
     @androidx.room.ColumnInfo(defaultValue = "''") val tags: String = "",
 )
 
+data class GameImportVersion(val bangumiId: Long, val syncId: String, val updatedAt: String)
+
 @Dao
 interface GameDao {
+    @Query("SELECT bangumiId, syncId, updatedAt FROM games WHERE deletedAt IS NULL AND bangumiId IS NOT NULL")
+    suspend fun importVersions(): List<GameImportVersion>
     @Query("SELECT * FROM games WHERE deletedAt IS NULL ORDER BY updatedAt DESC, id DESC")
     fun observe(): Flow<List<GameEntity>>
     @Query("SELECT * FROM games WHERE id = :id") suspend fun get(id: Long): GameEntity?
@@ -54,9 +58,12 @@ interface GameDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun enqueue(row: GamePendingSync)
     @Query("SELECT * FROM game_pending_sync WHERE ownerUserId = :owner AND bangumiUserId = :binding ORDER BY updatedAt")
     suspend fun pending(owner: Long, binding: Long): List<GamePendingSync>
+    @Query("SELECT * FROM game_pending_sync WHERE gameId = :id")
+    suspend fun pendingForGame(id: Long): List<GamePendingSync>
     @Query("DELETE FROM game_pending_sync WHERE gameId = :id AND ownerUserId = :owner AND bangumiUserId = :binding AND updatedAt = :version")
     suspend fun acknowledge(id: Long, owner: Long, binding: Long, version: String)
-    @Query("SELECT COUNT(*) FROM game_pending_sync") fun observePendingCount(): Flow<Int>
+    @Query("SELECT COUNT(*) FROM game_pending_sync WHERE ownerUserId = :owner AND bangumiUserId = :binding")
+    fun observePendingCount(owner: Long, binding: Long): Flow<Int>
     @Query("SELECT COUNT(*) FROM game_pending_sync") suspend fun pendingCount(): Int
     @Query("UPDATE game_pending_sync SET updatedAt = :version WHERE gameId = :id AND gameSyncId = :syncId AND updatedAt = :previous")
     suspend fun rebasePending(id: Long, syncId: String, previous: String, version: String)
@@ -68,6 +75,10 @@ data class GamePendingSync(
     val gameId: Long, val gameSyncId: String, val subjectId: Long, val ownerUserId: Long, val bangumiUserId: Long,
     val collectionType: Int?, val rate: Int?, val updatedAt: String,
 )
+
+internal fun GamePendingSync.matches(game: GameEntity) =
+    game.id == gameId && game.deletedAt == null && game.bangumiId == subjectId &&
+        game.syncId == gameSyncId && game.updatedAt == updatedAt
 
 enum class GameLayout(val label: String) {
     GRID("封面网格"), RECORD("继续记录"), LIST("紧凑清单");

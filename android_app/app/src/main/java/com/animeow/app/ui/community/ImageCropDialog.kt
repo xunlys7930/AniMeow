@@ -97,6 +97,7 @@ internal fun ImageCropDialog(
     onDismiss: () -> Unit,
     title: String? = null,
     squarePngSize: Int? = null,
+    showIconGuide: Boolean = false,
     /** 裁剪框宽高比（宽/高）。默认 1f 即方形，头像与图标走这条路径；背景壁纸按屏幕比例传入。 */
     cropAspectRatio: Float = 1f,
 ) {
@@ -306,6 +307,15 @@ internal fun ImageCropDialog(
                                     style = Fill,
                                 )
 
+                                if (showIconGuide) {
+                                    drawCircle(
+                                        color = Color.White,
+                                        radius = min(frame.width, frame.height) * 0.32f,
+                                        center = frame.center,
+                                        style = Stroke(width = 1.5.dp.toPx(), pathEffect =
+                                            androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx()))),
+                                    )
+                                }
                                 // 裁剪框边线
                                 if (cropShape == CropShape.Circle) {
                                     drawCircle(
@@ -327,6 +337,8 @@ internal fun ImageCropDialog(
                     }
                 }
 
+                if (showIconGuide) Text("把主体放在虚线圆内，以适应不同桌面图标形状。虚线不会保存。", Modifier.padding(horizontal = 20.dp),
+                    style = MaterialTheme.typography.bodySmall)
                 processingError?.let { Text(it, Modifier.padding(horizontal = 20.dp), color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall) }
 

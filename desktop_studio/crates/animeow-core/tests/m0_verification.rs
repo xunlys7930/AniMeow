@@ -45,7 +45,7 @@ fn corrected_watch_record_merges_with_the_original_android_snapshot() {
         ]
     });
     for (local, remote) in [(&legacy, &android), (&android, &legacy)] {
-        let merged = merge_native_snapshots(local.as_object().unwrap(), remote.as_object().unwrap(), true, false);
+        let merged = merge_native_snapshots(local.as_object().unwrap(), remote.as_object().unwrap(), true, false).unwrap();
         let records = merged["watch_records"].as_array().unwrap();
         assert_eq!(records.len(), 2);
         let corrected = records.iter().find(|row| row["recordDate"] == "2026-09-05").unwrap();
@@ -573,6 +573,7 @@ fn studio_features_ingest_universe_companion_and_diff_reconciler() {
     let anime_id = create_curator_item(
         &sync_conn,
         &NewCuratorItemInput {
+            tags: Vec::new(),
             kind: "anime".into(),
             title: "命运石之门".into(),
             original_title: Some("STEINS;GATE".into()),
@@ -596,6 +597,7 @@ fn studio_features_ingest_universe_companion_and_diff_reconciler() {
     let dup_anime_id = create_curator_item(
         &sync_conn,
         &NewCuratorItemInput {
+            tags: Vec::new(),
             kind: "anime".into(),
             title: "命运石之门".into(),
             original_title: None,
@@ -619,6 +621,7 @@ fn studio_features_ingest_universe_companion_and_diff_reconciler() {
     let game_id = create_curator_item(
         &sync_conn,
         &NewCuratorItemInput {
+            tags: Vec::new(),
             kind: "game".into(),
             title: "STEINS;GATE 原作视觉小说".into(),
             original_title: None,
@@ -641,6 +644,7 @@ fn studio_features_ingest_universe_companion_and_diff_reconciler() {
     let audio_id = create_curator_item(
         &sync_conn,
         &NewCuratorItemInput {
+            tags: Vec::new(),
             kind: "audio".into(),
             title: "未来道具研究所广播剧".into(),
             original_title: None,
@@ -739,6 +743,7 @@ fn studio_features_ingest_universe_companion_and_diff_reconciler() {
     create_curator_item(
         &sync_conn,
         &NewCuratorItemInput {
+            tags: Vec::new(),
             kind: "book".into(),
             title: "奇诺之旅".into(),
             original_title: None,
@@ -944,7 +949,7 @@ async fn m1_m3_security_dpapi_captures_player_and_csv_roundtrip() {
     assert!(csv_raw.starts_with('\u{feff}'));
     assert!(csv_raw.contains("葬送的芙莉莲"));
 
-    // 断言跨端备份包依然只含标准 22 张表，绝不混入 local_captures / tier_list_entries
+    // 断言跨端备份包依然只含约定的跨端表，绝不混入 local_captures / tier_list_entries
     let pure_zip = tmp.path().join("pure_check.animeow.zip");
     let paths = BackupPaths::from_studio_root(&studio_dir);
     let summary = export_native_backup(&sync_conn, &pure_zip, &paths, false, false).unwrap();
@@ -1142,6 +1147,7 @@ fn ux_regressions_universe_layout_progress_clamp_and_backup_diff() {
     let book_id = create_curator_item(
         &sync_conn,
         &NewCuratorItemInput {
+            tags: Vec::new(),
             kind: "book".into(),
             title: "无职转生".into(),
             original_title: None,
@@ -1272,7 +1278,7 @@ fn ux_regressions_universe_layout_progress_clamp_and_backup_diff() {
 #[test]
 fn desktop_parity_trash_duplicates_csv_canvas_and_playback_url() {
     // 1. 播放源域名校验：放行数字开头的合法公网域名，严防回环/内网/裸 IP
-    assert!(is_valid_playback_url("https://7sefun.top/video/01.mp4"));
+    assert!(is_valid_playback_url("https://source-b.example/video/01.mp4"));
     assert!(is_valid_playback_url("https://1080p.cdn.example.com/index.m3u8"));
     assert!(!is_valid_playback_url("https://127.0.0.1/a.mp4"));
     assert!(!is_valid_playback_url("https://1.2.3.4/a.mp4"));

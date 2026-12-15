@@ -10,6 +10,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -44,6 +48,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.animeow.app.ui.components.AniMeowContinuityEasing
@@ -71,6 +76,9 @@ fun MediaCategoryTabs(
     selectedKey: String,
     onSelected: (String) -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    minItemHeight: Dp = 34.dp,
+    itemPadding: Dp = 14.dp,
 ) {
     val motion = LocalMotionLevel.current
     val scrollState = rememberScrollState()
@@ -86,23 +94,36 @@ fun MediaCategoryTabs(
     val rightAnim = remember { Animatable(0f) }
     val indicatorAlpha = remember { Animatable(1f) }
     var initialized by remember { mutableStateOf(false) }
-    var lastKey by remember { mutableStateOf<String?>(null) }
+    var settledKey by remember { mutableStateOf<String?>(null) }
+    var enteringRow by remember { mutableStateOf(false) }
 
     val selectedMetric = metrics[selectedKey]
-    LaunchedEffect(selectedKey, selectedMetric, motion) {
+    LaunchedEffect(selectedKey, selectedMetric, motion, itemKeys) {
+        if (selectedKey !in itemKeys) {
+            // Another row owns the indicator. Don't slide from a stale column on return.
+            enteringRow = true
+            initialized = false
+            settledKey = null
+            if (motion != MotionLevel.NONE) indicatorAlpha.snapTo(0f)
+            return@LaunchedEffect
+        }
         val target = selectedMetric ?: return@LaunchedEffect
-        val keyChanged = initialized && lastKey != selectedKey
-        if (!initialized || !keyChanged) {
-            initialized = true
-            lastKey = selectedKey
+        if (!initialized || settledKey == selectedKey || enteringRow) {
             leftAnim.snapTo(target.left)
             rightAnim.snapTo(target.right)
-            indicatorAlpha.snapTo(1f)
+            initialized = true
+            if (enteringRow && motion != MotionLevel.NONE) {
+                indicatorAlpha.animateTo(1f, tween(scaledMotionDurationMillis(180, motion), easing = AniMeowEnterEasing))
+            } else indicatorAlpha.snapTo(1f)
+            enteringRow = false
+            settledKey = selectedKey
             return@LaunchedEffect
         }
         val previousLeft = leftAnim.value
         val previousRight = rightAnim.value
-        lastKey = selectedKey
+        // Bold text can remeasure the target a frame later. Retarget from the current
+        // position instead of treating that measurement as a completed selection.
+        settledKey = null
         when (motion) {
             MotionLevel.NONE -> {
                 leftAnim.snapTo(target.left)
@@ -144,6 +165,7 @@ fun MediaCategoryTabs(
                 }
             }
         }
+        settledKey = selectedKey
     }
 
     LaunchedEffect(selectedKey, selectedMetric, viewportWidthPx, motion) {
@@ -243,9 +265,9 @@ fun MediaCategoryTabs(
                             }
                             .clip(CircleShape)
                             .semantics { this.selected = active }
-                            .clickable(role = Role.Tab, onClick = { onSelected(key) })
-                            .heightIn(min = 34.dp)
-                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                            .clickable(enabled = enabled, role = Role.Tab, onClick = { onSelected(key) })
+                            .heightIn(min = minItemHeight)
+                            .padding(horizontal = itemPadding, vertical = 6.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -264,18 +286,33 @@ fun MediaCategoryTabs(
 
 @Composable
 fun CollectionTypeTabs(selected: String, onSelected: (String) -> Unit, visible: Set<String> = setOf("anime", "book", "game")) {
-    val items = listOf("all" to "总览", "anime" to "动画", "book" to "书籍", "game" to "游戏", "audio" to "音声")
+    val items = listOf("all" to "总览", "anime" to "动画", "book" to "书籍", "live_action" to "真人影视", "game" to "游戏", "audio" to "音声")
         .filter { it.first == "all" || it.first in visible }
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp),
-    ) {
-        MediaCategoryTabs(
-            items = items,
-            selectedKey = selected,
-            onSelected = onSelected,
-        )
+    val measurer = rememberTextMeasurer()
+    val style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
+        val density = LocalDensity.current
+        val widths = remember(items, measurer, style, density) {
+            items.associate { (key, label) -> key to measurer.measure(label, style, maxLines = 1).size.width }
+        }
+        // Reserve the pill inset and gaps before distributing the remaining width.
+        fun paddingFor(row: List<Pair<String, String>>): Dp = with(density) {
+            val free = constraints.maxWidth - 6.dp.roundToPx() - (row.size - 1) * 2.dp.roundToPx() -
+                row.sumOf { widths.getValue(it.first) }
+            (free / (row.size * 2)).toDp().coerceIn(0.dp, 14.dp)
+        }
+        val columns = (items.size downTo 1).first { count ->
+            count == 1 || items.chunked(count).all { paddingFor(it) >= 4.dp }
+        }
+        val rows = (items.size + columns - 1) / columns
+        val balanced = (items.size + rows - 1) / rows
+        val groups = items.chunked(balanced).takeIf { split -> split.all { paddingFor(it) >= 4.dp } }
+            ?: items.chunked(columns)
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            groups.forEach { row ->
+                MediaCategoryTabs(row, selected, onSelected, minItemHeight = 38.dp, itemPadding = paddingFor(row))
+            }
+        }
     }
 }
 

@@ -84,6 +84,7 @@ fun CloudAccountScreen(
     onFeedbackPoolRequested: () -> Unit,
     onBangumiImportRequested: () -> Unit = {},
     onBangumiUploadRequested: () -> Unit = {},
+    onBangumiAddMissing: () -> Unit = {},
     modifier: Modifier = Modifier,
     viewModel: CloudAccountViewModel = viewModel(),
     communityViewModel: CommunityViewModel = viewModel(),
@@ -96,13 +97,13 @@ fun CloudAccountScreen(
     val snackbarHost = remember { SnackbarHostState() }
     val iconActionScope = rememberCoroutineScope()
     var refreshingIcon by remember { mutableStateOf(false) }
-    var showSelectiveConflict by rememberSaveable { mutableStateOf(false) }
-    var showChangePassword by rememberSaveable { mutableStateOf(false) }
+    var showSelectiveConflict by remember(state.session?.userId, state.conflictBackup) { mutableStateOf(false) }
+    var showChangePassword by remember { mutableStateOf(false) }
     var showLogoutConfirmation by rememberSaveable { mutableStateOf(false) }
     var showEditProfile by rememberSaveable { mutableStateOf(false) }
     var profileSaveError by rememberSaveable { mutableStateOf<String?>(null) }
     var backupPendingDeletion by remember { mutableStateOf<CloudBackupInfo?>(null) }
-    var showSetPassword by rememberSaveable { mutableStateOf(false) }
+    var showSetPassword by remember { mutableStateOf(false) }
     var showUnbindConfirmation by rememberSaveable { mutableStateOf(false) }
     val contentEnter = motionFadeIn()
     val contentExit = motionFadeOut()
@@ -124,7 +125,7 @@ fun CloudAccountScreen(
     val uriHandler = LocalUriHandler.current
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     var showBangumiLoginTip by rememberSaveable { mutableStateOf(false) }
-    var failedAuthorizeUrl by rememberSaveable { mutableStateOf<String?>(null) }
+    var failedAuthorizeUrl by remember { mutableStateOf<String?>(null) }
     // 登录、绑定、重新授权共用：先提示需要能访问 bgm.tv 的网络，用户选择「不再提示」后直接前往
     val requestBangumiAuth: () -> Unit = {
         if (state.syncSettings.bangumiLoginTipHidden) viewModel.startBangumiAuth() else showBangumiLoginTip = true
@@ -273,10 +274,14 @@ fun CloudAccountScreen(
                             bangumi = state.bangumi,
                             onBindRequested = requestBangumiAuth,
                             onUploadRequested = onBangumiUploadRequested,
+                            onAddMissing = onBangumiAddMissing,
                             onImportRequested = onBangumiImportRequested,
                         )
                     }
-                    item { SyncSection(state.syncSettings, state.busy, viewModel) }
+                    item {
+                        val current = state
+                        current.session?.let { SyncSection(it, current.syncSettings, current.busy, viewModel) }
+                    }
                     item {
                         BackupSection(
                             backups = state.backups,
@@ -319,24 +324,25 @@ fun CloudAccountScreen(
     }
 
     state.preparedRestore?.let { prepared ->
-        var selection by remember(prepared.backup.id) { mutableStateOf(NativeRestoreSelection()) }
+        var selection by remember(state.session?.userId, prepared.backup) { mutableStateOf(NativeRestoreSelection()) }
         val isLegacy = prepared.format == CloudBackupFormat.LEGACY
         val diffs = state.preparedRestoreDiffs
-        var itemDecisions by remember(prepared.backup.id, diffs) {
+        var itemDecisions by remember(state.session?.userId, prepared.backup, diffs) {
             mutableStateOf(
                 diffs.associate { entry ->
                     entry.itemKey to when (entry.diffType) {
                         com.animeow.app.data.backup.BackupDiffType.CHANGED ->
                             com.animeow.app.data.backup.MergeItemDecision.KEEP_LOCAL
                         com.animeow.app.data.backup.BackupDiffType.ONLY_REMOTE ->
-                            com.animeow.app.data.backup.MergeItemDecision.USE_REMOTE
+                            if (entry.typeConflict) com.animeow.app.data.backup.MergeItemDecision.SKIP
+                            else com.animeow.app.data.backup.MergeItemDecision.USE_REMOTE
                         com.animeow.app.data.backup.BackupDiffType.ONLY_LOCAL ->
                             com.animeow.app.data.backup.MergeItemDecision.KEEP_LOCAL
                     }
                 },
             )
         }
-        var confirmOverwrite by remember(prepared.backup.id) { mutableStateOf(false) }
+        var confirmOverwrite by remember(state.session?.userId, prepared.backup) { mutableStateOf(false) }
         val changedCount = diffs.count { it.diffType == com.animeow.app.data.backup.BackupDiffType.CHANGED }
         val onlyRemoteCount = diffs.count { it.diffType == com.animeow.app.data.backup.BackupDiffType.ONLY_REMOTE }
         val onlyLocalCount = diffs.count { it.diffType == com.animeow.app.data.backup.BackupDiffType.ONLY_LOCAL }
@@ -350,7 +356,9 @@ fun CloudAccountScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(prepared.backup.fileName, fontWeight = FontWeight.SemiBold)
-                    Text("${prepared.preview.animeCount} 部动画/书籍 · ${prepared.preview.gameCount} 部游戏 · ${prepared.preview.audioCount} 部音声 · ${prepared.preview.characterCount} 个角色 · ${prepared.preview.coverCount} 张封面")
+                    Text("云端 → 本机 · ${prepared.backup.createdAt.ifBlank { prepared.backup.uploadDate }} · ${formatBytes(prepared.backup.payloadSize)}")
+                    Text("来源设备尾号 ${prepared.backup.deviceId?.takeLast(6) ?: "未记录"} · ${prepared.preview.tagCount} 个标签")
+                    Text("${prepared.preview.animeCount} 部动画、书籍或真人影视 · ${prepared.preview.gameCount} 部游戏 · ${prepared.preview.audioCount} 部音声 · ${prepared.preview.characterCount} 个角色 · ${prepared.preview.coverCount} 张封面")
                     if (isLegacy) {
                         Text(
                             "已识别为 1.3.9 旧版格式。迁移会替换当前资料库，并导入作品、书籍、系列、标签、观看记录、角色与本地封面。",
@@ -362,7 +370,7 @@ fun CloudAccountScreen(
                         )
                     } else {
                         Text(
-                            "操作前会自动生成本机恢复点。推荐选择「安全合并」，仅处理差异项并保留本机独有记录。",
+                            "合并前会自动创建恢复点。安全合并保留本机独有记录。同一本书的文件指纹不同时，保留本机阅读位置和书签。",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             style = MaterialTheme.typography.bodySmall,
                         )
@@ -449,6 +457,7 @@ fun CloudAccountScreen(
                                                         onClick = {
                                                             itemDecisions = itemDecisions + (entry.itemKey to com.animeow.app.data.backup.MergeItemDecision.USE_REMOTE)
                                                         },
+                                                        enabled = !entry.typeConflict,
                                                         label = { Text("导入本机") },
                                                     )
                                                     FilterChip(
@@ -485,7 +494,7 @@ fun CloudAccountScreen(
                         )
                         if (confirmOverwrite) {
                             Text(
-                                "确认清空并全量替换为云端？本机独有条目将被移除（已自动生成恢复点可回退）。",
+                                "确认清空并全量替换为云端？本机独有条目将被移除（覆盖前将自动创建恢复点）。",
                                 color = MaterialTheme.colorScheme.error,
                                 style = MaterialTheme.typography.bodySmall,
                             )
@@ -532,7 +541,7 @@ fun CloudAccountScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(prepared.point.createdAt.replace('T', ' ').take(19), fontWeight = FontWeight.SemiBold)
-                    Text("${prepared.prepared.summary.animeCount} 部动画/书籍 · ${prepared.prepared.summary.gameCount} 部游戏 · ${prepared.prepared.summary.audioCount} 部音声 · ${prepared.prepared.summary.characterCount} 个角色")
+                    Text("${prepared.prepared.summary.animeCount} 部动画、书籍或真人影视 · ${prepared.prepared.summary.gameCount} 部游戏 · ${prepared.prepared.summary.audioCount} 部音声 · ${prepared.prepared.summary.characterCount} 个角色")
                     Text("回退后会重新检测与云端的同步关系。", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             },
@@ -542,7 +551,27 @@ fun CloudAccountScreen(
     }
 
     state.conflictBackup?.let { backup ->
-        AlertDialog(
+        val owner = state.session ?: return@let
+        var confirmCloud by remember(owner, backup) { mutableStateOf<Boolean?>(null) }
+        if (confirmCloud != null) {
+            val useCloud = confirmCloud == true
+            AlertDialog(
+                onDismissRequest = { confirmCloud = null },
+                title = { Text(if (useCloud) "确认用云端覆盖本机？" else "确认上传本机资料？") },
+                text = {
+                    Text("当前账号 ${state.session?.username.orEmpty()}\n${backup.fileName} · ${backup.createdAt.ifBlank { backup.uploadDate }}\n" +
+                        if (useCloud) "本机独有内容可能被移除。操作前会创建本机恢复点。"
+                        else "本机内容将成为新的云端备份，本次不会合并云端独有修改。")
+                },
+                confirmButton = {
+                    Button(enabled = !state.busy, onClick = {
+                        confirmCloud = null
+                        if (useCloud) viewModel.resolveConflictWithCloud(owner, backup) else viewModel.resolveConflictWithLocal(owner, backup)
+                    }) { Text(if (useCloud) "覆盖本机" else "上传本机资料") }
+                },
+                dismissButton = { TextButton(onClick = { confirmCloud = null }) { Text("返回对比") } },
+            )
+        } else AlertDialog(
             onDismissRequest = viewModel::dismissConflict,
             title = { Text("发现设备间冲突") },
             text = {
@@ -566,14 +595,14 @@ fun CloudAccountScreen(
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text("按范围安全合并（冲突留本机）") }
                     OutlinedButton(
-                        onClick = viewModel::resolveConflictWithCloud,
+                        onClick = { confirmCloud = true },
                         enabled = !state.busy,
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text("采用云端全部内容（覆盖本机）") }
                 }
             },
             confirmButton = {
-                Button(onClick = viewModel::resolveConflictWithLocal, enabled = !state.busy) {
+                Button(onClick = { confirmCloud = false }, enabled = !state.busy) {
                     Text("保留本机并上传")
                 }
             },
@@ -695,15 +724,16 @@ fun CloudAccountScreen(
 private fun AuthCard(busy: Boolean, viewModel: CloudAccountViewModel, onBangumiAuth: () -> Unit) {
     var mode by rememberSaveable { mutableStateOf(AuthMode.LOGIN) }
     var username by rememberSaveable { mutableStateOf("") }
-    var password by rememberSaveable { mutableStateOf("") }
-    var confirmPassword by rememberSaveable { mutableStateOf("") }
-    var inviteCode by rememberSaveable { mutableStateOf("") }
-    var passwordVisible by rememberSaveable { mutableStateOf(false) }
-    var confirmPasswordVisible by rememberSaveable { mutableStateOf(false) }
+    var password by remember { mutableStateOf("") }
+    var confirmPassword by remember { mutableStateOf("") }
+    var inviteCode by remember { mutableStateOf("") }
+    var passwordVisible by remember { mutableStateOf(false) }
+    var confirmPasswordVisible by remember { mutableStateOf(false) }
     var validationError by rememberSaveable { mutableStateOf<String?>(null) }
     ElevatedCard(modifier = Modifier.fillMaxWidth().motionAnimateContentSize()) {
         Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("连接我的 AniMeow", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text("换号后仍使用本机资料库。登录其他账号前请核对本地收藏和同步设置，避免把上一账号的内容上传到新账号。", style = MaterialTheme.typography.bodySmall)
             Button(
                 onClick = onBangumiAuth,
                 modifier = Modifier.fillMaxWidth(),
@@ -887,11 +917,11 @@ internal fun PasswordResetDialog(
     onSubmit: (String, String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var password by rememberSaveable(username) { mutableStateOf("") }
-    var confirmPassword by rememberSaveable(username) { mutableStateOf("") }
-    var inviteCode by rememberSaveable(username) { mutableStateOf("") }
-    var passwordVisible by rememberSaveable(username) { mutableStateOf(false) }
-    var confirmPasswordVisible by rememberSaveable(username) { mutableStateOf(false) }
+    var password by remember(username) { mutableStateOf("") }
+    var confirmPassword by remember(username) { mutableStateOf("") }
+    var inviteCode by remember(username) { mutableStateOf("") }
+    var passwordVisible by remember(username) { mutableStateOf(false) }
+    var confirmPasswordVisible by remember(username) { mutableStateOf(false) }
     var validationError by rememberSaveable(username) { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -954,10 +984,10 @@ internal fun FirstPasswordSetupDialog(
     onSubmit: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var password by rememberSaveable(username) { mutableStateOf("") }
-    var confirmPassword by rememberSaveable(username) { mutableStateOf("") }
-    var passwordVisible by rememberSaveable(username) { mutableStateOf(false) }
-    var confirmPasswordVisible by rememberSaveable(username) { mutableStateOf(false) }
+    var password by remember(username) { mutableStateOf("") }
+    var confirmPassword by remember(username) { mutableStateOf("") }
+    var passwordVisible by remember(username) { mutableStateOf(false) }
+    var confirmPasswordVisible by remember(username) { mutableStateOf(false) }
     var validationError by rememberSaveable(username) { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1044,13 +1074,31 @@ internal fun validateCloudAuthForm(
 
 @Composable
 private fun SyncSection(
+    session: com.animeow.app.data.cloud.CloudSession,
     settings: CloudSyncSettings,
     busy: Boolean,
     viewModel: CloudAccountViewModel,
 ) {
-    var pendingPolicy by rememberSaveable { mutableStateOf<CloudConflictPolicy?>(null) }
+    var pendingPolicy by remember(session) { mutableStateOf<CloudConflictPolicy?>(null) }
+    var confirmAccount by remember(session) { mutableStateOf(false) }
     val iconActionScope = rememberCoroutineScope()
-    var syncingIcon by remember { mutableStateOf(false) }
+    var syncingIcon by remember(session) { mutableStateOf(false) }
+    fun synchronize() {
+        iconActionScope.launch {
+            syncingIcon = true
+            try { viewModel.syncNow(session).join() } finally { syncingIcon = false }
+        }
+    }
+    if (confirmAccount) {
+        ConfirmationDialog(
+            title = "确认同步账号",
+            message = "本机资料由不同账号共用。是否与「${session.username}」同步？云端为空或仅有旧格式时会上传本机资料。可比较的备份有差异时会先询问。完成后，已开启的后台同步将使用此账号。",
+            confirmLabel = "确认同步",
+            onConfirm = { confirmAccount = false; synchronize() },
+            onDismiss = { confirmAccount = false },
+            busy = busy,
+        )
+    }
     fun save(
         enabled: Boolean = settings.autoSyncEnabled,
         interval: Int = settings.intervalHours,
@@ -1070,10 +1118,7 @@ private fun SyncSection(
                     )
                 }
                 FilledTonalButton(onClick = {
-                    iconActionScope.launch {
-                        syncingIcon = true
-                        try { viewModel.syncNow().join() } finally { syncingIcon = false }
-                    }
+                    if (settings.backgroundAccountConfirmed) synchronize() else confirmAccount = true
                 }, enabled = !busy) {
                     Icon(AppIcons.Sync, contentDescription = null, running = syncingIcon)
                     Text("同步", Modifier.padding(start = 5.dp))
@@ -1082,7 +1127,12 @@ private fun SyncSection(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("后台自动同步", fontWeight = FontWeight.SemiBold)
-                    Text("仅在有网络且电量充足时运行", style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        if (settings.autoSyncEnabled && !settings.backgroundAccountConfirmed)
+                            "后台同步已暂停。请核对当前账号，点「同步」完成一次同步后恢复。"
+                        else "仅在有网络且电量充足时运行",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
                 Switch(
                     checked = settings.autoSyncEnabled,
@@ -1128,6 +1178,14 @@ private fun SyncSection(
                     )
                 }
             }
+            Text("本机设备尾号 ${settings.deviceId.takeLast(6).ifBlank { "未登记" }} · " +
+                when {
+                    settings.pendingConflictBackupId != null -> "有冲突待处理"
+                    settings.autoSyncEnabled && !settings.backgroundAccountConfirmed -> "等待确认同步账号"
+                    settings.lastSyncAt == null -> "暂无同步完成记录"
+                    !settings.autoSyncEnabled -> "自动同步已关闭"
+                    else -> "已开启自动同步"
+                }, style = MaterialTheme.typography.bodySmall)
             settings.lastSyncAt?.let {
                 Text(
                     "最近处理：${it.replace('T', ' ').take(19)}",

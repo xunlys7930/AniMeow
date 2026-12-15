@@ -25,6 +25,14 @@ import com.animeow.app.ui.theme.LocalIndependentThemeColor
 import com.animeow.app.ui.theme.RatingBadgeColorStyle
 import com.animeow.app.ui.theme.contrastingText
 
+internal fun ratingFillDefault(settings: AppearanceSettings): Float = when (settings.ratingBadgeColorStyle) {
+    RatingBadgeColorStyle.ORANGE -> 0.9f
+    RatingBadgeColorStyle.BLACK_WHITE -> 0.85f
+    RatingBadgeColorStyle.TRANSPARENT_DARK -> 0.5f
+    RatingBadgeColorStyle.CUSTOM -> Color(settings.ratingBadgeCustomColor).alpha
+    else -> 1f
+}
+
 /** The same badge is used on library covers, series members, and the live settings preview. */
 @Composable
 internal fun CoverRatingBadge(
@@ -35,19 +43,25 @@ internal fun CoverRatingBadge(
     modifier: Modifier = Modifier,
 ) {
     val style = settings.ratingBadgeColorStyle
-    val followsAccent = style == RatingBadgeColorStyle.ACCENT ||
-        (style == RatingBadgeColorStyle.THEME_PRIMARY && LocalIndependentThemeColor.current == null)
+    val custom = com.animeow.app.ui.visual.fieldStyle(com.animeow.app.ui.visual.Part.RATING)
+    val fill = custom?.fill?.takeIf { it >= 0 }?.let { Color(it) }
+    val followsAccent = fill == null && (style == RatingBadgeColorStyle.ACCENT ||
+        (style == RatingBadgeColorStyle.THEME_PRIMARY && LocalIndependentThemeColor.current == null))
     val paint = LocalAccentPaint.current
     val visibleColors = if (paint.settings.mode == AccentMode.SOLID) paint.colors.take(1) else paint.colors
     val contrast = remember(visibleColors) { ratingGradientContrast(visibleColors) }
-    val background = when (style) {
+    val background = fill ?: when (style) {
         RatingBadgeColorStyle.ORANGE -> Color(0xFFFF6B00).copy(alpha = 0.9f)
         RatingBadgeColorStyle.BLACK_WHITE -> Color.Black.copy(alpha = 0.85f)
         RatingBadgeColorStyle.THEME_PRIMARY, RatingBadgeColorStyle.ACCENT -> MaterialTheme.colorScheme.primary
         RatingBadgeColorStyle.TRANSPARENT_DARK -> Color.Black.copy(alpha = 0.5f)
         RatingBadgeColorStyle.CUSTOM -> Color(settings.ratingBadgeCustomColor)
     }
-    val foreground = when {
+    val opacity = trackerSettings.ratingFillOpacity.takeIf { it >= 0f } ?: background.alpha
+    val scrimOpacity = contrast.scrimAlpha * opacity
+    val brushOpacity = ratingBrushOpacity(opacity, contrast.scrimAlpha)
+    val foreground = custom?.ink?.takeIf { it >= 0 }?.let { Color(it) } ?: when {
+        fill != null -> contrastingText(fill)
         followsAccent -> contrast.foreground
         style == RatingBadgeColorStyle.THEME_PRIMARY || style == RatingBadgeColorStyle.CUSTOM -> contrastingText(background)
         else -> Color.White
@@ -56,19 +70,27 @@ internal fun CoverRatingBadge(
         text = text,
         ratingIcon = settings.ratingIconStyle,
         modifier = modifier.clip(RoundedCornerShape(trackerSettings.infoCornerDp.dp))
-            .then(if (followsAccent) Modifier.drawWithCache {
+            .then(if (followsAccent && opacity > 0f) Modifier.drawWithCache {
+                val brush = paint.cachedBrush(size)
                 onDrawBehind {
                     // Read the shared phase only in drawing, so visible badges do not recompose every frame.
-                    drawRect(paint.brush(size))
-                    if (contrast.scrimAlpha > 0f) drawRect(Color.Black, alpha = contrast.scrimAlpha)
+                    drawRect(brush(), alpha = brushOpacity)
+                    if (scrimOpacity > 0f) drawRect(Color.Black, alpha = scrimOpacity)
                 }
-            } else Modifier.background(background))
+            } else Modifier.background(background.copy(alpha = opacity)))
             .padding(PaddingValues(horizontal = (7 * trackerSettings.infoScale).dp, vertical = (3 * trackerSettings.infoScale).dp)),
-        style = textStyle.copy(fontWeight = FontWeight.Bold),
-        color = foreground,
+        style = textStyle.copy(fontWeight = FontWeight.Bold, shadow = badgeTextShadow(foreground, opacity)),
+        color = foreground.copy(alpha = foreground.alpha * trackerSettings.infoTextOpacity),
         maxLines = 1,
         preserveIconTint = true,
     )
+}
+
+// Source-over: the scrim also covers part of the gradient. Compensate without
+// creating a separate offscreen layer for each animated badge in the grid.
+internal fun ratingBrushOpacity(opacity: Float, scrim: Float): Float = when {
+    scrim == 0f || opacity == 1f -> opacity
+    else -> opacity * (1f - scrim) / (1f - opacity * scrim)
 }
 
 internal data class RatingGradientContrast(val foreground: Color, val scrimAlpha: Float = 0f)

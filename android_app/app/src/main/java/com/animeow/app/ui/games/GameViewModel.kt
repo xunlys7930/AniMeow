@@ -5,10 +5,13 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.animeow.app.AniMeowApplication
 import com.animeow.app.data.games.*
+import com.animeow.app.data.cloud.CloudSessionSignals
 import com.animeow.app.data.preferences.AppearancePreferences
 import com.animeow.app.data.remote.userFriendlyRemoteFailure
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.animeow.app.data.remote.RemoteHttpException
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
@@ -29,7 +32,14 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     val games = repository.games.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val allSeries = (application as AniMeowApplication).libraryRepository.observeSeries()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-    val pendingCount = repository.pendingCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+    internal val pendingPreview = MutableStateFlow<List<GamePendingSync>?>(null)
+    val pendingCount = repository.pendingCount
+        .onCompletion { pendingPreview.value = null }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), 0)
+
+    init {
+        viewModelScope.launch { CloudSessionSignals.sessionVersion.collect { pendingPreview.value = null } }
+    }
     val searched = MutableStateFlow(false)
     val search = MutableStateFlow(GameSearchState())
     val discovery = MutableStateFlow(GameDiscoveryState())
@@ -123,13 +133,32 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         onSuccess()
     }
     fun record(game: GameEntity, minutes: Long) = runAction {
-        require(minutes in 1..1440) { "本次游玩时长应为 1–1440 分钟" }
-        repository.save(game.copy(playMinutes = game.playMinutes + minutes, status = if (game.status.trim() in setOf("想玩", "未玩")) "在玩" else game.status,
-            startedOn = game.startedOn.ifBlank { java.time.LocalDate.now().toString() }))
+        repository.recordPlay(game, minutes)
         message.value = "已记录本次游玩"
     }
-    fun importCollections() = runAction { message.value = "已导入 ${repository.importCollections()} 条游戏收藏，保留本地时长与心得" }
-    fun uploadCollections() = runAction { message.value = "已向 Bangumi 上报 ${repository.uploadCollections()} 条游戏收藏" }
+    fun showPending() = runAction {
+        val version = CloudSessionSignals.sessionVersion.value
+        val rows = repository.previewPending(version)
+        if (version == CloudSessionSignals.sessionVersion.value && pendingPreview.subscriptionCount.value > 0) pendingPreview.value = rows
+    }
+    internal fun retryPending(rows: List<GamePendingSync>) = runAction {
+        pendingPreview.value = null
+        val count = repository.retryPending(rows)
+        message.value = "本次已向 Bangumi 上报 $count 项，已变化的记录请重新查看"
+    }
+
+    fun importCollections() = syncCollections { "已导入 ${repository.importCollections()} 条游戏收藏，保留本地时长与心得" }
+    fun uploadCollections() = syncCollections { "已向 Bangumi 上报 ${repository.uploadCollections()} 条游戏收藏" }
+
+    private fun syncCollections(action: suspend () -> String) = runAction {
+        val version = CloudSessionSignals.sessionVersion.value
+        val result = withContext(Dispatchers.IO) {
+            check(version == CloudSessionSignals.sessionVersion.value) { "账号已变化，请重新同步" }
+            action()
+        }
+        if (version == CloudSessionSignals.sessionVersion.value) message.value = result
+    }
+
     fun setLayout(layout: GameLayout) { viewModelScope.launch { appearance.setGameLayout(layout) } }
     fun setColumns(columns: Int) { viewModelScope.launch { appearance.setGameGridColumns(columns) } }
     private fun runAction(block: suspend () -> Unit) {

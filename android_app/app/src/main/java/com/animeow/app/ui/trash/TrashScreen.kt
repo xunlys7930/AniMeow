@@ -60,7 +60,7 @@ fun TrashScreen(
     val deletedAnimes by viewModel.deletedAnimes.collectAsStateWithLifecycle()
     val operation by viewModel.operation.collectAsStateWithLifecycle()
     var permanentDelete by remember { mutableStateOf<AnimeEntity?>(null) }
-    var confirmEmpty by remember { mutableStateOf(false) }
+    var confirmEmpty by remember { mutableStateOf<List<AnimeEntity>?>(null) }
     val snackbar = remember { SnackbarHostState() }
     val contentEnter = motionFadeIn(220)
     val contentExit = motionFadeOut(160)
@@ -82,7 +82,7 @@ fun TrashScreen(
                 },
                 actions = {
                     TextButton(
-                        onClick = { confirmEmpty = true },
+                        onClick = { confirmEmpty = deletedAnimes.toList() },
                         enabled = deletedAnimes.isNotEmpty() && !busy,
                     ) { Text("清空") }
                 },
@@ -136,11 +136,11 @@ fun TrashScreen(
         AlertDialog(
             onDismissRequest = { if (!busy) permanentDelete = null },
             title = { Text("永久删除《${anime.title}》？") },
-            text = { Text("观看记录、标签和角色关联会一并清理，此操作无法撤销。") },
+            text = { Text("观看、重看、书签、阅读进度和标签与角色关联会一并清理，此操作无法撤销。") },
             confirmButton = {
                 FilledTonalButton(
                     onClick = {
-                        viewModel.permanentlyDelete(anime.id) { permanentDelete = null }
+                        viewModel.permanentlyDelete(anime) { permanentDelete = null }
                     },
                     enabled = !busy,
                 ) { Text("永久删除") }
@@ -150,21 +150,21 @@ fun TrashScreen(
             },
         )
     }
-    if (confirmEmpty) {
+    confirmEmpty?.let { snapshot ->
         AlertDialog(
-            onDismissRequest = { if (!busy) confirmEmpty = false },
+            onDismissRequest = { if (!busy) confirmEmpty = null },
             title = { Text("清空回收站？") },
-            text = { Text("将永久删除 ${deletedAnimes.size} 部作品及其关联数据，无法撤销。") },
+            text = { Text("将永久删除 ${snapshot.size} 部作品，包括观看、重看、书签、阅读进度和标签与角色关联，无法撤销。") },
             confirmButton = {
                 FilledTonalButton(
                     onClick = {
-                        viewModel.emptyTrash { confirmEmpty = false }
+                        viewModel.emptyTrash(snapshot) { confirmEmpty = null }
                     },
                     enabled = !busy,
                 ) { Text("全部永久删除") }
             },
             dismissButton = {
-                TextButton(onClick = { confirmEmpty = false }, enabled = !busy) { Text("取消") }
+                TextButton(onClick = { confirmEmpty = null }, enabled = !busy) { Text("取消") }
             },
         )
     }
